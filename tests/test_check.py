@@ -403,7 +403,7 @@ class TestCompileBuild:
         """(the one docker run command of compile_build for an asan build into a new directory, that directory)."""
         commands = []
 
-        def run(*argv, quiet=False):
+        def run(*argv, quiet=False, log=None):
             commands.append(list(argv))
             return 0
 
@@ -683,7 +683,7 @@ class TestProjectTag:
         label = check_build.work_label(self.HOME)
         commands = []
 
-        def run(*argv, quiet=False):
+        def run(*argv, quiet=False, log=None):
             commands.append(argv)
             if "rm" in argv:  # empty_directory's docker rm -rf of a directory that rmtree could not remove
                 out.rmdir()
@@ -1116,6 +1116,139 @@ class TestContainerCleanup:
                 check_build.abandon(pool)
         assert started == [0]
         assert all(future.cancelled() for future in futures[1:])
+
+
+class TestInOrder:
+    """check_build.in_order, with which check.build_all compiles a run's builds at once: what they print reads, and a
+    failure ends them, as one after another would; and check_build.builds_at_once, how many at once."""
+
+    @staticmethod
+    def in_order(function, items, workers):
+        """in_order(function, items, workers) with standard output captured: (what it returned or raised, output)."""
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            try:
+                outcome = check_build.in_order(function, items, workers)
+            except Exception as error:
+                outcome = error
+        return outcome, output.getvalue()
+
+    @staticmethod
+    def cut_seen(patch):
+        """An event set once InOrder.cut has run: in_order records the failure first, so from then on no call after
+        the failed one starts."""
+        seen, cut = threading.Event(), check_build.InOrder.cut
+
+        def cut_and_say(order, index):
+            cut(order, index)
+            seen.set()
+
+        patch.setattr(check_build.InOrder, "cut", cut_and_say)
+        return seen
+
+    def test_the_output_reads_as_one_after_another(self):
+        """The first call's output goes out as it comes; a later call's waits for the calls before it to end, and then
+        goes out as it comes."""
+        printed, seen = {1: threading.Event(), 2: threading.Event()}, {}
+
+        def job(n, log):
+            if n == 0:
+                assert printed[1].wait(20) and printed[2].wait(20)
+                check_build.say("0a", log)
+                seen[0] = sys.stdout.getvalue()
+            elif n == 1:
+                check_build.say("1a", log)
+                printed[1].set()
+                deadline = time.monotonic() + 20  # until call 0 has ended, and "1a" is out
+                while "1a" not in sys.stdout.getvalue() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                check_build.say("1b", log)
+                seen[1] = sys.stdout.getvalue()
+            else:
+                check_build.say("2a", log)
+                printed[2].set()
+            return n * 10
+
+        outcome, output = self.in_order(job, range(3), 3)
+        assert outcome == [0, 10, 20]
+        assert seen == {0: "0a\n", 1: "0a\n1a\n1b\n"}
+        assert output == "0a\n1a\n1b\n2a\n"
+
+    def test_after_a_failure_no_later_call_starts_and_none_is_shown(self):
+        """Call 1 fails while calls 0 and 2 run: call 0 ends, call 2's output is never shown, call 3 never starts,
+        and call 1's failure is raised, as one after another would have left it."""
+        started, running = [], threading.Event()
+        with pytest.MonkeyPatch.context() as patch:
+            cut = self.cut_seen(patch)
+
+            def job(n, log):
+                started.append(n)
+                check_build.say(f"{n}a", log)
+                if n == 2:
+                    running.set()
+                if n == 1:
+                    assert running.wait(20)  # call 2 runs, and has printed
+                    raise check_build.Failed("compile exited 1 in the 1 build")
+                assert cut.wait(20)
+                check_build.say(f"{n}b", log)
+
+            outcome, output = self.in_order(job, range(4), 3)
+        assert isinstance(outcome, check_build.Failed) and str(outcome) == "compile exited 1 in the 1 build"
+        assert output == "0a\n0b\n1a\n"
+        assert sorted(started) == [0, 1, 2]
+
+    def test_an_earlier_failure_is_the_one_raised(self):
+        with pytest.MonkeyPatch.context() as patch:
+            cut = self.cut_seen(patch)
+
+            def job(n, log):
+                check_build.say(f"{n}a", log)
+                if n == 0:
+                    assert cut.wait(20)  # call 1 failed first
+                raise check_build.Failed(f"compile exited 1 in the {n} build")
+
+            outcome, output = self.in_order(job, range(2), 2)
+        assert str(outcome) == "compile exited 1 in the 0 build"
+        assert output == "0a\n"
+
+    def test_build_all_names_the_first_build_that_failed(self, tmp_path):
+        """build_all compiles every build of the job, and its failure is the first build's, in the job's order, whose
+        compile failed, as when it compiled them one after another."""
+        job = check_build.Job(name="demo", directory=tmp_path, repo="https://example.org/demo", ref="", dockerfile="",
+                              builds=BUILDS, fuzz_targets=None, ubsan_checks=None, language="c")
+
+        def compile_build(tag, build, sanitizer, out, ubsan=None, *, labels, log=None, **options):
+            compiled.append((build, sanitizer, out))
+            if build in failing:
+                raise check_build.Failed(f"compile exited 1 in the {build} build")
+
+        for failing, named in [({"asan"}, "asan"), ({"asan", "ubsan"}, "ubsan"), ({"asan-ubsan", "plain"}, "plain")]:
+            compiled = []
+            with pytest.MonkeyPatch.context() as patch, contextlib.redirect_stdout(io.StringIO()):
+                patch.setenv("OV_BUILDS_AT_ONCE", "4")
+                patch.setattr(check_build, "build_builder", lambda *args: "builder")
+                patch.setattr(check_build, "build_project", lambda *args: None)
+                patch.setattr(check_build, "compile_build", compile_build)
+                with pytest.raises(check_build.Failed) as failed:
+                    check_tool.build_all(job, COMMIT, tmp_path / "work", TOOLCHAIN, tmp_path)
+            assert str(failed.value) == f"compile exited 1 in the {named} build"
+            # Every build before the one named compiled, as it did one after another.
+            assert set(BUILDS[:BUILDS.index(named) + 1]) <= {build for build, _, _ in compiled}
+            assert all((sanitizer, out) == (validate.BUILDS[build], tmp_path / "work" / "raw" / build)
+                       for build, sanitizer, out in compiled)
+
+    @pytest.mark.parametrize("cpus, builds, setting, at_once", [
+        (4, 2, None, 2), (4, 4, None, 2), (8, 4, None, 4), (64, 4, None, 4), (3, 4, None, 1), (2, 4, None, 1),
+        (1, 4, None, 1), (None, 4, None, 1), (4, 4, "1", 1), (4, 4, "3", 3), (4, 2, "8", 2), (4, 4, "0", 1),
+    ])
+    def test_builds_at_once(self, cpus, builds, setting, at_once):
+        """One build for each two CPUs, and never more than there are builds; OV_BUILDS_AT_ONCE in place of the CPUs."""
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(check_build.os, "cpu_count", lambda: cpus)
+            if setting is None:
+                patch.delenv("OV_BUILDS_AT_ONCE", raising=False)
+            else:
+                patch.setenv("OV_BUILDS_AT_ONCE", setting)
+            assert check_build.builds_at_once(builds) == at_once
 
 
 class TestToolchains:

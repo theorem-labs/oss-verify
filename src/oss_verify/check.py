@@ -50,11 +50,15 @@ It runs these steps:
        is available. The build context is projects/<name>/, or your repository at that commit if dockerfile: is set.
        A private library's token goes with it as the BuildKit secret oss-verify-git-token, which its Dockerfile
        mounts on the fetch step; it is in no build argument, no layer and no log.
-    6. Run `compile` once per build, each in a fresh container with no network (docker run --network=none). With
-       --checks, the first build also records each fuzz target's link (infra/base-builder/link-fuzz-target). With
-       --layout-out, each build records them, with the functions each link wraps (OV_LAYOUT=1). With --base-layout,
-       each container also gets the base layout tree, read-only, as OV_BASE_LAYOUT, and each link with an entry there
-       for its build and fuzz target is an append link: a development build, whose binaries are never pins.
+    6. Run `compile` once per build, each in a fresh container with no network (docker run --network=none). The builds
+       compile at once, one for each two CPUs of the machine and at most all of them (OV_BUILDS_AT_ONCE=<n> sets how
+       many; 1 compiles them one after another). Their output is shown as one after another would show it: each
+       build's whole, in the order of the builds; and a failure ends the run as it would then: it names the first build
+       that failed, no later build starts, and the output of those that started is not shown. With --checks, the first
+       build also records each fuzz target's link (infra/base-builder/link-fuzz-target). With --layout-out, each build
+       records them, with the functions each link wraps (OV_LAYOUT=1). With --base-layout, each container also gets
+       the base layout tree, read-only, as OV_BASE_LAYOUT, and each link with an entry there for its build and fuzz
+       target is an append link: a development build, whose binaries are never pins.
     7. Find the fuzz targets: executables in $OUT whose symbol table defines LLVMFuzzerTestOneInput, present in every
        build (or those fuzz_targets lists). Collect each one's published (stripped) bytes as
        out/<target>/<target>.<build>, and read the size of its .text section and whether it is statically linked (no
@@ -215,12 +219,15 @@ def build_all(job, commit, work, toolchain, home, suffix="", no_cache=False, rec
     tag = check_build.project_tag(job, commit, builder, home, suffix)
     check_build.record_image(home / check_build.IMAGES, tag)
     check_build.build_project(job, commit, builder, tag, work, no_cache, token)
-    raw = {}
-    for build in job.builds:
-        raw[build] = work / "raw" / build
-        check_build.compile_build(tag, build, validate.BUILDS[build], raw[build], ubsan,
-                                  labels=check_build.work_label(home), record=record, layout=layout,
-                                  base_layout=base_layout)
+    # Each build compiles in a container of its own, into an $OUT of its own, from the one project image, so no build
+    # reads another's files: they compile at once, at most builds_at_once() of them, and what they print, and how a
+    # failure ends the run, are as one after another (check_build.in_order).
+    raw = {build: work / "raw" / build for build in job.builds}
+    check_build.in_order(
+        lambda build, log: check_build.compile_build(tag, build, validate.BUILDS[build], raw[build], ubsan,
+                                                     labels=check_build.work_label(home), record=record,
+                                                     layout=layout, base_layout=base_layout, log=log),
+        job.builds, check_build.builds_at_once(len(job.builds)))
 
     step("find the fuzz targets")
     found = {build: manifest.discover(directory) for build, directory in raw.items()}

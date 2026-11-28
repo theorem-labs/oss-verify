@@ -121,15 +121,16 @@ def terminal_safe(text):
     return _UNSAFE.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
 
 
-def say(text=""):
+def say(text="", log=None):
     """Print a line and flush right away, so output stays in order with subprocess output. Everything goes through
-    terminal_safe(): much of what is printed (names, URLs, logs) comes from the project."""
-    print(terminal_safe(str(text)), flush=True)
+    terminal_safe(): much of what is printed (names, URLs, logs) comes from the project. `log` is where it goes:
+    standard output by default, or the stream of one call of in_order()."""
+    print(terminal_safe(str(text)), file=sys.stdout if log is None else log, flush=True)
 
 
-def step(text):
-    """Print a timestamped heading for the next build step."""
-    say(f"\n[{time.strftime('%H:%M:%S')}] {text}")
+def step(text, log=None):
+    """Print a timestamped heading for the next build step, to `log` as say() does."""
+    say(f"\n[{time.strftime('%H:%M:%S')}] {text}", log)
 
 
 def redacted(text, token):
@@ -154,14 +155,15 @@ def held_back(text, token):
     return 0
 
 
-def run(*argv, quiet=False, env=None, token=None):
+def run(*argv, quiet=False, env=None, token=None, log=None):
     """Run a command and return its exit code.
 
     `quiet` hides its output. Otherwise its output (the project's build, its git server's messages) reaches the
-    terminal through terminal_safe(), never raw. `env` replaces the command's whole environment. `token`, the
-    read-only token of a private library, is replaced wherever it appears in that output, across chunk boundaries
-    too: the build log is one of the four places a token must never end up, and what a git server or a failing
-    fetch writes is not this program's text. The command never reads what was piped into oss-verify check.
+    terminal through terminal_safe(), never raw: standard output, or the stream `log`, as say() writes. `env` replaces
+    the command's whole environment. `token`, the read-only token of a private library, is replaced wherever it appears
+    in that output, across chunk boundaries too: the build log is one of the four places a token must never end up,
+    and what a git server or a failing fetch writes is not this program's text. The command never reads what was piped
+    into oss-verify check.
     """
     if quiet:
         return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -181,8 +183,9 @@ def run(*argv, quiet=False, env=None, token=None):
 
         def write(text):
             if text:
-                sys.stdout.write(terminal_safe(text))
-                sys.stdout.flush()
+                stream = sys.stdout if log is None else log
+                stream.write(terminal_safe(text))
+                stream.flush()
 
         while chunk := os.read(proc.stdout.fileno(), 65536):
             held += decode.decode(chunk)
@@ -635,6 +638,113 @@ def in_threads(function, items, workers):
     return outcomes
 
 
+class InOrder:
+    """The output of calls that run at once, shown as it would be if they had run one after another, in their order.
+    The first call's output goes to standard output as it comes; each later call's is held until every call before it
+    has ended, is then shown, and from then on goes out as it comes. After cut(index), the output of each call after
+    `index` is never shown. stream(index) is the stream that the call `index` writes to (say()'s and run()'s `log`)."""
+
+    class Stream:
+        """What one call writes to: write() and flush(), as print() and run() use them."""
+
+        def __init__(self, order, index):
+            self.order, self.index = order, index
+
+        def write(self, text):
+            self.order.write(self.index, text)
+            return len(text)
+
+        def flush(self):
+            pass  # write() flushes standard output each time it writes to it
+
+    def __init__(self, count):
+        self.lock = threading.Lock()
+        self.held = [[] for _ in range(count)]
+        self.ended = [False] * count
+        self.turn = 0  # the call whose output goes out as it comes: every call before it has ended
+        self.shown = count  # the output of the calls before this index is shown; cut() lowers it
+
+    def stream(self, index):
+        return InOrder.Stream(self, index)
+
+    def write(self, index, text):
+        with self.lock:
+            if index >= self.shown:
+                return
+            if index <= self.turn:
+                InOrder.show(text)
+            else:
+                self.held[index].append(text)
+
+    def end(self, index):
+        """The call `index` has ended: show the held output of each call after it, up to the first that has not ended,
+        whose output then goes out as it comes."""
+        with self.lock:
+            self.ended[index] = True
+            while self.turn < self.shown and self.ended[self.turn]:
+                self.turn += 1
+                if self.turn < self.shown:
+                    InOrder.show("".join(self.held[self.turn]))
+                    self.held[self.turn].clear()
+
+    def cut(self, index):
+        """Never show the output of a call after `index`."""
+        with self.lock:
+            self.shown = min(self.shown, index + 1)
+            for later in self.held[self.shown:]:
+                later.clear()
+
+    @staticmethod
+    def show(text):
+        if text:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+
+
+def in_order(function, items, workers):
+    """function(item, log) for each of `items`, at most `workers` at once (in_threads), and what they print and how a
+    failure ends them as one after another would have: each call prints to `log`, its stream of InOrder, so that the
+    output reads in the order of `items`. Once a call raises, no call after it starts, and what the calls after it that
+    had started print is never shown; its exception is raised once every call has ended, unless a call before it raised
+    too, whose exception is raised in its place. Return what each call returned, None for one that did not start."""
+    items = list(items)
+    order = InOrder(len(items))
+    lock = threading.Lock()
+    first_failure = len(items)
+
+    def call(index):
+        nonlocal first_failure
+        try:
+            with lock:
+                if index > first_failure:
+                    return None
+            try:
+                return function(items[index], order.stream(index))
+            except BaseException:
+                with lock:
+                    first_failure = min(first_failure, index)
+                order.cut(index)
+                raise
+        finally:
+            order.end(index)
+
+    outcomes = in_threads(call, range(len(items)), workers)
+    for outcome in outcomes:
+        if isinstance(outcome, BaseException):
+            raise outcome
+    return outcomes
+
+
+def builds_at_once(count):
+    """How many of `count` builds oss-verify check compiles at once: OV_BUILDS_AT_ONCE if it is set (1 compiles them one
+    after another), else one for each two CPUs of this machine, so one on a machine of fewer than four, and never more
+    than `count`. Most of a build runs one process at a time (configure, each link and its records), which leaves the
+    other cores idle; its parallel steps already take every CPU (make -j$(nproc)), so two builds on four CPUs fill
+    those steps' gaps where four would only double their wait."""
+    value = os.environ.get("OV_BUILDS_AT_ONCE")
+    return max(1, min(count, int(value) if value else (os.cpu_count() or 1) // 2))
+
+
 @contextlib.contextmanager
 def containers_stopped():
     """Around a whole oss-verify check run, in the main thread: when it ends, however it ends (its result, an error,
@@ -1059,7 +1169,8 @@ DOCKER_FAILED = 125
 BASE_LAYOUT_MOUNT = "/ov-base-layout"
 
 
-def compile_build(tag, build, sanitizer, out, ubsan=None, *, labels, record=False, layout=False, base_layout=None):
+def compile_build(tag, build, sanitizer, out, ubsan=None, *, labels, record=False, layout=False, base_layout=None,
+                  log=None):
     """Run `compile` for one build in a fresh container with no network, its $OUT mounted at `out`. `ubsan`, if given,
     is (checks, left out[, left out of C compiles]): the UBSan checks of the build, those that trap mode leaves out,
     and those that its C compiles leave out. `labels`: docker run arguments for the container, work_label(). With
@@ -1069,8 +1180,9 @@ def compile_build(tag, build, sanitizer, out, ubsan=None, *, labels, record=Fals
     (OV_LAYOUT=1), as infra/base-builder/layout.py collect needs. `base_layout`, which implies `layout`, is a layout
     tree (layout.py collect), mounted read-only at BASE_LAYOUT_MOUNT and named by OV_BASE_LAYOUT: the build is a
     development build, and each link with an entry there for its build and target is an append link
-    (infra/base-builder/link-fuzz-target), which keeps each function whose code did not change at its base address."""
-    step(f"compile: the {build} build (SANITIZER={sanitizer}), with no network")
+    (infra/base-builder/link-fuzz-target), which keeps each function whose code did not change at its base address.
+    `log` is where its output goes, as for say()."""
+    step(f"compile: the {build} build (SANITIZER={sanitizer}), with no network", log)
     empty_directory(out, tag, labels=labels)
     owner = f"{os.getuid()}:{os.getgid()}"
     # The number of parallel jobs, if set here, for recipes that read it; it does not change the bytes.
@@ -1089,12 +1201,12 @@ def compile_build(tag, build, sanitizer, out, ubsan=None, *, labels, record=Fals
         checks += ["-v", f"{base_layout}:{BASE_LAYOUT_MOUNT}:ro", "-e", f"OV_BASE_LAYOUT={BASE_LAYOUT_MOUNT}"]
     command = ["docker", "run", "--rm", "--init", "--network=none", *labels, "-e", f"SANITIZER={sanitizer}",
                "-e", f"OV_OWNER={owner}", *jobs, *checks, "-v", f"{out}:/out", tag, "compile"]
-    code = run(*command)
+    code = run(*command, log=log)
     if code == DOCKER_FAILED:
         # docker run itself failed (the daemon could not start the container), not the build: once more, afresh.
-        say(f"docker run exited {DOCKER_FAILED}: starting the {build} build again")
+        say(f"docker run exited {DOCKER_FAILED}: starting the {build} build again", log)
         empty_directory(out, tag, labels=labels)
-        code = run(*command)
+        code = run(*command, log=log)
     if code != 0:
         raise Failed(f"compile exited {code} in the {build} build")
 
