@@ -1250,6 +1250,15 @@ class TestInOrder:
                 patch.setenv("OV_BUILDS_AT_ONCE", setting)
             assert check_build.builds_at_once(builds) == at_once
 
+    @pytest.mark.parametrize("setting", ["two", "-1", "1.5", " 2"])
+    def test_builds_at_once_refuses_what_is_not_a_whole_number(self, setting):
+        """A setting that is not a whole number fails the build with a message that names it, not with a traceback."""
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("OV_BUILDS_AT_ONCE", setting)
+            with pytest.raises(check_build.Failed) as failed:
+                check_build.builds_at_once(4)
+        assert f"OV_BUILDS_AT_ONCE={setting!r}" in str(failed.value)
+
 
 class TestToolchains:
     """The toolchain that oss-verify check builds a project with, by its language (infra/toolchains.tsv)."""

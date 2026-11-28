@@ -743,6 +743,8 @@ def builds_at_once(count):
     a full set of compilers to the machine's peak memory. One for each two CPUs keeps that peak at two builds' on a
     GitHub runner's four CPUs, the machine that judges an enrollment."""
     value = os.environ.get("OV_BUILDS_AT_ONCE")
+    if value and not value.isdecimal():
+        raise Failed(f"OV_BUILDS_AT_ONCE={value!r} is not a whole number of builds")
     return max(1, min(count, int(value) if value else (os.cpu_count() or 1) // 2))
 
 
