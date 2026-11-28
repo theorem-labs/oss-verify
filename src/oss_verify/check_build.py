@@ -739,8 +739,9 @@ def builds_at_once(count):
     """How many of `count` builds oss-verify check compiles at once: OV_BUILDS_AT_ONCE if it is set (1 compiles them one
     after another), else one for each two CPUs of this machine, so one on a machine of fewer than four, and never more
     than `count`. Most of a build runs one process at a time (configure, each link and its records), which leaves the
-    other cores idle; its parallel steps already take every CPU (make -j$(nproc)), so two builds on four CPUs fill
-    those steps' gaps where four would only double their wait."""
+    other cores idle; but each build's parallel steps take every CPU (make -j$(nproc)), so each build more at once adds
+    a full set of compilers to the machine's peak memory. One for each two CPUs keeps that peak at two builds' on a
+    GitHub runner's four CPUs, the machine that judges an enrollment."""
     value = os.environ.get("OV_BUILDS_AT_ONCE")
     return max(1, min(count, int(value) if value else (os.cpu_count() or 1) // 2))
 
