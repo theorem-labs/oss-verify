@@ -368,20 +368,22 @@ jobs:
     # n2d-standard-4 VM (2 AMD Milan cores of 2 threads each, as a 4-vCPU GitHub runner is 2 cores of 2 threads; at
     # 80c44a1, INFRA-5359), so even with the builds of each class at once one runner needs about 9 minutes for them.
     # Each shard is whole classes, or whole files, so a setUpClass builds once, and each has a runner's 4 threads: rust
-    # the two classes that build Rust's standard library, c the classes of the C, Go and cJSON fixtures, and
-    # python-records PythonBuilder and CheckoutModes, the classes that build on the Python image, with the files of the
-    # link records. Each shard also costs 71-92 s of its job beside its tests (the runner, its tools, and the pull of its
-    # images, each of which holds the 1.1 GB layer of the C toolchain; the medians by shard of runs 45933112913 to
-    # 45980529993), so PythonBuilder, 91 s of tests since its CPython runtime is prebuilt, is no shard of its own: on
-    # that VM, with this change's edits of the tests,
-    # python-records took 231.6 s of tests where the shards python and records took 93.8 s and 167.4 s apart. workers is
-    # the shard's pytest-xdist workers: one for each class that the shard can run beside another without leaving the
-    # threads to one. python-records has three: on that VM it took 231.6 s with three and 239.0 s with four. c has
-    # three, for its five classes: with two, in run 45933112913, they took 319 s of class time (pytest's durations) in a
-    # step of 192 s; on that VM it took 72.5 s with two, 69.0 s with three and 69.3 s with four. languages are the
-    # languages whose newest toolchain image the shard pulls, and frame_pointers the rows of infra/toolchains.tsv whose
-    # frame-pointer image it makes: the images that its classes need, and no other, as pulling all of them took each
-    # shard 87-141 s. fail-fast is off, so each shard reports its own tests; the check tests waits for all of them.
+    # the two classes that build Rust's standard library, which share one compile of the Rust fixture's plain build,
+    # with RustPlainShared and CompilePlain, which test that sharing and compile_plain with stand-ins for Docker; c the
+    # classes of the C, Go and cJSON fixtures; and python-records PythonBuilder and CheckoutModes, the classes that
+    # build on the Python image, with the files of the link records. Each shard also costs 71-92 s of its job beside
+    # its tests (the runner, its tools, and the pull of its images, each of which holds the 1.1 GB layer of the C
+    # toolchain; the medians by shard of runs 45933112913 to 45980529993), so PythonBuilder, 91 s of tests since its
+    # CPython runtime is prebuilt, is no shard of its own: on that VM, with this change's edits of the tests,
+    # python-records took 231.6 s of tests where the shards python and records took 93.8 s and 167.4 s apart. workers
+    # is the shard's pytest-xdist workers: one for each class that the shard can run beside another without leaving
+    # the threads to one. python-records has three: on that VM it took 231.6 s with three and 239.0 s with four. c has
+    # three, for its five classes: with two, in run 45933112913, they took 319 s of class time (pytest's durations) in
+    # a step of 192 s; on that VM it took 72.5 s with two, 69.0 s with three and 69.3 s with four. languages are the
+    # languages whose newest toolchain image the shard pulls, and frame_pointers the rows of infra/toolchains.tsv
+    # whose frame-pointer image it makes: the images that its classes need, and no other, as pulling all of them took
+    # each shard 87-141 s. fail-fast is off, so each shard reports its own tests; the check tests waits for all of
+    # them.
     strategy:
       fail-fast: false
       matrix:
@@ -390,7 +392,9 @@ jobs:
             workers: 2
             languages: rust
             frame_pointers: oss-fuzz-theorems-2026.10-rust
-            tests: tests/test_builder.py::RustBuilder tests/test_builder.py::FramePointersRust tests/test_builder.py::RustPlainShared
+            tests: >-
+              tests/test_builder.py::RustBuilder tests/test_builder.py::FramePointersRust
+              tests/test_builder.py::RustPlainShared tests/test_builder.py::CompilePlain
           - shard: c
             workers: 3
             languages: c go
@@ -526,7 +530,7 @@ jobs:
 
       # The tests of this shard (the matrix above), on its pytest-xdist workers. --dist loadscope keeps the tests of a
       # class on one worker, so that its setUpClass builds its images once; each class runs the builds of its fixture at
-      # once (tests/test_builder.py, compile_builds). A skip fails the step, as in suite.
+      # once (tests/test_builder.py, at_once). A skip fails the step, as in suite.
       # The step prints its CPU time in one line, whether the tests pass or fail, so that how busy a shard keeps its
       # runner is read from the job's own log: the wall time and pytest's own user and system time, from GNU time; the
       # user and system time of the whole runner over the same span, from /proc/stat; and the runner's CPUs. The builds

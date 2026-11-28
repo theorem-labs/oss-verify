@@ -1059,6 +1059,19 @@ DOCKER_FAILED = 125
 BASE_LAYOUT_MOUNT = "/ov-base-layout"
 
 
+def run_compile(start, build, out, tag, *, labels):
+    """start(), one docker run of compile for `build` with its $OUT mounted at `out`, into `out` emptied first: its exit
+    status. When docker run itself failed (DOCKER_FAILED: the daemon could not start the container), not the build:
+    once more, into `out` emptied again, and the exit status of that run. `tag` and `labels` are for empty_directory()."""
+    empty_directory(out, tag, labels=labels)
+    code = start()
+    if code == DOCKER_FAILED:
+        say(f"docker run exited {DOCKER_FAILED}: starting the {build} build again")
+        empty_directory(out, tag, labels=labels)
+        code = start()
+    return code
+
+
 def compile_build(tag, build, sanitizer, out, ubsan=None, *, labels, record=False, layout=False, base_layout=None):
     """Run `compile` for one build in a fresh container with no network, its $OUT mounted at `out`. `ubsan`, if given,
     is (checks, left out[, left out of C compiles]): the UBSan checks of the build, those that trap mode leaves out,
@@ -1071,7 +1084,6 @@ def compile_build(tag, build, sanitizer, out, ubsan=None, *, labels, record=Fals
     development build, and each link with an entry there for its build and target is an append link
     (infra/base-builder/link-fuzz-target), which keeps each function whose code did not change at its base address."""
     step(f"compile: the {build} build (SANITIZER={sanitizer}), with no network")
-    empty_directory(out, tag, labels=labels)
     owner = f"{os.getuid()}:{os.getgid()}"
     # The number of parallel jobs, if set here, for recipes that read it; it does not change the bytes.
     jobs = ["-e", "OFT_MAKE_JOBS"] if os.environ.get("OFT_MAKE_JOBS") else []
@@ -1089,12 +1101,7 @@ def compile_build(tag, build, sanitizer, out, ubsan=None, *, labels, record=Fals
         checks += ["-v", f"{base_layout}:{BASE_LAYOUT_MOUNT}:ro", "-e", f"OV_BASE_LAYOUT={BASE_LAYOUT_MOUNT}"]
     command = ["docker", "run", "--rm", "--init", "--network=none", *labels, "-e", f"SANITIZER={sanitizer}",
                "-e", f"OV_OWNER={owner}", *jobs, *checks, "-v", f"{out}:/out", tag, "compile"]
-    code = run(*command)
-    if code == DOCKER_FAILED:
-        # docker run itself failed (the daemon could not start the container), not the build: once more, afresh.
-        say(f"docker run exited {DOCKER_FAILED}: starting the {build} build again")
-        empty_directory(out, tag, labels=labels)
-        code = run(*command)
+    code = run_compile(lambda: run(*command), build, out, tag, labels=labels)
     if code != 0:
         raise Failed(f"compile exited {code} in the {build} build")
 

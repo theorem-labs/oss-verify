@@ -22,8 +22,10 @@ name: "Frame-pointer tests"
 # with the caller job's permissions (contents: read) or fewer
 # (https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations).
 #
-# The tests run in one pytest process, not one for each core (pytest-xdist). Each of the two classes builds its own two
-# project images, so they can run on two workers, as the job docker of tests.yaml runs them with the other Docker tests.
+# The tests run in one pytest process, not one for each core (pytest-xdist). Each of the two classes builds its own
+# project images, FramePointersC two and FramePointersRust three, so they can run on two workers, as the job docker of
+# tests.yaml runs them with the other Docker tests. FramePointersRust's third is for its compile on the base image with
+# no setting, which the job docker shares with RustBuilder (tests/test_builder.py, shared_rust_plain).
 
 on:
   workflow_call:

@@ -391,7 +391,8 @@ class TestLayoutOptions(Project):
 
 class TestCompileBuild:
     """The docker run command of compile_build: with a base layout tree, the tree mounted read-only and named by
-    OV_BASE_LAYOUT, with the records and OV_LAYOUT; with neither a layout nor a base layout, today's command."""
+    OV_BASE_LAYOUT, with the records and OV_LAYOUT; with neither a layout nor a base layout, today's command. And the one
+    more run when docker run itself fails."""
 
     LABELS = ["--label", "work=/w"]
 
@@ -444,6 +445,43 @@ class TestCompileBuild:
                            "-e", "SANITIZER=address", "-e", owner, "-e", "OV_RECORD=1",
                            "-e", "OV_LAYOUT=1", "-v", "/layouts/base:/ov-base-layout:ro",
                            "-e", "OV_BASE_LAYOUT=/ov-base-layout", "-v", f"{out}:/out", "tag", "compile"]
+
+    def runs(self, *statuses):
+        """compile_build of a plain build into a new directory, with a stand-in run that exits each of `statuses` in
+        turn and leaves a file in $OUT: ([(the command it ran, what $OUT held before)], what it printed, the message of
+        the Failed it raised, or None)."""
+        out, runs, statuses = self.scratch / f"call{next(self.count)}" / "out", [], list(statuses)
+
+        def run(*argv, quiet=False):
+            runs.append((list(argv), sorted(path.name for path in out.iterdir())))
+            (out / f"left-by-run-{len(runs)}").touch()
+            return statuses.pop(0)
+
+        printed, failed = io.StringIO(), None
+        with pytest.MonkeyPatch.context() as patch, contextlib.redirect_stdout(printed):
+            patch.setattr(check_build, "run", run)
+            try:
+                check_build.compile_build("tag", "plain", "none", out, labels=self.LABELS)
+            except check_build.Failed as error:
+                failed = str(error)
+        assert statuses == [], "a status was left over"
+        return runs, printed.getvalue(), failed
+
+    def test_a_docker_failure_runs_once_more_into_an_emptied_out(self):
+        runs, printed, failed = self.runs(check_build.DOCKER_FAILED, 0)
+        assert failed is None
+        assert [files for _, files in runs] == [[], []]
+        assert runs[0][0] == runs[1][0]
+        assert f"docker run exited {check_build.DOCKER_FAILED}: starting the plain build again" in printed
+
+    def test_a_second_docker_failure_fails_the_build(self):
+        runs, _, failed = self.runs(check_build.DOCKER_FAILED, check_build.DOCKER_FAILED)
+        assert (len(runs), failed) == (2, f"compile exited {check_build.DOCKER_FAILED} in the plain build")
+
+    def test_a_failure_of_the_build_fails_it_at_once(self):
+        runs, printed, failed = self.runs(1)
+        assert (len(runs), failed) == (1, "compile exited 1 in the plain build")
+        assert "starting the plain build again" not in printed
 
 
 class TestUbsanSettings:

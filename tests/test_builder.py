@@ -26,6 +26,7 @@ its job make.
 import contextlib
 import fcntl
 import hashlib
+import io
 import os
 import pathlib
 import re
@@ -608,14 +609,20 @@ RUST_EXPECTED = {
 
 def compile_plain(tag, out, labels, settings=()):
     """compile, the plain build, in the image `tag`, with compile_build's docker run arguments and an -e for each of
-    `settings`, into the $OUT `out`: its exit status, and its standard output and standard error together."""
-    check_build.empty_directory(out, tag, labels=labels)
+    `settings`, into the $OUT `out`, and once more when docker run itself fails, as compile_build's
+    (check_build.run_compile): the exit status of the last run, and its standard output and standard error together."""
     environment = [word for setting in settings for word in ("-e", setting)]
-    done = subprocess.run(
-        ["docker", "run", "--rm", "--init", "--network=none", *labels, "-e", "SANITIZER=none",
-         "-e", f"OV_OWNER={os.getuid()}:{os.getgid()}", *environment, "-v", f"{out}:/out", tag, "compile"],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-    return done.returncode, done.stdout
+    command = ["docker", "run", "--rm", "--init", "--network=none", *labels, "-e", "SANITIZER=none",
+               "-e", f"OV_OWNER={os.getuid()}:{os.getgid()}", *environment, "-v", f"{out}:/out", tag, "compile"]
+    runs = []
+
+    def start():
+        runs.append(subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   text=True, errors="replace"))
+        return runs[-1].returncode
+
+    code = check_build.run_compile(start, "plain", out, tag, labels=labels)
+    return code, runs[-1].stdout
 
 
 # RustBuilder's plain build and FramePointersRust's run on the base image with no setting are one compile: the same
@@ -745,6 +752,50 @@ class RustPlainShared(unittest.TestCase):
         self.addCleanup(other.cleanup)
         self.assertEqual(shared_rust_plain(self.toolchain + "0", other)[:2], (0, "compile 3"))
 
+
+class CompilePlain(unittest.TestCase):
+    """compile_plain, with a stand-in for its docker run: a run that docker could not start (it exits
+    check_build.DOCKER_FAILED) runs once more, into its $OUT emptied again, as compile_build's does; any other status is
+    the result at once, and so is a second DOCKER_FAILED. Needs no Docker, and runs in the rust shard of tests.yaml's job
+    docker."""
+
+    def compile(self, *statuses):
+        """compile_plain into a new $OUT, with a stand-in docker run that exits each of `statuses` in turn, prints "run
+        <n>" and leaves a file in $OUT: (what compile_plain returned, [(the run's arguments, what $OUT held before it
+        ran)], what it printed)."""
+        out = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())) / "out"
+        statuses, runs = list(statuses), []
+
+        def docker(argv, **kwargs):
+            runs.append((argv, sorted(path.name for path in out.iterdir())))
+            (out / f"left-by-run-{len(runs)}").touch()
+            return subprocess.CompletedProcess(argv, statuses.pop(0), stdout=f"run {len(runs)}")
+
+        printed = io.StringIO()
+        with unittest.mock.patch.object(subprocess, "run", docker), contextlib.redirect_stdout(printed):
+            found = compile_plain("tag", out, ["--label", "work=/w"], ("OFT_FRAME_POINTERS=",))
+        self.assertEqual(statuses, [], "a status was left over")
+        return found, runs, printed.getvalue()
+
+    def test_a_docker_failure_runs_once_more_into_an_emptied_out(self):
+        found, runs, printed = self.compile(check_build.DOCKER_FAILED, 0)
+        self.assertEqual(found, (0, "run 2"))
+        self.assertEqual([files for _, files in runs], [[], []])
+        self.assertEqual(runs[0][0], runs[1][0])
+        self.assertIn(f"docker run exited {check_build.DOCKER_FAILED}: starting the plain build again", printed)
+
+    def test_a_second_docker_failure_is_the_result(self):
+        found, runs, _ = self.compile(check_build.DOCKER_FAILED, check_build.DOCKER_FAILED)
+        self.assertEqual((found, len(runs)), ((check_build.DOCKER_FAILED, "run 2"), 2))
+
+    def test_a_failure_of_the_build_is_the_result_at_once(self):
+        found, runs, printed = self.compile(1)
+        self.assertEqual((found, len(runs), printed), ((1, "run 1"), 1, ""))
+
+    def test_a_run_that_passes_runs_once(self):
+        found, runs, _ = self.compile(0)
+        self.assertEqual((found, len(runs)), ((0, "run 1"), 1))
+        self.assertIn("OFT_FRAME_POINTERS=", runs[0][0])
 
 
 @unittest.skipUnless(os.environ.get("OV_DOCKER_TESTS") == "1" and toolchain_ready("rust"),
@@ -1007,9 +1058,11 @@ class FramePointers:
     in a class for each language: FramePointersC (fixtures/example) and FramePointersRust (fixtures/rust-example). Each
     class needs only its own language's two images, and builds the fixture's project image on each of them, so the two
     classes run apart, each on a pytest-xdist worker of its own. compile_build passes no -e of its caller and keeps no
-    output, so these tests run compile with compile_build's docker run arguments and their own -e, and read its output.
-    A Rust build compiles the standard library (minutes), so each compile that a test of the class reads (runs) runs
-    once, in setUpClass, all at once, each into an $OUT of its own, as do the builds of the two project images."""
+    output, so these tests run compile with compile_build's docker run arguments and their own -e (compile_plain), and
+    read its output. A Rust build compiles the standard library (minutes), so each compile that a test of the class reads
+    (runs) runs once, in setUpClass, all at once, as do the builds of the two project images. Each goes into an $OUT of
+    its own, except FramePointersRust's run on the base image with no setting: that is RustBuilder's plain build, which
+    shared_rust_plain compiles once for both classes, in a project image of its own."""
 
     # The language of the fixture: a key of FRAME_POINTER_IMAGES.
     language = None
