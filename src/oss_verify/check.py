@@ -54,8 +54,9 @@ It runs these steps:
        compile at once, one for each two CPUs of the machine and at most all of them (OV_BUILDS_AT_ONCE=<n> sets how
        many; 1 compiles them one after another). Their output is shown as one after another would show it: each
        build's whole, in the order of the builds; and a failure ends the run as it would then: it names the first build
-       that failed, no later build starts, and the output of those that started is not shown. With --checks, the first
-       build also records each fuzz target's link (infra/base-builder/link-fuzz-target). With --layout-out, each build
+       that failed, no later build is started, and the output of a later build that had started is not shown (such a
+       build runs to its end). With --checks, the first build also records each fuzz target's link
+       (infra/base-builder/link-fuzz-target). With --layout-out, each build
        records them, with the functions each link wraps (OV_LAYOUT=1). With --base-layout, each container also gets
        the base layout tree, read-only, as OV_BASE_LAYOUT, and each link with an entry there for its build and fuzz
        target is an append link: a development build, whose binaries are never pins.

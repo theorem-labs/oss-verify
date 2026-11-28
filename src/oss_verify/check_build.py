@@ -165,6 +165,8 @@ def run(*argv, quiet=False, env=None, token=None, log=None):
     and what a git server or a failing fetch writes is not this program's text. The command never reads what was piped
     into oss-verify check.
     """
+    if stopping():
+        raise Failed("oss-verify check is ending: no command starts")
     if quiet:
         return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               env=env).returncode
@@ -213,6 +215,8 @@ def output(*argv, env=None, token=None):
     The error is redacted BEFORE it is cut to its last characters: cutting first leaves whatever of the token was
     in the last 1500 characters, with no replacement to show for it, which a review measured.
     """
+    if stopping():
+        raise Failed("oss-verify check is ending: no command starts")
     done = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", env=env)
     if done.returncode != 0:
         raise Failed(f"{redacted(' '.join(map(str, argv[:3])), token)} ... exited {done.returncode}: "
@@ -612,6 +616,17 @@ def stop_containers():
     remove_containers(*_docker("ps", "-aq", "--filter", f"label={RUN_LABEL}={RUN}").split())
 
 
+# In a thread of in_threads(): the event that its pool sets when the pool is abandoned (stopping()).
+_POOL = threading.local()
+
+
+def stopping():
+    """Whether this thread runs a call of a pool that in_threads() abandoned: then run() and output() start no command,
+    so a call that runs when oss-verify check ends starts no container after its containers were stopped."""
+    stop = getattr(_POOL, "stop", None)
+    return stop is not None and stop.is_set()
+
+
 def abandon(pool):
     """For a thread pool of docker runs whose caller is ending (Ctrl-C, or SIGTERM or SIGHUP in containers_stopped()):
     start none of its jobs that have not started, and stop the containers of those that have. Else the pool's threads
@@ -623,14 +638,25 @@ def abandon(pool):
 def in_threads(function, items, workers):
     """function(item) for each of `items`, at most `workers` at once, each in a thread of its own: what each call
     returned, or the exception it raised, in the order of `items`. If Ctrl-C, or a signal of containers_stopped(),
-    stops the wait, the calls are abandoned (abandon()) and it is raised again. Each pool of docker runs runs here."""
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(function, item) for item in items]
-        try:
-            concurrent.futures.wait(futures)
-        except (KeyboardInterrupt, SystemExit):
-            abandon(pool)
-            raise
+    stops the submission or the wait, the calls are abandoned (abandon()), a call that runs starts no command after
+    that (stopping()), and the stop is raised again at once: a wait for the calls that run would delay the end, and
+    containers_stopped() then stops a container that one of them started meanwhile. Each pool of docker runs runs
+    here."""
+    stop = threading.Event()
+
+    def call(item):
+        _POOL.stop = stop
+        return function(item)
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    try:
+        futures = [pool.submit(call, item) for item in items]
+        concurrent.futures.wait(futures)
+    except (KeyboardInterrupt, SystemExit):
+        stop.set()
+        abandon(pool)
+        raise
+    pool.shutdown()
     outcomes = []
     for future in futures:
         error = future.exception()
@@ -642,7 +668,9 @@ class InOrder:
     """The output of calls that run at once, shown as it would be if they had run one after another, in their order.
     The first call's output goes to standard output as it comes; each later call's is held until every call before it
     has ended, is then shown, and from then on goes out as it comes. After cut(index), the output of each call after
-    `index` is never shown. stream(index) is the stream that the call `index` writes to (say()'s and run()'s `log`)."""
+    `index` is never shown. stream(index) is the stream that the call `index` writes to (say()'s and run()'s `log`).
+    What a call's command writes after the call has returned (a process that it left behind, which kept the command's
+    output open past run()'s wait) goes out when it comes, as it did when the calls ran one after another."""
 
     class Stream:
         """What one call writes to: write() and flush(), as print() and run() use them."""
@@ -687,10 +715,10 @@ class InOrder:
                     InOrder.show("".join(self.held[self.turn]))
                     self.held[self.turn].clear()
 
-    def cut(self, index):
-        """Never show the output of a call after `index`."""
+    def cut(self, index=None):
+        """Never show the output of a call after `index`, or after the call whose output goes out now if None."""
         with self.lock:
-            self.shown = min(self.shown, index + 1)
+            self.shown = min(self.shown, (self.turn if index is None else index) + 1)
             for later in self.held[self.shown:]:
                 later.clear()
 
@@ -704,9 +732,11 @@ class InOrder:
 def in_order(function, items, workers):
     """function(item, log) for each of `items`, at most `workers` at once (in_threads), and what they print and how a
     failure ends them as one after another would have: each call prints to `log`, its stream of InOrder, so that the
-    output reads in the order of `items`. Once a call raises, no call after it starts, and what the calls after it that
-    had started print is never shown; its exception is raised once every call has ended, unless a call before it raised
-    too, whose exception is raised in its place. Return what each call returned, None for one that did not start."""
+    output reads in the order of `items`. Once a call raises, no call after it is started, and what the calls after it
+    that had already started print is never shown (such a call runs to its end); its exception is raised once every
+    call has ended, unless a call before it raised too, whose exception is raised in its place. If Ctrl-C, or a signal
+    of containers_stopped(), stops it, the output of each call after the one whose output goes out now is never shown,
+    as no call after it would have started. Return what each call returned, None for one that did not start."""
     items = list(items)
     order = InOrder(len(items))
     lock = threading.Lock()
@@ -728,7 +758,11 @@ def in_order(function, items, workers):
         finally:
             order.end(index)
 
-    outcomes = in_threads(call, range(len(items)), workers)
+    try:
+        outcomes = in_threads(call, range(len(items)), workers)
+    except (KeyboardInterrupt, SystemExit):
+        order.cut()
+        raise
     for outcome in outcomes:
         if isinstance(outcome, BaseException):
             raise outcome
