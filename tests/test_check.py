@@ -553,6 +553,9 @@ class TestNoDefaultAttestation:
             patch.setattr(check_build.shutil, "which", lambda name: f"/usr/bin/{name}")
             patch.setenv("DOCKER_HOST", "unix:///run/another-docker.sock")
             patch.delenv("BUILDX_NO_DEFAULT_ATTESTATIONS", raising=False)
+            # A token in the caller's own environment reaches docker, as before; the test removes it to see that a
+            # public library's build adds none.
+            patch.delenv(check_build.GIT_TOKEN_ENV, raising=False)
             build()
         return seen
 

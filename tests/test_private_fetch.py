@@ -593,6 +593,9 @@ class TestWhereTheTokenIsNot:
 
         with pytest.MonkeyPatch.context() as patch, contextlib.redirect_stdout(io.StringIO()):
             patch.setattr(check_build, "run", stub)
+            # A token in the caller's own environment reaches docker, as before; removed, so that what the build adds
+            # is what the tests see.
+            patch.delenv(check_build.GIT_TOKEN_ENV, raising=False)
             check_build.build_project(job, "a" * 40, "builder", "tag", directory, token=TOKEN if private else None)
         return seen["argv"], seen["env"]
 
