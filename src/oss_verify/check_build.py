@@ -635,13 +635,14 @@ def abandon(pool):
     stop_containers()
 
 
-def in_threads(function, items, workers):
+def in_threads(function, items, workers, on_stop=None):
     """function(item) for each of `items`, at most `workers` at once, each in a thread of its own: what each call
     returned, or the exception it raised, in the order of `items`. If Ctrl-C, or a signal of containers_stopped(),
-    stops the submission or the wait, the calls are abandoned (abandon()), a call that runs starts no command after
-    that (stopping()), and the stop is raised again at once: a wait for the calls that run would delay the end, and
-    containers_stopped() then stops a container that one of them started meanwhile. Each pool of docker runs runs
-    here."""
+    stops the submission or the wait: on_stop() runs, if given; the calls are abandoned (abandon()); a call that runs
+    starts no command through run() or output() after that (stopping()); and until each call that runs has ended, this
+    process's containers are stopped again each second, for a call that started a container meanwhile (one that was
+    between stopping() and its container, or that starts a command another way). Then the stop is raised again. A
+    second signal stops that wait, as containers_stopped() says. Each pool of docker runs runs here."""
     stop = threading.Event()
 
     def call(item):
@@ -649,12 +650,19 @@ def in_threads(function, items, workers):
         return function(item)
 
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    futures = []
     try:
-        futures = [pool.submit(call, item) for item in items]
+        for item in items:
+            futures.append(pool.submit(call, item))
         concurrent.futures.wait(futures)
     except (KeyboardInterrupt, SystemExit):
         stop.set()
+        if on_stop is not None:
+            on_stop()
         abandon(pool)
+        while not all(future.done() for future in futures):
+            time.sleep(1)
+            stop_containers()
         raise
     pool.shutdown()
     outcomes = []
@@ -758,11 +766,7 @@ def in_order(function, items, workers):
         finally:
             order.end(index)
 
-    try:
-        outcomes = in_threads(call, range(len(items)), workers)
-    except (KeyboardInterrupt, SystemExit):
-        order.cut()
-        raise
+    outcomes = in_threads(call, range(len(items)), workers, on_stop=order.cut)
     for outcome in outcomes:
         if isinstance(outcome, BaseException):
             raise outcome

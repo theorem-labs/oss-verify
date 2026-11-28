@@ -1096,46 +1096,56 @@ class TestContainerCleanup:
             patch.setattr(check_build.concurrent.futures, "wait", wait)
             patch.setattr(check_build, "stop_containers", stop_containers)
             check_build.in_threads(job, range(4), 1)
-        assert (started, stopped) == ([0], [True])
+        # abandon() stops the running call's containers; later passes may stop them again until the call has ended.
+        assert started == [0] and stopped and all(stopped)
 
     @pytest.mark.parametrize("stop", [KeyboardInterrupt(), SystemExit(143)],
                              ids=["KeyboardInterrupt", "SystemExit"])
-    def test_after_an_interrupt_a_running_call_starts_no_command(self, stop):
+    def test_after_an_interrupt_a_running_call_starts_no_command_and_its_containers_are_stopped(self, stop):
         """Ctrl-C, or SIGTERM or SIGHUP, while a call runs but has not started its command (a build in
-        empty_directory, before its docker run): in_threads() raises at once, without a wait for the call, and the
-        call's run() and output() start nothing, so no container starts after stop_containers() ran."""
-        running, released, done, attempts = threading.Event(), threading.Event(), threading.Event(), []
+        empty_directory, before its docker run): its run() and output() start nothing after the first pass of
+        stop_containers(). A container that it started meanwhile in another way (a docker run already past
+        stopping(), or check_checks' own subprocess.run) is stopped by a later pass, and in_threads() raises only once
+        the call has ended, so no container outlives the run."""
+        running, passes, attempts, ended = threading.Event(), [], [], threading.Event()
+
+        def until(condition):
+            deadline = time.monotonic() + 20
+            while not condition() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert condition()
 
         def job(n):
             running.set()
-            assert released.wait(20)  # until in_threads() has raised
+            until(lambda: passes)  # abandon()'s pass
             for start in (lambda: check_build.run("true", quiet=True), lambda: check_build.output("true")):
                 try:
                     start()
                     attempts.append("started")
                 except check_build.Failed as failure:
                     attempts.append(str(failure))
-            done.set()
+            seen = len(passes)  # a container started meanwhile: it ends at the next pass
+            until(lambda: len(passes) > seen)
+            ended.set()
 
         def wait(futures, *args, **kwargs):
             assert running.wait(20)
             raise stop
 
-        began = time.monotonic()
         with pytest.MonkeyPatch.context() as patch, pytest.raises(type(stop)):
             patch.setattr(check_build.concurrent.futures, "wait", wait)
-            patch.setattr(check_build, "stop_containers", lambda: None)
+            patch.setattr(check_build, "stop_containers", lambda: passes.append(True))
             check_build.in_threads(job, [0], 1)
-        assert time.monotonic() - began < 10, "in_threads() waited for the running call"
-        released.set()
-        assert done.wait(20)
+        assert ended.is_set(), "in_threads() raised before the running call ended"
         assert attempts == ["oss-verify check is ending: no command starts"] * 2
+        assert len(passes) >= 2
         # The main thread is no call of a pool: its commands start as before.
         assert check_build.run("true", quiet=True) == 0
 
     def test_after_an_interrupt_no_later_call_s_output_is_shown(self):
-        """Ctrl-C while call 0 prints and call 1 has printed: call 0's output, which went out as it came, stays, and
-        call 1's is never shown, as one after another call 1 would not have started."""
+        """Ctrl-C while call 0's output goes out and call 1's is held; call 0 then ends while the containers are being
+        stopped: call 0's output stays, and call 1's is never shown, as one after another call 1 would not have
+        started."""
         printed, released = threading.Event(), threading.Event()
 
         def job(n, log):
@@ -1149,13 +1159,15 @@ class TestContainerCleanup:
             assert printed.wait(20)
             raise KeyboardInterrupt
 
+        def stop_containers():
+            released.set()
+            time.sleep(0.2)  # the calls end now, during the pass, and print their last line
+
         with pytest.MonkeyPatch.context() as patch, contextlib.redirect_stdout(io.StringIO()) as output:
             patch.setattr(check_build.concurrent.futures, "wait", wait)
-            patch.setattr(check_build, "stop_containers", lambda: None)
+            patch.setattr(check_build, "stop_containers", stop_containers)
             with pytest.raises(KeyboardInterrupt):
                 check_build.in_order(job, range(2), 2)
-            released.set()
-            time.sleep(0.5)  # the calls end now and print their last line
         assert output.getvalue() == "0a\n0b\n"
 
     def test_abandon_starts_no_queued_job_and_stops_the_running_one(self):
