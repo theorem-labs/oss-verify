@@ -572,10 +572,10 @@ class TestWhereTheTokenIsNot:
         assert environment[check_build.GIT_TOKEN_ENV] == TOKEN
         assert [argument for argument in argv if argument.startswith("--build-arg")] == ["--build-arg"] * 3
 
-    def test_the_build_of_a_public_library_passes_no_secret_and_no_environment(self, tmp_path):
+    def test_the_build_of_a_public_library_passes_no_secret_and_no_token(self, tmp_path):
         argv, environment = self.build(tmp_path, private=False, mount=False)
         assert "--secret" not in argv
-        assert environment is None
+        assert check_build.GIT_TOKEN_ENV not in environment
 
     def build(self, directory, *, private, mount):
         """Run build_project in `directory` with docker stubbed out, and return the argv and environment it would
