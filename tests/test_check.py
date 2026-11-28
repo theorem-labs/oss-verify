@@ -63,6 +63,14 @@ def raises(error):
     return stand_in
 
 
+def until(condition, seconds=20):
+    """Wait until condition() holds, for at most `seconds`; fail if it does not."""
+    deadline = time.monotonic() + seconds
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert condition()
+
+
 class TestRebuild:
     """manifest.rebuild: the block that oss-verify check --twice adds to the manifest."""
 
@@ -1072,11 +1080,10 @@ class TestContainerCleanup:
 
     @pytest.mark.parametrize("stop", [KeyboardInterrupt(), SystemExit(143)],
                              ids=["KeyboardInterrupt", "SystemExit"])
-    def test_in_threads_abandons_its_calls_when_its_wait_is_stopped(self, stop):
+    def test_in_threads_stops_its_calls_when_its_wait_is_stopped(self, stop):
         """Ctrl-C, or SIGTERM or SIGHUP through containers_stopped(), while in_threads() waits: no queued call starts,
         the containers of the running one are stopped, and the stop is raised again. Both pools of docker runs, the
         binaries' runs (check_binaries) and the breakages (check_checks), run in in_threads()."""
-        import threading
         running, released, started, stopped = threading.Event(), threading.Event(), [], []
 
         def job(n):
@@ -1084,7 +1091,7 @@ class TestContainerCleanup:
             running.set()
             released.wait(20)  # until its container is removed
 
-        def wait(futures, *args, **kwargs):  # stopped once a call runs
+        def wait(done):  # stopped once a call runs
             assert running.wait(20)
             raise stop
 
@@ -1093,10 +1100,10 @@ class TestContainerCleanup:
             released.set()
 
         with pytest.MonkeyPatch.context() as patch, pytest.raises(type(stop)):
-            patch.setattr(check_build.concurrent.futures, "wait", wait)
+            patch.setattr(check_build, "wait_for_calls", wait)
             patch.setattr(check_build, "stop_containers", stop_containers)
             check_build.in_threads(job, range(4), 1)
-        # abandon() stops the running call's containers; later passes may stop them again until the call has ended.
+        # The first pass stops the running call's containers; later passes may stop them again until it has ended.
         assert started == [0] and stopped and all(stopped)
 
     @pytest.mark.parametrize("stop", [KeyboardInterrupt(), SystemExit(143)],
@@ -1108,12 +1115,6 @@ class TestContainerCleanup:
         stopping(), or check_checks' own subprocess.run) is stopped by a later pass, and in_threads() raises only once
         the call has ended, so no container outlives the run."""
         running, passes, attempts, ended = threading.Event(), [], [], threading.Event()
-
-        def until(condition):
-            deadline = time.monotonic() + 20
-            while not condition() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert condition()
 
         def job(n):
             running.set()
@@ -1128,12 +1129,12 @@ class TestContainerCleanup:
             until(lambda: len(passes) > seen)
             ended.set()
 
-        def wait(futures, *args, **kwargs):
+        def wait(done):
             assert running.wait(20)
             raise stop
 
         with pytest.MonkeyPatch.context() as patch, pytest.raises(type(stop)):
-            patch.setattr(check_build.concurrent.futures, "wait", wait)
+            patch.setattr(check_build, "wait_for_calls", wait)
             patch.setattr(check_build, "stop_containers", lambda: passes.append(True))
             check_build.in_threads(job, [0], 1)
         assert ended.is_set(), "in_threads() raised before the running call ended"
@@ -1155,7 +1156,7 @@ class TestContainerCleanup:
             assert released.wait(20)
             check_build.say(f"{n}b", log)
 
-        def wait(futures, *args, **kwargs):
+        def wait(done):
             assert printed.wait(20)
             raise KeyboardInterrupt
 
@@ -1164,30 +1165,73 @@ class TestContainerCleanup:
             time.sleep(0.2)  # the calls end now, during the pass, and print their last line
 
         with pytest.MonkeyPatch.context() as patch, contextlib.redirect_stdout(io.StringIO()) as output:
-            patch.setattr(check_build.concurrent.futures, "wait", wait)
+            patch.setattr(check_build, "wait_for_calls", wait)
             patch.setattr(check_build, "stop_containers", stop_containers)
             with pytest.raises(KeyboardInterrupt):
                 check_build.in_order(job, range(2), 2)
         assert output.getvalue() == "0a\n0b\n"
 
-    def test_abandon_starts_no_queued_job_and_stops_the_running_one(self):
-        import concurrent.futures
-        import threading
-        running, released, started = threading.Event(), threading.Event(), []
+    @pytest.mark.parametrize("stop", [KeyboardInterrupt(), SystemExit(143)],
+                             ids=["KeyboardInterrupt", "SystemExit"])
+    def test_a_stop_while_the_threads_start_waits_for_the_call_that_took_its_item(self, stop):
+        """Ctrl-C, or SIGTERM or SIGHUP, after the first thread has started and its call has taken its item, but before
+        in_threads() has started the second thread: start_thread() raises then, so the moment is certain. That call
+        counts as running, so a container it started meanwhile is stopped by a later pass, in_threads() raises only
+        once the call has ended, and no other call starts."""
+        running, ended, started, passes, threads = threading.Event(), threading.Event(), [], [], []
 
         def job(n):
             started.append(n)
             running.set()
-            released.wait(20)  # until its container is removed
+            until(lambda: passes)  # the first pass
+            seen = len(passes)  # a container started after it, by a docker run already past stopping()
+            until(lambda: len(passes) > seen)
+            ended.set()
 
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(check_build, "stop_containers", released.set)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                futures = [pool.submit(job, n) for n in range(4)]
-                assert running.wait(20)
-                check_build.abandon(pool)
-        assert started == [0]
-        assert all(future.cancelled() for future in futures[1:])
+        def start_thread(thread):
+            thread.start()
+            threads.append(thread)
+            assert running.wait(20)
+            raise stop
+
+        with pytest.MonkeyPatch.context() as patch, pytest.raises(type(stop)):
+            patch.setattr(check_build, "start_thread", start_thread)
+            patch.setattr(check_build, "stop_containers", lambda: passes.append(True))
+            check_build.in_threads(job, range(3), 2)
+        assert ended.is_set(), "in_threads() raised before the call that took its item ended"
+        assert (started, len(threads)) == ([0], 1)
+        assert len(passes) >= 2
+
+    def test_a_second_stop_during_the_passes_ends_the_wait_and_no_thread_holds_the_process(self):
+        """A second SIGTERM while in_threads() stops the containers of a call that does not end (the second pass of
+        stop_containers() raises it, so the moment is certain): in_threads() raises it at once, and the call's thread
+        is a daemon thread, which does not keep the process from ending."""
+        running, release, threads, passes = threading.Event(), threading.Event(), [], []
+
+        def job(n):
+            threads.append(threading.current_thread())
+            running.set()
+            release.wait(60)  # a command that does not end
+
+        def wait(done):
+            assert running.wait(20)
+            raise SystemExit(143)
+
+        def stop_containers():
+            passes.append(True)
+            if len(passes) == 2:
+                raise SystemExit(143)
+
+        began = time.monotonic()
+        try:
+            with pytest.MonkeyPatch.context() as patch, pytest.raises(SystemExit):
+                patch.setattr(check_build, "wait_for_calls", wait)
+                patch.setattr(check_build, "stop_containers", stop_containers)
+                check_build.in_threads(job, [0], 1)
+            assert time.monotonic() - began < 10
+            assert threads[0].is_alive() and threads[0].daemon
+        finally:
+            release.set()
 
 
 class TestInOrder:

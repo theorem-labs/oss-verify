@@ -8,7 +8,6 @@
 oss-verify check imports this module; it is not run on its own.
 """
 import codecs
-import concurrent.futures
 import contextlib
 import dataclasses
 import hashlib
@@ -616,59 +615,91 @@ def stop_containers():
     remove_containers(*_docker("ps", "-aq", "--filter", f"label={RUN_LABEL}={RUN}").split())
 
 
-# In a thread of in_threads(): the event that its pool sets when the pool is abandoned (stopping()).
+# In a thread of in_threads(): the event that the stop of its calls sets (stopping()).
 _POOL = threading.local()
 
 
 def stopping():
-    """Whether this thread runs a call of a pool that in_threads() abandoned: then run() and output() start no command,
+    """Whether this thread runs a call of in_threads() that has been stopped: then run() and output() start no command,
     so a call that runs when oss-verify check ends starts no container after its containers were stopped."""
     stop = getattr(_POOL, "stop", None)
     return stop is not None and stop.is_set()
 
 
-def abandon(pool):
-    """For a thread pool of docker runs whose caller is ending (Ctrl-C, or SIGTERM or SIGHUP in containers_stopped()):
-    start none of its jobs that have not started, and stop the containers of those that have. Else the pool's threads
-    would run every job to its time limit before oss-verify check could end."""
-    pool.shutdown(wait=False, cancel_futures=True)
-    stop_containers()
+def start_thread(thread):
+    """Start one of in_threads()'s threads. A test stops in_threads() here, between two starts."""
+    thread.start()
+
+
+def wait_for_calls(done):
+    """Wait until `done` is set: every call of in_threads() has ended. A signal stops the wait. A test stops
+    in_threads() here."""
+    done.wait()
 
 
 def in_threads(function, items, workers, on_stop=None):
     """function(item) for each of `items`, at most `workers` at once, each in a thread of its own: what each call
-    returned, or the exception it raised, in the order of `items`. If Ctrl-C, or a signal of containers_stopped(),
-    stops the submission or the wait: on_stop() runs, if given; the calls are abandoned (abandon()); a call that runs
-    starts no command through run() or output() after that (stopping()); and until each call that runs has ended, this
-    process's containers are stopped again each second, for a call that started a container meanwhile (one that was
-    between stopping() and its container, or that starts a command another way). Then the stop is raised again. A
-    second signal stops that wait, as containers_stopped() says. Each pool of docker runs runs here."""
-    stop = threading.Event()
+    returned, or the exception it raised, in the order of `items`. Each pool of docker runs runs here.
 
-    def call(item):
+    If Ctrl-C, or a signal of containers_stopped(), stops it while it starts its threads or waits for them: on_stop()
+    runs, if given; no call that has not taken its item starts; a call that runs starts no command through run() or
+    output() (stopping()); and until each call that runs has ended, this process's containers are stopped, and again
+    each second, for a call that started a container another way or in the moment before the stop (a docker run
+    already past stopping(), or check_checks' own subprocess.run). Then the stop is raised again.
+
+    A call counts as running from the moment it takes its item, under the lock under which it reads the stop too: so
+    no call that runs is missed, wherever the stop falls among the starts of the threads. The threads are daemon
+    threads: a second signal stops the wait, as containers_stopped() says, and the process then ends without a wait for
+    a call that does not end, as it did when the calls ran in the main thread."""
+    items = list(items)
+    outcomes = [None] * len(items)
+    stop, done, lock = threading.Event(), threading.Event(), threading.Lock()
+    running = set()  # the calls that have taken their item and not ended
+    taken = 0  # how many items the calls have taken, in order
+    count = min(max(1, workers), len(items))
+    alive = count
+
+    def worker():
+        nonlocal taken, alive
         _POOL.stop = stop
-        return function(item)
+        try:
+            while True:
+                with lock:
+                    if stop.is_set() or taken == len(items):
+                        return
+                    index, taken = taken, taken + 1
+                    running.add(index)
+                try:
+                    outcomes[index] = function(items[index])
+                except BaseException as error:
+                    outcomes[index] = error
+                finally:
+                    with lock:
+                        running.discard(index)
+        finally:
+            with lock:
+                alive -= 1
+                if alive == 0:
+                    done.set()
 
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
-    futures = []
+    if count == 0:
+        return outcomes
     try:
-        for item in items:
-            futures.append(pool.submit(call, item))
-        concurrent.futures.wait(futures)
+        for _ in range(count):
+            start_thread(threading.Thread(target=worker, name="in_threads", daemon=True))
+        wait_for_calls(done)
     except (KeyboardInterrupt, SystemExit):
         stop.set()
         if on_stop is not None:
             on_stop()
-        abandon(pool)
-        while not all(future.done() for future in futures):
+        stop_containers()
+        while True:
+            with lock:
+                if not running:
+                    break
             time.sleep(1)
             stop_containers()
         raise
-    pool.shutdown()
-    outcomes = []
-    for future in futures:
-        error = future.exception()
-        outcomes.append(error if error is not None else future.result())
     return outcomes
 
 
