@@ -807,18 +807,22 @@ def shards():
 
 def run_the_tests_step(tmp_path, last_line, status=0, job="suite", shard=None):
     """Run the TESTS_STEP of tests.yaml's `job`, with its own env, the workflow's DOCKER_TESTS and, for docker, the
-    matrix values of `shard` (the first by default), a stand-in nproc that says 3, and a stand-in python3 that records
-    its arguments and the PYTHONSAFEPATH it gets, prints `last_line` as pytest's last line, and exits `status`. Each
-    pytest-xdist worker inherits that environment (the step's comment). Return the step's exit status, its output, and
-    pytest's arguments after -m pytest."""
+    matrix values of `shard` (the first by default), a stand-in nproc that says 3, a stand-in lscpu that gives 2 cores
+    (one of them listed twice) and the model "Stand-in CPU 1", and a stand-in python3 that records its arguments and the
+    PYTHONSAFEPATH it gets, prints `last_line` as pytest's last line, and exits `status`. Each pytest-xdist worker
+    inherits that environment (the step's comment). Return the step's exit status, its output, and pytest's arguments
+    after -m pytest."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     bin = tmp_path / "bin"
     bin.mkdir()
     (bin / "nproc").write_text("#!/bin/sh\necho 3\n")
+    (bin / "lscpu").write_text('#!/bin/sh\nif [ "$1" = -p=CORE,SOCKET ]; then\n'
+                               '  printf "# The following is the parsable format\\n# Core,Socket\\n0,0\\n0,0\\n1,0\\n"\n'
+                               'else\n  printf "Architecture:  x86_64\\nModel name:    Stand-in CPU 1\\n"\nfi\n')
     (bin / "python3").write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$ARGV"\n'
                                  'printf "%s\\n" "${PYTHONSAFEPATH-unset}" > "$ARGV.safepath"\n'
                                  f'echo "SKIPPED [1] tests/test_x.py:1: a reason"\necho {last_line!r}\nexit {status}\n')
-    for name in ("nproc", "python3"):
+    for name in ("nproc", "lscpu", "python3"):
         (bin / name).chmod(0o755)
     flow = workflow("tests.yaml")
     tests = step(flow["jobs"][job], TESTS_STEP[job])
@@ -826,7 +830,8 @@ def run_the_tests_step(tmp_path, last_line, status=0, job="suite", shard=None):
     if job == "docker":
         [entry] = [e for e in flow["jobs"]["docker"]["strategy"]["matrix"]["include"]
                    if e["shard"] == (shard or shards()[0][0])]
-        matrix = {"${{ matrix.tests }}": entry["tests"], "${{ matrix.workers }}": str(entry["workers"])}
+        matrix = {"${{ matrix.tests }}": entry["tests"], "${{ matrix.workers }}": str(entry["workers"]),
+                  "${{ matrix.shard }}": entry["shard"]}
     env = {name: matrix.get(value, value) for name, value in tests["env"].items()}
     ambient = {name: value for name, value in os.environ.items() if name != "PYTHONSAFEPATH"}
     run = subprocess.run(["bash", "-e", "-c", tests["run"]], cwd=tmp_path, capture_output=True, text=True,
@@ -886,9 +891,9 @@ def test_every_docker_test_is_in_exactly_one_shard():
     docker = collected(*workflow("tests.yaml")["env"]["DOCKER_TESTS"].split())
     groups = {shard: collected(*tests) for shard, _, tests in shards()}
     assert twice_or_never(groups.values(), docker) == (set(), set(), set())
-    python = {test for test in groups["python"]}
-    assert python and all("::PythonBuilder::" in test for test in python), python
-    left_out = twice_or_never([g for shard, g in groups.items() if shard != "python"], docker)
+    python = {test for test in docker if "::PythonBuilder::" in test}
+    assert python, docker
+    left_out = twice_or_never([group - python for group in groups.values()], docker)
     assert left_out == (python, set(), set()), left_out
     doubled = twice_or_never([*groups.values(), python], docker)
     assert doubled == (set(), python, set()), doubled
@@ -1006,16 +1011,18 @@ def test_each_class_of_a_docker_shard_finds_the_images_it_needs_there(tmp_path):
     """Each shard of docker pulls the toolchain images, and makes the frame-pointer images, that its classes need: where
     Docker has only the images that the shard's IMAGES_STEP pulled, with its TESTS_STEP's env, no class of the shard,
     and no test of one, skips. Each class asks Docker for the images it needs in its own skipUnless or skipif, so this
-    reads its need from there. The classes read are all that pytest collects of the shard. Controls: the shard python
-    without the Python image, and the shard c without its frame-pointer row, are found, and so is a step that makes a
-    frame-pointer image and does not pull it."""
+    reads its need from there. The classes read are all that pytest collects of the shard. Controls: the shard
+    python-records without the Python image, and the shard c without its frame-pointer row, are found, and so is a step
+    that makes a frame-pointer image and does not pull it."""
     for shard, _, tests in shards():
         skips = shard_skips(tmp_path / shard, shard)
         assert set(skips) == {"::".join(test.split("::")[:2]) for test in collected(*tests)}, (shard, skips)
         assert {name: why for name, why in skips.items() if why} == {}, shard
-    python = shard_skips(tmp_path / "python-on-c", "python", languages="c")
-    assert list(python) == ["tests/test_builder.py::PythonBuilder"], python
-    assert "the Python toolchain image" in python["tests/test_builder.py::PythonBuilder"], python
+    python = shard_skips(tmp_path / "python-on-c", "python-records", languages="c")
+    python_classes = {"tests/test_builder.py::PythonBuilder", "tests/test_builder.py::CheckoutModes"}
+    assert {name for name, why in python.items() if why} == python_classes, python
+    for name in python_classes:
+        assert "the Python toolchain image" in python[name], python
     c = shard_skips(tmp_path / "c-without-frame-pointers", "c", frame_pointers="")
     assert {name for name, why in c.items() if why} == {"tests/test_builder.py::FramePointersC"}, c
     assert "OV_FP_TOOLCHAIN_C" in c["tests/test_builder.py::FramePointersC"], c
@@ -1106,6 +1113,32 @@ def test_the_tests_step_fails_when_a_test_skips(tmp_path, job, last_line, status
     code, out, _ = run_the_tests_step(tmp_path, last_line, status, job=job)
     assert (code != 0) == fails, out
     assert ("::error::A test skipped here" in out) == (fails and status == 0), out
+
+
+# The CPU line of the docker step The Docker tests, as it reads with run_the_tests_step's stand-ins: 3 CPUs, 2 cores
+# and the model "Stand-in CPU 1".
+CPU_LINE = re.compile(
+    r"cpu of docker \((?P<shard>[^)]*)\): wall [0-9]+\.[0-9] s; "
+    r"pytest's own processes \(GNU time\): user [0-9]+\.[0-9] s, system [0-9]+\.[0-9] s; "
+    r"the whole runner over the same span, its agent and daemons too \(/proc/stat\): "
+    r"user [0-9]+\.[0-9] s, system [0-9]+\.[0-9] s, "
+    r"\(user \+ system\) / wall ([0-9]+\.[0-9]{2}|none \(no wall time\)), "
+    r"of at most 3: 3 CPUs, 2 cores, Stand-in CPU 1")
+
+
+@pytest.mark.parametrize("status", [0, 1])
+def test_each_docker_shard_prints_its_cpu_line_and_keeps_pytests_status(tmp_path, status):
+    """The step The Docker tests of each shard prints one CPU line after pytest, whether pytest passes or fails, and
+    still exits with pytest's status. The line names the shard and gives the wall time and pytest's own CPU (GNU time),
+    the whole runner's CPU over the same span (/proc/stat), and what that is read against: nproc's CPUs, the cores that
+    lscpu lists (a core listed twice, as its two threads are, counts once) and the CPU model."""
+    for shard, _, _ in shards():
+        code, out, _ = run_the_tests_step(tmp_path / shard, "5 passed in 1.00s", status, job="docker", shard=shard)
+        assert code == status, out
+        lines = [line for line in out.splitlines() if line.startswith("cpu of docker")]
+        assert len(lines) == 1, out
+        found = CPU_LINE.fullmatch(lines[0])
+        assert found and found["shard"] == shard, lines[0]
 
 
 def test_a_newer_run_of_a_pull_request_or_of_main_cancels_the_older():
@@ -1245,6 +1278,15 @@ def test_triage_starts_only_for_projects_and_no_required_check_is_path_filtered_
         for event, spec in workflow(name)[True].items():
             if event != "push":
                 assert not {"paths", "paths-ignore"} & set(spec or {}), f"{name}: {event} has a paths filter"
+
+
+def test_build_starts_only_for_a_pull_request_into_main():
+    """build.yaml's branch filter, either key: review.yml takes each Build run as a run of the open pull request into
+    the default branch from the run's head repository and branch, at its head commit. So a run for a pull request into
+    another branch would give the pull request into main from the same branch and commit a second review, and a second
+    count of the daily cap."""
+    pull_request = workflow("build.yaml")[True]["pull_request"]
+    assert {key: value for key, value in pull_request.items() if key.startswith("branches")} == {"branches": ["main"]}
 
 
 @pytest.mark.parametrize("files, want", [

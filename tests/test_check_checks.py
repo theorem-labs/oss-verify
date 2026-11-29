@@ -30,7 +30,7 @@ from oss_verify import validate
 from test_enroll_dispatch import marked_encrypted  # noqa: E402
 # The workflow tests' workflow reader, expression evaluator, job graph, collector and step runner with a stand-in gh,
 # review.yml and its jobs, and route's outputs for each kind of item.
-from test_outside_screen import (ITEMS, REVIEW, REVIEW_JOBS, Runner, comment_job_env, evaluate,  # noqa: E402
+from test_outside_screen import (ITEMS, REVIEW, REVIEW_JOBS, Runner, as_text, comment_job_env, evaluate,  # noqa: E402
                                  interpolated, read_workflow, required, run_graph, step)
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -2497,6 +2497,14 @@ class SeedHex(unittest.TestCase):
     """review-gather's seeds/<target>.hex.txt: the first 512 bytes of each of the first 200 inputs of a seed corpus, in
     hexadecimal. The seed corpus is a zip in the pull request's projects/<name>/."""
 
+    @staticmethod
+    def script():
+        """The python script that review-gather runs on each seed corpus, as `python3 -P - <zip> <hex file>`."""
+        gather = (ROOT / ".github" / "scripts" / "review-gather").read_text()
+        opener = "python3 -P - \"$zip\" \"$out/seeds/$target.hex.txt\" <<'EOF'\n"
+        start = gather.index(opener) + len(opener)
+        return gather[start:gather.index("\nEOF\n", start) + 1]
+
     def test_a_member_of_64_mib_in_a_small_zip_is_read_in_little_memory(self):
         """A deflated member and a bzip2 member each hold 64 MiB of spaces, in a zip of less than 1 MiB. The script of
         review-gather runs in this process, so that tracemalloc sees its memory. It takes less than 16 MiB: a read of
@@ -2506,10 +2514,7 @@ class SeedHex(unittest.TestCase):
         password."""
         import tracemalloc
         from unittest import mock
-        gather = (ROOT / ".github" / "scripts" / "review-gather").read_text()
-        opener = "python3 -P - \"$zip\" \"$out/seeds/$target.hex.txt\" <<'EOF'\n"
-        start = gather.index(opener) + len(opener)
-        script = gather[start:gather.index("\nEOF\n", start) + 1]
+        script = self.script()
         stored, deflated, spaces, size = bytes(range(256)) * 3, b"seed " * 200, b" " * (1 << 20), 64 << 20
         with tempfile.TemporaryDirectory() as directory:
             corpus, hex_file = pathlib.Path(directory) / "x_seed_corpus.zip", pathlib.Path(directory) / "x.hex.txt"
@@ -2557,6 +2562,179 @@ class SeedHex(unittest.TestCase):
         self.assertEqual(members[f"== 'bzip2-64-mib': {size} bytes"],
                          ["(not read: compression method 12, not stored or deflated)"])
         self.assertEqual(members["== 'encrypted': 768 bytes"], ["(not read: encrypted)"])
+
+    # Three deflated inputs, for the tests of an input that cannot be read: the second, between two that are read.
+    INPUTS = {"first": b"first " * 100, "second": b"second " * 100, "third": bytes(range(256)) * 2}
+
+    @staticmethod
+    def entry(raw, info):
+        """Where the central directory entry of the member `info` starts in the zip `raw`. The end of central directory
+        record, the last 22 bytes, gives the offset of the first entry 16 bytes into it. An entry is 46 bytes, then its
+        name, extra field and comment, whose lengths are 28, 30 and 32 bytes into it; it gives the offset of its
+        member's local file header 42 bytes into it."""
+        def word(at, size):
+            return int.from_bytes(raw[at:at + size], "little")
+        at = word(len(raw) - 22 + 16, 4)
+        while word(at + 42, 4) != info.header_offset:
+            at += 46 + word(at + 28, 2) + word(at + 30, 2) + word(at + 32, 2)
+        return at
+
+    def flag(self, local, central):
+        """A change for second_of_three: set the bits `local` in the general purpose bit flag of the second input's
+        local file header, 6 bytes into it, and the bits `central` in that of its central directory entry, 8 bytes into
+        it."""
+        def change(raw, info):
+            for at, bits in ((info.header_offset + 6, local), (self.entry(raw, info) + 8, central)):
+                raw[at:at + 2] = (int.from_bytes(raw[at:at + 2], "little") | bits).to_bytes(2, "little")
+        return change
+
+    def second_of_three(self, change, before=""):
+        """Run the script, as review-gather runs it, on a zip of the three INPUTS, each deflated, after `change` has
+        changed its bytes: it gets them as a bytearray, and the ZipInfo of the second input. The python `before` runs
+        first, in the same process. Check that the script exits 0, that each input gets its line "== <name>: <size>
+        bytes", and that the first and the third get their rows. Return the lines that the second gets."""
+        with tempfile.TemporaryDirectory() as directory:
+            corpus, hex_file = pathlib.Path(directory) / "x_seed_corpus.zip", pathlib.Path(directory) / "x.hex.txt"
+            with zipfile.ZipFile(corpus, "w") as archive:
+                for name, data in self.INPUTS.items():
+                    archive.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
+            raw = bytearray(corpus.read_bytes())
+            with zipfile.ZipFile(corpus) as archive:
+                change(raw, archive.getinfo("second"))
+            corpus.write_bytes(bytes(raw))
+            with zipfile.ZipFile(corpus) as archive:
+                names = [info.filename for info in archive.infolist()]
+            run = subprocess.run([sys.executable, "-P", "-", str(corpus), str(hex_file)], input=before + self.script(),
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            lines = hex_file.read_text().splitlines()
+        members = {}
+        for line in lines:
+            if line.startswith("== "):
+                rows = members.setdefault(line, [])
+            else:
+                rows.append(line)
+        heads = [f"== {name!r}: {len(data)} bytes" for name, data in zip(names, self.INPUTS.values())]
+        self.assertEqual(list(members), heads)
+        for head, data in ((heads[0], self.INPUTS["first"]), (heads[2], self.INPUTS["third"])):
+            self.assertEqual(b"".join(bytes.fromhex(row[6:53]) for row in members[head]), data[:512], head)
+        return members[heads[1]]
+
+    def test_an_input_whose_data_cannot_be_read_gets_a_line_and_the_next_are_read(self):
+        """The second of three deflated inputs has a deflate stream that zlib cannot decompress (its first byte gives
+        the block type 3, which deflate does not have): it gets a line that says that it is not read, with the error,
+        and the first and the third get their rows."""
+        def corrupt(raw, info):
+            # The local header: 30 bytes, then the name and the extra field, whose lengths are at 26 and 28.
+            at = info.header_offset
+            at += 30 + int.from_bytes(raw[at + 26:at + 28], "little") + int.from_bytes(raw[at + 28:at + 30], "little")
+            raw[at:at + 4] = b"\xff" * 4
+        self.assertEqual(self.second_of_three(corrupt),
+                         ["(not read: error: Error -3 while decompressing data: invalid block type)"])
+
+    def test_an_input_of_compressed_patched_data_gets_a_line_and_the_next_are_read(self):
+        """open() raises NotImplementedError for a member whose bit 0x20 of the general purpose bit flag (compressed
+        patched data) is set. The second of three inputs has it set, in its local file header and in its central
+        directory entry, and bit 0x1 not set: it gets a line that says that it is not read, and why."""
+        self.assertEqual(self.second_of_three(self.flag(0x20, 0x20)), ["(not read: compressed patched data)"])
+
+    def test_an_input_of_strong_encryption_gets_a_line_and_the_next_are_read(self):
+        """open() raises NotImplementedError for a member whose bit 0x40 of the general purpose bit flag (strong
+        encryption) is set. The second of three inputs has it set, in its local file header and in its central
+        directory entry, and bit 0x1 not set: it gets a line that says that it is not read, and why."""
+        self.assertEqual(self.second_of_three(self.flag(0x40, 0x40)), ["(not read: strong encryption)"])
+
+    def test_an_input_with_two_reasons_gets_the_line_of_the_first(self):
+        """The reasons are tested in this order, and the first that holds is written: the compression method, bit 0x1
+        (encrypted), bit 0x20 (compressed patched data), bit 0x40 (strong encryption). open() raises for bits 0x20 and
+        0x40 before it looks at bit 0x1, so the order is the script's own. The second of three inputs has two reasons,
+        in its local file header and in its central directory entry: it gets the line of the first, and the next input
+        is read. The compression method is two bytes, 8 bytes into the local file header and 10 bytes into the central
+        directory entry."""
+        def method(value, bits):
+            def change(raw, info):
+                for at in (info.header_offset + 8, self.entry(raw, info) + 10):
+                    raw[at:at + 2] = value.to_bytes(2, "little")
+                self.flag(bits, bits)(raw, info)
+            return change
+        bzip2 = "(not read: compression method 12, not stored or deflated)"
+        for why, change, line in (("method 12 and bit 0x1", method(12, 0x1), bzip2),
+                                  ("method 12 and bit 0x20", method(12, 0x20), bzip2),
+                                  ("bits 0x1 and 0x20", self.flag(0x21, 0x21), "(not read: encrypted)"),
+                                  ("bits 0x1 and 0x40", self.flag(0x41, 0x41), "(not read: encrypted)"),
+                                  ("bits 0x20 and 0x40", self.flag(0x60, 0x60), "(not read: compressed patched data)")):
+            with self.subTest(why):
+                self.assertEqual(self.second_of_three(change), [line])
+
+    def test_an_input_whose_name_is_marked_utf_8_and_is_not_gets_a_line_and_the_next_are_read(self):
+        """open() raises UnicodeDecodeError, a ValueError, for a member whose local file header has bit 0x800 of the
+        general purpose bit flag set (its name is UTF-8) and a name that is not UTF-8. The second of three inputs has
+        the name b"s\\xffcond" in its local file header (30 bytes into it) and in its central directory entry (46 bytes
+        into it), and the bit set in its local file header alone, so that ZipFile() reads the entry's name as cp437 and
+        only open() fails: it gets a line that says that it is not read, with the error."""
+        def rename(raw, info):
+            for at in (info.header_offset + 30, self.entry(raw, info) + 46):
+                raw[at:at + 6] = b"s\xffcond"
+            self.flag(0x800, 0)(raw, info)
+        self.assertEqual(self.second_of_three(rename), [
+            "(not read: UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 1: invalid start byte)"])
+
+    def test_an_input_whose_read_raises_another_error_gets_a_line_and_the_next_are_read(self):
+        """An error of any type while the script opens or reads an input: RuntimeError stands for a type that no test
+        above names, so this test fails if the script catches only the types of those tests. A few lines of python that
+        run before the script make zipfile's read of the input "second" raise it. It gets a line that says that it is not
+        read, with the error, and the first and the third get their rows."""
+        before = ("import zipfile\n"
+                  "zipfile_read = zipfile.ZipExtFile.read\n"
+                  "def refuse(member, n=-1):\n"
+                  "    if member.name == 'second':\n"
+                  "        raise RuntimeError('the read of second fails')\n"
+                  "    return zipfile_read(member, n)\n"
+                  "zipfile.ZipExtFile.read = refuse\n")
+        self.assertEqual(self.second_of_three(lambda raw, info: None, before),
+                         ["(not read: RuntimeError: the read of second fails)"])
+
+    def test_a_corpus_whose_central_directory_holds_a_name_marked_utf_8_that_is_not_says_why_it_is_not_read(self):
+        """The same name b"s\\xffcond" with bit 0x800 set where a zip tool sets it, in the local file header and in the
+        central directory entry. Then ZipFile() itself raises UnicodeDecodeError while it reads the central directory,
+        before the loop, and unzip -l still lists every input. The hexadecimal file must still be written and say that
+        the inputs are not read, with the error: else the review reads a listing of the seed corpus with no
+        hexadecimal file and no reason."""
+        with tempfile.TemporaryDirectory() as directory:
+            corpus, hex_file = pathlib.Path(directory) / "x_seed_corpus.zip", pathlib.Path(directory) / "x.hex.txt"
+            with zipfile.ZipFile(corpus, "w") as archive:
+                for name, data in self.INPUTS.items():
+                    archive.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
+            raw = bytearray(corpus.read_bytes())
+            with zipfile.ZipFile(corpus) as archive:
+                info = archive.getinfo("second")
+            for at in (info.header_offset + 30, self.entry(raw, info) + 46):
+                raw[at:at + 6] = b"s\xffcond"
+            self.flag(0x800, 0x800)(raw, info)
+            corpus.write_bytes(bytes(raw))
+            run = subprocess.run([sys.executable, "-P", "-", str(corpus), str(hex_file)], input=self.script(),
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(hex_file.read_text(), "(not read: UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff "
+                             "in position 1: invalid start byte)\n", run.stderr)
+
+    def test_a_corpus_that_zipfile_refuses_with_another_error_says_why_it_is_not_read(self):
+        """An error of any type while ZipFile() reads the central directory: here RuntimeError, from a few lines of
+        python that run before the script and make ZipFile() raise it. The hexadecimal file holds the one line that
+        says why, and the script exits 0."""
+        before = ("import zipfile\n"
+                  "def refuse(archive, *args, **kwargs):\n"
+                  "    raise RuntimeError('the central directory cannot be read')\n"
+                  "zipfile.ZipFile.__init__ = refuse\n")
+        with tempfile.TemporaryDirectory() as directory:
+            corpus, hex_file = pathlib.Path(directory) / "x_seed_corpus.zip", pathlib.Path(directory) / "x.hex.txt"
+            with zipfile.ZipFile(corpus, "w") as archive:
+                for name, data in self.INPUTS.items():
+                    archive.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
+            run = subprocess.run([sys.executable, "-P", "-", str(corpus), str(hex_file)], input=before + self.script(),
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(hex_file.read_text(), "(not read: RuntimeError: the central directory cannot be read)\n")
 
 
 class ReviewJob(unittest.TestCase):
@@ -3260,6 +3438,49 @@ class SessionCache(unittest.TestCase):
         root = pathlib.PurePosixPath(os.path.commonpath(kept))
         landed = [str(pathlib.PurePosixPath(take["with"]["path"]) / path.relative_to(root)) for path in kept]
         self.assertEqual(landed, save["with"]["path"].split("\n"))
+
+    def test_the_session_job_saves_a_kept_session_whatever_the_review_jobs_result(self):
+        """The session job runs when the review job kept a session (its output session), whether the review job then
+        succeeded or failed, and not when it kept none: a step that fails after the upload loses no session."""
+        for kind in ("enrollment", "change"):
+            for result in ("success", "failure"):
+                for session, runs in (("4242", True), ("", False)):
+                    with self.subTest(kind=kind, review=result, session=session):
+                        review = {"comment": "Thanks.", "held_object": "", "session": session, "kind": kind}
+                        got, _ = run_graph(dict(ITEMS[kind], trust="writer"), results={"review": result},
+                                           outputs={"review": review})
+                        self.assertEqual(got["review"], result)
+                        self.assertEqual(got["session"] != "skipped", runs, got)
+
+    # The inputs of the pinned actions/cache/save and actions/cache/restore (v6.1.0) that have a default, and that
+    # default (their action.yml). GitHub evaluates an input's expressions before the action reads it, and the action
+    # reads it with its white space trimmed; an input set to its default changes nothing.
+    CACHE_DEFAULTS = {"enableCrossOsArchive": "false", "fail-on-cache-miss": "false", "lookup-only": "false"}
+
+    def test_the_save_and_each_restore_take_the_same_paths_and_no_other_input_but_their_keys(self):
+        """actions/cache finds an entry only under the version that its inputs make (the paths, and
+        enableCrossOsArchive with the compression). A restore's lookup-only: true restores nothing, and its
+        fail-on-cache-miss: true fails the gather job before any session was saved. So, with each input set to its
+        default left out, the save takes its paths and its key alone, as the deleted test held, and each restore takes
+        the same paths, its key and its restore-keys alone. An input added to or dropped from any of the three fails
+        here, also one added to all three; so does the save's upload-chunk-size, which changes only how it uploads.
+        An input whose expression reads a context is kept: this test cannot tell its value."""
+        def default(name, value):
+            text = as_text(value)
+            return "${{" not in re.sub(r"\$\{\{\s*(true|false)\s*\}\}", "", text) and \
+                interpolated(text, {}).strip().lower() == self.CACHE_DEFAULTS.get(name)
+
+        def inputs(given):
+            return {k: v for k, v in given.items() if not default(k, v)}
+
+        saved = inputs(step("session", "Keep it for the next push's review")["with"])
+        self.assertEqual(sorted(saved), ["key", "path"])
+        for name in ("Restore the last review's session and the head it reviewed",
+                     "Restore the last change review's session"):
+            with self.subTest(restore=name):
+                restored = inputs(step("gather", name)["with"])
+                self.assertEqual(sorted(restored), ["key", "path", "restore-keys"])
+                self.assertEqual(restored["path"], saved["path"])
 
     def test_the_collector_collects_the_session_job(self):
         """When the review job kept a session, the check review jobs asks for the session job: it fails when that job
@@ -4129,7 +4350,7 @@ class WorkflowCredentials(unittest.TestCase):
             [UNOWN_TOOLCHAIN, (".github/workflows/toolchain-images.yaml", "\ncache-mode: none\n", "\n")],
             [f".github/workflows/toolchain-images.yaml: the job {job} holds write access to main's Actions cache "
              "(cache-mode: not given), but .github/CODEOWNERS gives .github/workflows/toolchain-images.yaml no owner"
-             for job in ("make", "prebuilt", "compare-digests")]),
+             for job in ("rows", "make", "prebuilt", "compare-digests")]),
     }
 
     # How the check ends a package-code problem.
@@ -4399,11 +4620,16 @@ def credentials_baseline(tmp_path_factory):
 
 def credentials_control(baseline, tmp_path, changes):
     """Run the script on a copy of `baseline` with `changes`, each (path, old, new): the one `old` of the file replaced
-    by `new`, or with old None a new file. Return (its exit status, the lines it printed)."""
+    by `new`, with old None a new file, and with new None the file deleted. Return (its exit status, the lines it
+    printed)."""
     root = tmp_path / "tree"
     shutil.copytree(baseline, root)
     for name, old, new in changes:
         path = root / name
+        if new is None:
+            assert path.exists(), name
+            path.unlink()
+            continue
         if old is None:
             assert not path.exists(), name
             path.write_text(new)
@@ -4502,9 +4728,18 @@ def test_a_credential_on_pull_request_review_fails(credentials_baseline, tmp_pat
     got = credentials_control(credentials_baseline, tmp_path, [(
         ".github/workflows/review-approvals.yml", "    timeout-minutes: 2\n",
         "    timeout-minutes: 2\n    environment: comment\n    permissions: {id-token: write}\n")])
+    # (m) refuses the credential, and (n) the two keys that are not in the notification's shape.
     assert got == (1, ["::error::.github/workflows/review-approvals.yml: the job decided can get a credential "
                        "(id-token: write) and its workflow starts on pull_request_review, where it would run beside a "
-                       "pull request's code"])
+                       "pull request's code",
+                       "::error::.github/workflows/review-approvals.yml, the job decided holds the key 'environment', "
+                       "which it must not: of a key this check does not read, a defaults, a container, a concurrency "
+                       "or an env could keep its run from ending success, which review.yml acts on. It holds if and "
+                       "runs-on and steps and timeout-minutes alone",
+                       "::error::.github/workflows/review-approvals.yml, the job decided holds the key 'permissions', "
+                       "which it must not: of a key this check does not read, a defaults, a container, a concurrency "
+                       "or an env could keep its run from ending success, which review.yml acts on. It holds if and "
+                       "runs-on and steps and timeout-minutes alone"])
 
 
 @pytest.mark.parametrize("step, said", [
@@ -4537,6 +4772,145 @@ def test_a_job_with_a_main_only_environment_and_its_own_checkout_passes(credenti
                                       [(ADDED, None, added_workflow(job, on="{workflow_run: {workflows: [Build]}}"))])
     assert code == 0, lines
     assert f"{ADDED} deploy in comment" in lines[0]
+
+
+# (n) of .github/scripts/workflow-credentials: the workflow whose completion has review.yml post the check run review
+# again with the approvals read then. Without it a check run that a person's approval passed would stay success after
+# that approval was taken back (dispatch://INFRA-5359/ask/605104e3-b85c-4c22-9a54-b254ba0e3c10). A pull_request_review
+# run takes its file from refs/pull/<n>/merge, which holds main's tip, and main's ruleset requires a branch to hold
+# that tip before it merges, so only the pull request itself can take main's copy away.
+NOTIFICATION = ".github/workflows/review-approvals.yml"
+# Its one job's condition and its one step, as main writes them: what each control below changes.
+IF = ("    if: >-\n      github.event.action == 'dismissed'\n"
+      "      || github.event.review.state == 'approved' || github.event.review.state == 'changes_requested'\n")
+STEP = ('      - run: echo "A review of this pull request decided; review.yml posts its check run review again '
+        'when this run completes."\n')
+IF_WORDS = workflow_credentials().NOTIFICATION_IF
+# What a control of the notification makes of one key, as the script parses it: the file on main with that one
+# change, read back.
+def notification_key(old, new, key):
+    script = workflow_credentials()
+    text = (ROOT / NOTIFICATION).read_text()
+    assert text.count(old) == 1, old
+    return script.parse(text.replace(old, new), NOTIFICATION)[key]
+
+
+# The whole on of the file on main, and what every control of it is told.
+ON = "{'pull_request_review': {'types': ['submitted', 'dismissed']}}"
+# The event block of the file on main, and the two jobs mappings that a control makes of it.
+EVENT = "  pull_request_review:\n    types: [submitted, dismissed]\n"
+EXTRA = "jobs:\n  extra: x\n"
+SECOND_JOB = (f"jobs:\n  second:\n{IF}    runs-on: ubuntu-latest\n    timeout-minutes: 2\n"
+              '    steps:\n      - run: echo "two"\n')
+# What every control of the jobs mapping is told.
+# The whole job block of the file on main, which one control replaces with a job that is no mapping.
+JOB_TEXT = (ROOT / NOTIFICATION).read_text()[(ROOT / NOTIFICATION).read_text().index("  decided:\n"):]
+JOBS_TAIL = ("review.yml acts on a run of it that ended success, and GitHub starts no run at all of a file "
+             "whose jobs, or whose job id, it refuses")
+TAIL = ("it answers for a review submitted or dismissed and for nothing else, and review.yml reads a run of it "
+        "on no other event")
+
+
+def test_the_notification_of_a_review_is_there_and_its_run_ends_success():
+    script = workflow_credentials()
+    assert script.notification(ROOT, script.workflow_files(ROOT)) == []
+    workflow = script.load(ROOT, NOTIFICATION)
+    assert workflow["permissions"] == {}
+    assert sorted(script.triggers(workflow)["pull_request_review"]["types"]) == ["dismissed", "submitted"]
+    [(name, job)] = script.jobs(workflow).items()
+    assert (name, job.get("permissions"), job["if"].split()) == ("decided", None, script.NOTIFICATION_IF.split())
+    assert job["timeout-minutes"] == 2 and "needs" not in job and "uses" not in job
+    assert [set(step) for step in job["steps"]] == [{"run"}]
+
+
+@pytest.mark.parametrize("changes, said", [
+    pytest.param([(NOTIFICATION, None, None)],
+                 f"{NOTIFICATION} is not there, but review.yml acts on its completion, a review of a pull request "
+                 "submitted or dismissed, by posting the check run review again with the approvals read then: without "
+                 "it a check run that a person's approval passed would stay success after that approval was taken back",
+                 id="the file is deleted"),
+    pytest.param([(NOTIFICATION, "    types: [submitted, dismissed]\n", "    types: [submitted]\n")],
+                 f"{NOTIFICATION} starts on "
+                 f"{notification_key('    types: [submitted, dismissed]\n', '    types: [submitted]\n', 'on')!r}, "
+                 f"not on {ON}: {TAIL}",
+                 id="it no longer fires on a dismissal"),
+    pytest.param([(NOTIFICATION, "permissions: {}\n", "permissions: {contents: read}\n")],
+                 f"{NOTIFICATION} gives 'permissions' the value {{'contents': 'read'}}, not {{}}",
+                 id="it gains a permission"),
+    pytest.param([(NOTIFICATION, "    timeout-minutes: 2\n",
+                   "    timeout-minutes: 2\n    permissions: {checks: write}\n")],
+                 f"{NOTIFICATION}, the job decided holds the key 'permissions', which it must not: of a key this check "
+                 "does not read, a defaults, a container, a concurrency or an env could keep its run from ending "
+                 "success, which review.yml acts on. It holds if and runs-on and steps and timeout-minutes alone",
+                 id="its job gains a permission"),
+    pytest.param([(NOTIFICATION, "  pull_request_review:\n    types: [submitted, dismissed]\n", "  push:\n")],
+                 f"{NOTIFICATION} starts on "
+                 f"{notification_key(EVENT, '  push:\n', 'on')!r}, not on {ON}: {TAIL}",
+                 id="it no longer starts on a review"),
+    pytest.param([(NOTIFICATION, IF, "    if: false\n")],
+                 f"{NOTIFICATION}, the job decided runs on the condition False, not on {IF_WORDS!r}: a job that "
+                 "skips a dismissed review, or that skips at all, ends its run skipped, and review.yml acts on a run "
+                 "that ended success alone", id="its job can skip"),
+    pytest.param([(NOTIFICATION, IF, IF.replace("github.event.action == 'dismissed'\n", "false\n"))],
+                 f"{NOTIFICATION}, the job decided runs on the condition \"false || github.event.review.state == "
+                 "'approved' || github.event.review.state == 'changes_requested'\", not on "
+                 f"{IF_WORDS!r}: a job that skips a dismissed review, or that skips at all, ends its run skipped, and "
+                 "review.yml acts on a run that ended success alone", id="it stops firing on a dismissal"),
+    pytest.param([(NOTIFICATION, STEP, '      - run: exit 1\n')],
+                 f"{NOTIFICATION}, the job decided, step 1: it holds only run and name, and its run echoes one line "
+                 "of plain words: a step that can fail, that can skip, or that a pull request can steer, ends the "
+                 "run otherwise than success", id="its step can fail"),
+    pytest.param([(NOTIFICATION, STEP, STEP + "      - if: false\n        run: echo \"two\"\n")],
+                 f"{NOTIFICATION}, the job decided, step 2: it holds only run and name, and its run echoes one line "
+                 "of plain words: a step that can fail, that can skip, or that a pull request can steer, ends the "
+                 "run otherwise than success", id="a step that can skip"),
+    pytest.param([(NOTIFICATION, "    timeout-minutes: 2\n", "    timeout-minutes: 360\n")],
+                 f"{NOTIFICATION}, the job decided has the timeout 360, not a whole number of 1 to 10 minutes: a job "
+                 "that hangs holds back the notification of a dismissal", id="its job can hang"),
+    pytest.param([(NOTIFICATION, "jobs:\n", SECOND_JOB)],
+                 f"{NOTIFICATION} declares the jobs "
+                 f"{notification_key('jobs:\n', SECOND_JOB, 'jobs')!r}, but it declares the one job decided, as a "
+                 f"mapping: {JOBS_TAIL}", id="a second job"),
+    pytest.param([(NOTIFICATION, "permissions: {}\n", "permissions: {}\ndefaults: {run: {working-directory: x}}\n")],
+                 f"{NOTIFICATION} holds the key 'defaults', which it must not: of a key this check does not read, a "
+                 "defaults, a container, a concurrency or an env could keep its run from ending success, which "
+                 "review.yml acts on. It holds cache-mode and jobs and name and on and permissions alone",
+                 id="a defaults the steps cannot run in"),
+    pytest.param([(NOTIFICATION, "    runs-on: ubuntu-latest\n",
+                   "    runs-on: ubuntu-latest\n    container: {image: nowhere:1}\n")],
+                 f"{NOTIFICATION}, the job decided holds the key 'container', which it must not: of a key this check "
+                 "does not read, a defaults, a container, a concurrency or an env could keep its run from ending "
+                 "success, which review.yml acts on. It holds if and runs-on and steps and timeout-minutes alone",
+                 id="a container that cannot start"),
+    pytest.param([(NOTIFICATION, "    runs-on: ubuntu-latest\n", "    runs-on: [self-hosted, nowhere]\n")],
+                 f"{NOTIFICATION}, the job decided gives 'runs-on' the value ['self-hosted', 'nowhere'], not "
+                 "'ubuntu-latest'", id="a runner that never comes"),
+    pytest.param([(NOTIFICATION, 'name: "Review approvals"\n', 'name: "Something else"\n')],
+                 f"{NOTIFICATION} gives 'name' the value 'Something else', not 'Review approvals'",
+                 id="another name than the one review.yml waits for"),
+    pytest.param([(NOTIFICATION, "jobs:\n", EXTRA)],
+                 f"{NOTIFICATION} declares the jobs {notification_key('jobs:\n', EXTRA, 'jobs')!r}, but it declares "
+                 f"the one job decided, as a mapping: {JOBS_TAIL}", id="a second entry of jobs that is no mapping"),
+    pytest.param([(NOTIFICATION, "  decided:\n", "  2decided:\n")],
+                 f"{NOTIFICATION} declares the jobs "
+                 f"{notification_key('  decided:\n', '  2decided:\n', 'jobs')!r}, but it declares the one job "
+                 f"decided, as a mapping: {JOBS_TAIL}", id="a job id GitHub refuses"),
+    pytest.param([(NOTIFICATION, JOB_TEXT, "  decided: x\n")],
+                 f"{NOTIFICATION} declares the jobs {{'decided': 'x'}}, but it declares the one job "
+                 f"decided, as a mapping: {JOBS_TAIL}", id="the job is no mapping"),
+    pytest.param([(NOTIFICATION, "  pull_request_review:\n", "  push:\n  pull_request_review:\n")],
+                 f"{NOTIFICATION} starts on "
+                 f"{notification_key('  pull_request_review:\n', '  push:\n  pull_request_review:\n', 'on')!r}, not "
+                 f"on {ON}: {TAIL}", id="a second event"),
+    pytest.param([(NOTIFICATION, "    types: [submitted, dismissed]\n",
+                   "    types: [submitted, dismissed]\n    branches: [main]\n")],
+                 f"{NOTIFICATION} starts on "
+                 f"{notification_key('    types: [submitted, dismissed]\n', '    types: [submitted, dismissed]\n'
+                                     '    branches: [main]\n', 'on')!r}, not on {ON}: {TAIL}",
+                 id="another key under the event"),
+])
+def test_losing_the_notification_of_a_review_fails(credentials_baseline, tmp_path, changes, said):
+    assert credentials_control(credentials_baseline, tmp_path, changes) == (1, [f"::error::{said}"])
 
 
 if __name__ == "__main__":
