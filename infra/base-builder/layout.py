@@ -121,7 +121,9 @@ that append would keep fails it (the reason is `layout.py check would fail the l
 failure after its label: the function, where it comes from, and what fails) or append cannot make the entry of that
 decision from the final link or read it back (a LayoutError; the reason is `layout.py check could not read the layout: `
 and the error), when a file or section name holds a double quote or a line break, which the script cannot quote, and
-when the file or the name of a .text input section holds a tab, which placement.tsv cannot hold. So an append build
+when the file or the name of a .text input section holds a tab, which placement.tsv cannot hold (in an
+allocation-failure or DSL link, a tab in the path of a file that the link copies is no fallback: --renamed cannot hold
+that path either, so append cannot read --renamed, exits 2, and link-fuzz-target stops the link). So an append build
 that keeps its layout passes layout.py check. append then writes no script (it removes one that is there), so that
 link-fuzz-target links normally; placement.tsv gives each .text input section of the probe link the place normal, its
 address there, the cause normal_layout and the reason (with a tab in such a name, append writes no placement.tsv, and
@@ -2093,10 +2095,12 @@ class Fallback(Exception):
     does not test or decide, or a line of calls.tsv that only one of the two links has, a check link fails or is not
     what the plan asks, layout.py check's own decision on the layout that the append mode would keep fails it or the
     entry of that decision cannot be made or read back (a LayoutError in check_guard), a file or section name holds a
-    double quote or a line break, which the script cannot quote, or the file or the name of a .text input section a tab,
-    which placement.tsv cannot hold. Its text is the reason, for a person: it names the function and its call, the line
-    of the script, the cause of check's first failure, or the error. An OSError while check_guard writes the entry, an
-    error of the machine such as a full disk, is no Fallback: append exits 2, naming the error, and the link stops."""
+    double quote or a line break, which the script cannot quote, or the file or the name of a .text input section holds
+    a tab, which placement.tsv cannot hold (in an allocation-failure or DSL link, a tab in the path of a file that the
+    link copies is no Fallback: read_renamed refuses the line of renamed that holds it, and append exits 2). Its text is
+    the reason, for a person: it names the function and its call, the line of the script, the cause of check's first
+    failure, or the error. An OSError while check_guard writes the entry, an error of the machine such as a full disk,
+    is no Fallback: append exits 2, naming the error, and the link stops."""
 
 
 # Where the append mode puts a .text input section of the link: `place` (kept, hole, end, or normal for a normal
@@ -3114,8 +3118,10 @@ def main(argv=None):
                     "check link fails or is not what the plan asks, when layout.py check would fail the layout it "
                     "would keep (naming the cause of check's first failure) or the entry of that decision cannot be "
                     "made or read back (naming the error), or when a file or section name holds a double quote or a "
-                    "line break, which the script cannot quote, or the file or the name of a .text input section a "
-                    "tab, which placement.tsv cannot hold, write no "
+                    "line break, which the script cannot quote, or the file or the name of a .text input section holds "
+                    "a tab, which placement.tsv cannot hold (in an allocation-failure or DSL link, a tab in the path "
+                    "of a file that the link copies is no fallback: --renamed cannot hold that path either, and the "
+                    "link stops, with exit 2), write no "
                     "script (the build falls back to its normal link), give each .text input section of placement.tsv "
                     "the cause normal_layout and the reason (with a tab in a name, write no placement.tsv), "
                     "and print one line that names the function and its call, or the line of the script. So an "
