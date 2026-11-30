@@ -530,7 +530,8 @@ class Table(unittest.TestCase):
         builds = self.FILES["builds.tsv"] + "multi\treproducible\t2 binaries\n"
         lines = self.table({"languages.tsv": languages, "builds.tsv": builds}).splitlines()
         self.assertEqual([line for line in lines if line.startswith("multi")], [
-            "multi\tyes\treproducible\t2 binaries\tthe release built it in its Rust build, which it did not publish",
+            "multi\tyes\treproducible\t2 binaries\tthe release built it in its Rust build, which it did not publish; "
+            "one of the repositories of OSS-Fuzz's project multi, each a project here",
             "multi-a\tyes\treproducible\t4 binaries\tthe release built it in its Rust build, which it did not publish; "
             "one of the repositories of OSS-Fuzz's project multi, each a project here; the release held back these "
             "builds: asan",

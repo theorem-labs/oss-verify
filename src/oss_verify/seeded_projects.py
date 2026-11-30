@@ -149,11 +149,13 @@ def read_rows(path, columns):
     return rows
 
 
-def language_notes(row):
-    """The notes on a project that we seeded from its row of seeds/languages.tsv."""
+def language_notes(row, split):
+    """The notes on a project that we seeded from its row of seeds/languages.tsv. `split` holds the OSS-Fuzz projects
+    that we seeded as one project for each of their repositories. The project is one of these repositories when its
+    OSS-Fuzz project is in `split`, even when it has the name of that OSS-Fuzz project."""
     language = LANGUAGE_NAMES.get(row["language"], row["language"])
     notes = [f"the release built it in its {language} build, which it did not publish"]
-    if row["oss_fuzz"] != row["project"]:
+    if row["oss_fuzz"] in split:
         notes.append(f"one of the repositories of OSS-Fuzz's project {row['oss_fuzz']}, each a project here")
     if row["held"] != "-":
         notes.append(f"the release held back these builds: {row['held']}")
@@ -616,7 +618,7 @@ def table(seeds=SEEDS, projects=PROJECTS):
             lines.append(f"{name}\tno\t-\t-\tseeded as {', '.join(sorted(split[name]))}: one project for each of its "
                          "repositories")
         elif name in builds:
-            notes = language_notes(languages[name]) if name in languages else notes
+            notes = language_notes(languages[name], split) if name in languages else notes
             changes = port_changes(port_directory(name, seeds, projects), checked.get(name, {}))
             lines.append("\t".join((name, "yes", builds[name]["result"], build_notes(builds[name], changes), notes)))
         elif name in languages:
