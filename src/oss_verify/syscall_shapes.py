@@ -86,6 +86,7 @@ nothing else:
 - Deriving the abort stance from the binary's bytes: the stance is the published statement's, and the caller passes
   it.
 """
+import bisect
 import pathlib
 import re
 import struct
@@ -353,16 +354,33 @@ class Model:
 # ---------------------------------------------------------------------------------------------------------------------
 # Reading a qemu -strace trace
 # ---------------------------------------------------------------------------------------------------------------------
+# A task id, a syscall number or an errno, as the patterns below read it. qemu prints each with %d: the task's pid_t,
+# the int syscall number and the int errno (linux-user/strace.c:4578, 4598 and 780 at v10.0.11), so with at most 10
+# digits. NUMBER's group is a run of at most 19 digits, read to its last digit. A longer run matches too, with the
+# group None, so each pattern matches the same text whatever the length of a run, and check_trace refuses the line
+# (LONG_TID, LONG_SYSNO, LONG_ERRNO) instead of reading it as no record, or as the number its first 19 digits spell.
+# int() never reads such a run: it refuses one of more than 4,300 digits.
+NUMBER = r"(?:(\d{1,19})(?!\d)|\d{20,})"
 # A record: qemu's task id, the name, the open parenthesis. A record starts a line, and a second record can follow on
 # the same line (split_records). The look-behind starts a search only at the head of a run of digits: the earliest
-# match is there anyway, and without it a long run of digits costs time quadratic in its length.
-RECORD = re.compile(r"(?<![0-9])(\d{1,19})\s+([a-z_0-9]+)\(")
+# match is there anyway, and without it a long run of digits costs time quadratic in its length. A task id of more
+# than 19 digits still starts a record; split_records gives its tid as None, and check_trace refuses it (LONG_TID).
+RECORD = re.compile(r"(?<![0-9])" + NUMBER + r"\s+([a-z_0-9]+)\(")
 # qemu's line for a syscall number it has no name for (linux-user/strace.c print_syscall). It can follow an open
-# record on the same line, so it is searched for anywhere.
-UNKNOWN_RECORD = re.compile(r"(?:^|(?<=[\s)]))(\d{1,19}) Unknown syscall (\d{1,19})")
+# record on the same line, so it is searched for anywhere on the line, and check_trace skips a match that lies inside
+# a quoted string (_in_quotes).
+UNKNOWN_RECORD = re.compile(r"(?:^|(?<=[\s)]))" + NUMBER + " Unknown syscall " + NUMBER)
 # The return value and the errno, read from the text after the call's own `)`, never from the whole line.
 RET_TAIL = re.compile(r"\s*=\s*(-?(?:0x[0-9a-fA-F]+|\d+))")
-ERRNO_TAIL = re.compile(r"\s*=\s*-1\s+errno=(\d{1,19})")
+ERRNO_TAIL = re.compile(r"\s*=\s*-1\s+errno=" + NUMBER)
+# check_trace's reasons for a number longer than NUMBER reads.
+LONG_TID = ("a task id of more than 19 digits, which qemu never prints (print_syscall writes the task's pid_t with "
+            "%d): it is no task of the run, and the model has one task (State.v m_tid)")
+LONG_SYSNO = ("a syscall number of more than 19 digits, which qemu never prints (print_syscall writes its int with "
+              "%d): no arm of spec_table (Sys/SyscallTable.v) has such a number, and the model answers every other "
+              "number unmodeled (Specs.v syscall_spec)")
+LONG_ERRNO = ("an errno of more than 19 digits, which qemu never prints (print_syscall_err writes its int with %d), so "
+              "the trace does not show the call's answer")
 # qemu's line for the SIGABRT death after a self-kill: `--- SIGIOT {si_signo=SIGIOT, si_code=SI_TKILL, ...} ---`.
 # It too can land after an open record. kill_line reads the braces itself.
 KILL_HEAD = re.compile(r"---\s+SIG(?:IOT|ABRT)\s+\{")
@@ -428,35 +446,36 @@ def split_records(line):
     call is made and its result when it returns, so a thread that blocks leaves its line open, and another task's
     record lands on the same line. Each argument list is walked with scan_call, so a quoted path that looks like a
     record does not start one. A blocked call's result arrives later on a line of its own, which starts no record:
-    that call has no return here."""
+    that call has no return here. tid is None when the task id has more than 19 digits (NUMBER)."""
     line = line.rstrip("\n")
     m = RECORD.match(line)
     while m:
         args, off, closed = scan_call(line, m.end())
         nxt = RECORD.search(line, off)
-        yield int(m.group(1)), m.group(2), args, line[off:nxt.start() if nxt else len(line)], closed
+        tid = None if m.group(1) is None else int(m.group(1))
+        yield tid, m.group(2), args, line[off:nxt.start() if nxt else len(line)], closed
         m = nxt
 
 
-def _quoted_spans(line):
-    """Return (start, end) byte ranges that fall inside double-quoted strings on `line`."""
-    spans = []
-    in_quote = False
-    start = -1
-    for i, ch in enumerate(line):
-        if ch == '"':
-            if in_quote:
-                spans.append((start, i + 1))
-                in_quote = False
-            else:
-                in_quote = True
-                start = i
-    return spans
+def _quotes(line):
+    """The index of each `"` on `line`, in order, for _in_quotes."""
+    return [m.start() for m in re.finditer('"', line)]
 
 
-def _in_quoted_span(pos, spans):
-    """True if `pos` falls inside any span returned by _quoted_spans."""
-    return any(s <= pos < e for s, e in spans)
+def _in_quotes(pos, quotes):
+    """True when `pos` lies between a `"` and the next one, the line's quotes paired from its start: an odd number of
+    them come before `pos`, and one comes after it. bisect keeps a line of many quotes and many matches fast.
+
+    A match there is a guest string's text, never qemu's line for a syscall it has no name for. qemu v10.0.11 writes
+    that line in print_syscall (linux-user/strace.c:4563-4600, called from do_syscall, linux-user/syscall.c:14289) with
+    the log locked: qemu_log_trylock (strace.c:4574, flockfile at util/log.c:126), the task id (strace.c:4578),
+    `Unknown syscall N` and the newline (strace.c:4598), then qemu_log_unlock (strace.c:4599), which flushes the log
+    (util/log.c:138). Other threads wait on the lock, and the -D log is a file that stdio buffers (util/log.c:320
+    fopen), so the whole line goes out in that one flush: no other text lands inside it, not even a forked child's,
+    and it ends its line of the trace. So no `"` follows a real one on its line, whatever quotes a guest string before
+    it holds (print_string escapes nothing), and this never skips it."""
+    before = bisect.bisect_left(quotes, pos)
+    return before % 2 == 1 and before < len(quotes)
 
 
 def bits(arg):
@@ -4156,6 +4175,9 @@ def check_trace(model, text, *, stance, require_exit=True, binary=None, lengths=
     def judge(tid, name, args, tail):
         ret = parse_ret(tail)
         e = ERRNO_TAIL.match(tail)
+        if e and e.group(1) is None:
+            report(name, und(LONG_ERRNO))
+            return
         errno = int(e.group(1)) if e else None
         run.tail = tail
         gate = GATES.get(name)
@@ -4191,11 +4213,15 @@ def check_trace(model, text, *, stance, require_exit=True, binary=None, lengths=
                 judge(*pending, line)
                 pending = None
             continue                        # a return with no record waiting carries no call
-        qspans = _quoted_spans(line)
+        quotes = _quotes(line)
         for unknown in UNKNOWN_RECORD.finditer(line):
-            if _in_quoted_span(unknown.start(), qspans):
-                continue
+            if _in_quotes(unknown.start(), quotes):
+                continue                    # a guest string's text, not qemu's line (_in_quotes)
             calls += 1
+            if None in unknown.groups():
+                names.add("Unknown syscall")
+                report("Unknown syscall", LONG_SYSNO if unknown.group(2) is None else LONG_TID)
+                continue
             number = int(unknown.group(2))
             name = model.arms.get(number)
             call = name or f"syscall {number}"
@@ -4213,6 +4239,9 @@ def check_trace(model, text, *, stance, require_exit=True, binary=None, lengths=
                 owner = tid
             calls += 1
             names.add(name)
+            if tid is None:
+                report(name, LONG_TID)
+                continue
             if tid != owner:
                 report(name, f"a record of task {tid}, which is not the run's task {owner}, and no fork came before "
                              "it: the model has one task (State.v m_tid)")

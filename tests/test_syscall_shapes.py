@@ -16,6 +16,7 @@ are its true ones, and the cases about cut arguments write their own.
 import os
 import pathlib
 import struct
+from types import SimpleNamespace
 
 import pytest
 
@@ -1493,6 +1494,86 @@ def test_the_record_splitter():
     assert not closed
 
 
+def test_unknown_record_in_quoted_path_is_ignored():
+    stub_model = SimpleNamespace(names={"openat", "exit_group"}, arms={}, brk_aslr_max=0)
+    text = '1 openat(AT_FDCWD,"1 Unknown syscall 999",O_RDONLY) = -1 errno=2\n' + EXIT
+    result = S.check_trace(stub_model, text, stance="off", require_exit=True)
+    assert result["names"] == ["exit_group", "openat"], result
+    assert not result["unmodeled"], result
+
+
+def test_unknown_record_with_overlong_syscall_number_does_not_raise():
+    stub_model = SimpleNamespace(names={"openat", "exit_group"}, arms={}, brk_aslr_max=0)
+    text = f"1 Unknown syscall {'9' * 4500}\n" + EXIT
+    result = S.check_trace(stub_model, text, stance="off", require_exit=True)
+    assert result["verdict"] == "fail", result
+    assert result["unmodeled"], result
+
+
+@needs_model
+def test_an_unknown_syscall_line_inside_a_quoted_path_is_no_call(model, image):
+    # qemu's words inside a path, after a blank, are the guest's text: the run is the openat and its exit.
+    text = '1 openat(AT_FDCWD,"x 1 Unknown syscall 999",O_RDONLY) = -1 errno=2\n' + EXIT
+    result = check(model, image, text)
+    assert result["verdict"] == "pass", (result["unmodeled"], result["undecided"])
+    assert result["names"] == ["exit_group", "openat"] and result["calls"] == 2, result
+    # Only text between two quotes is skipped. qemu's own line ends its line (syscall_shapes._in_quotes), so no quote
+    # follows it: after a path that holds an odd number of quotes, it is still a call.
+    result = check(model, image, '1 openat(AT_FDCWD,"a"b",O_RDONLY)1 Unknown syscall 999\n' + EXIT)
+    assert "no arm in spec_table" in one_why(result, "syscall 999")
+
+
+def test_a_line_of_many_quoted_unknown_lines_is_read_in_linear_time():
+    # Each `1 Unknown syscall 1` here lies between two quotes of the path. At 51d73e4 each match was tested against
+    # every quoted span of the line, which takes time quadratic in the line's length.
+    stub_model = SimpleNamespace(names={"openat", "exit_group"}, arms={}, brk_aslr_max=0)
+    text = '1 openat(AT_FDCWD,"' + '"a" 1 Unknown syscall 1 ' * 50_000 + '",O_RDONLY) = -1 errno=2\n' + EXIT
+    result, took = _timed(lambda: S.check_trace(stub_model, text, stance="off"))
+    assert result["unmodeled"] == [] and result["calls"] == 2 and took < LINEAR_SECONDS, (result["unmodeled"], took)
+
+
+# A run of digits just past the 19 that syscall_shapes.NUMBER reads, and one past the 4,300 that int() reads. qemu
+# prints a task id, a syscall number and an errno with %d of a pid_t or an int (linux-user/strace.c:4578, 4598 and
+# 780 at v10.0.11), so neither is in a line qemu wrote. Each is refused for its length, never read as no number or as
+# the number its first 19 digits spell.
+LONG_RUNS = [20, 4500]
+
+
+@needs_model
+@pytest.mark.parametrize("digits", LONG_RUNS)
+def test_a_record_whose_task_id_is_longer_than_qemu_prints(model, image, digits):
+    tid = "7" * digits
+    assert [r[:2] for r in S.split_records(f"1 sched_yield(){tid} close(3) = 0")] == [(1, "sched_yield"),
+                                                                                        (None, "close")]
+    # At the head of a line, and after another record on the same line: the record is of no task of the run.
+    for text in (f"{tid} sched_yield() = 0\n", f"1 sched_yield(){tid} sched_yield() = 0\n"):
+        result = check(model, image, text + EXIT)
+        assert [u["call"] for u in result["unmodeled"]] == ["sched_yield"], (text[:40], result["unmodeled"])
+        assert "task id of more than 19 digits" in result["unmodeled"][0]["why"]
+
+
+@needs_model
+@pytest.mark.parametrize("digits", LONG_RUNS)
+def test_an_unknown_syscall_line_with_a_number_longer_than_qemu_prints(model, image, digits):
+    # The syscall number's first 19 digits spell 6, and the whole run 64, which is write.
+    for text, why in ((f"{'7' * digits} Unknown syscall 500\n", "task id of more than 19 digits"),
+                      (f"1 Unknown syscall {'0' * (digits - 2)}64\n", "syscall number of more than 19 digits")):
+        assert why in one_why(check(model, image, text + EXIT), "Unknown syscall")
+
+
+@needs_model
+@pytest.mark.parametrize("digits", LONG_RUNS)
+def test_an_errno_longer_than_qemu_prints(model, image, digits):
+    # The model answers this openat -ENOENT. The 20-digit errno's first 19 digits spell 2, and the whole run 21.
+    call = '1 openat(AT_FDCWD,"x",O_RDONLY)'
+    assert check(model, image, call + " = -1 errno=2\n" + EXIT, lengths="exec\n")["verdict"] == "pass"
+    errno = "0" * (digits - 2) + "21"
+    # The return on the record's line, and on a line of its own after it.
+    for text in (f"{call} = -1 errno={errno}\n", f"{call}\n = -1 errno={errno}\n"):
+        result = check(model, image, text + EXIT, lengths="exec\n")
+        assert "errno of more than 19 digits" in one_undecided(result, "openat")
+
+
 def test_the_32_bit_argument_reader():
     cut, full = S.Arg.cut(-1), S.Arg.full(0x100000000)
     assert (cut.v, cut.exact) == (0xFFFFFFFF, False)
@@ -2288,21 +2369,3 @@ def test_input_bin_stays_found_after_a_writable_open(model, image):
                  '1 openat(AT_FDCWD,"input.bin",O_RDONLY|O_LARGEFILE) = -1 errno=2'):
         result = check(model, image, rdwr + line + "\n" + EXIT, inputs={"input.bin": INPUT})
         assert result["verdict"] == "fail", (line, result["undecided"])
-
-
-def test_unknown_record_in_quoted_path_is_ignored():
-    from types import SimpleNamespace
-    stub_model = SimpleNamespace(names={"openat", "exit_group"}, arms={}, brk_aslr_max=0)
-    text = '1 openat(AT_FDCWD,"1 Unknown syscall 999",O_RDONLY) = -1 errno=2\n' + EXIT
-    result = S.check_trace(stub_model, text, stance="off", require_exit=True)
-    assert result["names"] == ["exit_group", "openat"], result
-    assert not result["unmodeled"], result
-
-
-def test_unknown_record_with_overlong_syscall_number_does_not_raise():
-    from types import SimpleNamespace
-    stub_model = SimpleNamespace(names={"openat", "exit_group"}, arms={}, brk_aslr_max=0)
-    text = f"1 Unknown syscall {'9' * 4500}\n" + EXIT
-    result = S.check_trace(stub_model, text, stance="off", require_exit=True)
-    assert result["verdict"] == "fail", result
-    assert result["unmodeled"], result
