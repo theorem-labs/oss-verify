@@ -1631,9 +1631,7 @@ class ModelText(unittest.TestCase):
         for text in (forged, "  " + forged, forged.upper(), "x\r" + forged, "<!--oss-verify-verdict {}-->",
                      "&#60;!-- &#111;ss-verify-verdict {} --&#62;", "<!-- oss-verify-review -->",
                      "<!-- oss-verify-meta v=3 head=%s status=review -->" % HEAD40, head_line,
-                     "<!-- oss-verify-review-head %s -->" % ("f" * 40),
-                     "<!-- oss-verify-triage -->", "<!-- oss-verify-held -->",
-                     "<!-- oss-verify-held-run 100 -->"):
+                     "<!-- oss-verify-review-head %s -->" % ("f" * 40)):
             for rules in ("review.md", "review-change.md"):
                 with self.subTest(text=text, rules=rules):
                     steered = {"review": f"Before.\n{text}\nAfter.\n", "checks": f"Above.\n{text}\nBelow.\n"}
@@ -1646,6 +1644,42 @@ class ModelText(unittest.TestCase):
                     self.assertEqual([n for n, line in enumerate(shown) if "oss-verify-" in line], [0, last])
                     for kept in ("Before.", "After.", "Above.", "Below."):
                         self.assertIn(kept, lines)
+
+    # The marker comments of the hold comment, as review.yml's step "Label it review-held and say so" writes them (its
+    # first line and its last), and of the triage comment (MARKER of .github/scripts/triage.py); then such a comment in
+    # other spacing and case, in a form that step 1 of review-neutralize decodes, and inside a line.
+    HELD_AND_TRIAGE_MARKERS = ("<!-- oss-verify-held -->", "<!-- oss-verify-held-run 100 -->",
+                               "<!-- oss-verify-triage -->", "<!--oss-verify-triage -->", "<!--\toss-verify-held-->",
+                               "<!-- OSS-VERIFY-HELD-run 100 -->", "<!-- &#111;ss-verify-held -->",
+                               "<!-- oss&#45;verify&#45;triage -->", "x\r<!-- oss-verify-held -->",
+                               "Before it <!-- oss-verify-triage --> after it")
+
+    def test_a_held_or_triage_marker_comment_is_dropped(self):
+        # review-neutralize drops each line that holds <!--, any whitespace and oss-verify-held or oss-verify-triage, in
+        # any case, after its step 1 decodes the line: the comment is the one with no such line.
+        plain = body(head=HEAD40, review="Before.\nAfter.\n", checks="Above.\nBelow.\n")
+        for text in self.HELD_AND_TRIAGE_MARKERS:
+            with self.subTest(text=text):
+                self.assertEqual(body(head=HEAD40, review=f"Before.\n{text}\nAfter.\n",
+                                      checks=f"Above.\n{text}\nBelow.\n"), plain)
+
+    def test_a_line_that_only_names_held_or_triage_is_kept(self):
+        # A review may quote the bucket of the held findings (.github/scripts/review-hold), the secret that names their
+        # repository (.github/workflows/review.yml) or the User-Agent of .github/scripts/triage.py: each such line
+        # reaches the comment as it was written. Step 1 of review-neutralize leaves &#60; as written (< is not one of
+        # the characters it decodes), so the last line holds no <!--, and step 4 puts a word joiner after each # that
+        # comes before a digit.
+        kept = {line: line for line in (
+            "api=https://storage.googleapis.com/storage/v1/b/theorem-agent-infra-oss-verify-held-findings/o",
+            "Secret Manager oss-verify-held-findings-repo names the private repository.",
+            'self.headers = {"User-Agent": "oss-verify-triage", **(headers or {})}',
+            "see oss-verify-triage in the docs")}
+        kept["&#60;!-- oss-verify-held --&#62;"] = "&#\u206060;!-- oss-verify-held --&#\u206062;"
+        for line, shown in kept.items():
+            with self.subTest(line=line):
+                b = body(head=HEAD40, review=f"Before.\n{line}\nAfter.\n", checks=f"Above.\n{line}\nBelow.\n")
+                self.assertIn(f"</sub>\n\nBefore.\n{shown}\nAfter.\n\n", b)
+                self.assertIn(f"</summary>\n\nAbove.\n{shown}\nBelow.\n\n\n</details>", b)
 
     def test_the_comment_stays_under_githubs_limit_with_every_character_broken(self):
         # Each @ gains a word joiner: the review is cut after that, so the comment is still under 65,536 characters.
