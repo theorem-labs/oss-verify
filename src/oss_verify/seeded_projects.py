@@ -33,9 +33,9 @@ them when sources shows that lay-out-sources cannot lay out the port:
     at that path or in it
   - a path that follows more than 40 links
 It also cannot name them when the sources and the build.sh of the port take more than 1,000,000 steps (STEPS) to
-read, or when a line of build.sh that is not a comment names ov_target_begin or ov_target_build other than as its
-first word, or has a word with a character that the shell does not read as itself (SHELL): the shell then gives these
-functions other words.
+read, or when a line of build.sh that is not a comment names ov_target_begin, ov_target_build or ov_target_build_dsl
+(CALLS) other than as its first word, or names one of them and has a word with a character that the shell does not
+read as itself (SHELL): the shell then gives these functions other words.
 The table does not search build.sh for a key with a character that is not a word character, a dot or a dash.
 So it also cannot name the fuzz targets of a patch that a build reads through a tree of such a key. When the check
 found that the binaries match the release's, the notes also say which binaries differ, or may differ. The list of
@@ -124,7 +124,7 @@ RELEASE_TARGET = re.compile(r"\s*# (\S+): the release's target \S")
 # A character that the shell reads as more than itself in a word, or that may end the word: a quote, an expansion, an
 # operator, a pattern, a comment or a brace (POSIX 2.2 and 2.6, and the brace expansion of bash).
 SHELL = re.compile(r"[\"'\\$`|&;<>()*?\[#~{}]")
-# The functions of release-target.sh that a block of build.sh calls.
+# The functions of release-target.sh whose words the table reads: the keys of a block, and its fuzz targets.
 CALLS = {"ov_target_begin", "ov_target_build", "ov_target_build_dsl"}
 LANGUAGE_NAMES = {"rust": "Rust", "python": "Python", "go": "Go", "javascript": "JavaScript", "jvm": "JVM"}
 
