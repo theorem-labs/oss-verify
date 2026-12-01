@@ -1804,7 +1804,8 @@ exec "$REAL_GIT" "$@"
 """
 
 # gh for the gather job's run: the pull request (gh pr view, gh pr diff) and the compare of this repository (its
-# status, and the diff) from files under $FAKE_GH; every other `gh api` from the stand-in FAKE_GH, here gh-api.
+# status; its merge base, one commit for every head, as when the branch takes commits of its own alone; and the diff)
+# from files under $FAKE_GH and here; every other `gh api` from the stand-in FAKE_GH, here gh-api.
 GATHER_GH = r"""#!/usr/bin/env bash
 case "$1 $2" in
   "pr view") case "$*" in *statusCheckRollup*) echo '{"statusCheckRollup": []}' ;; *) cat "$FAKE_GH/pr-view.json" ;; esac ;;
@@ -1812,6 +1813,7 @@ case "$1 $2" in
   "pr list") exit 1 ;;
   *) case "$*" in
        *"/oss-verify/compare/"*"--jq .status"*) cat "$FAKE_GH/compare-status" ;;
+       *"/oss-verify/compare/"*"--jq .merge_base_commit.sha"*) echo 3333333333333333333333333333333333333333 ;;
        *"/oss-verify/compare/"*) cat "$FAKE_GH/compare.diff" ;;
        *) exec "$(dirname "$0")/gh-api" "$@" ;;
      esac ;;
@@ -1880,7 +1882,7 @@ class GatherJob(Runner):
         (self.api / "pr.diff").write_text("diff --git a/projects/libx/project.yaml b/projects/libx/project.yaml\n"
                                           "+repo: https://github.com/mallory/libx#v1\n")
         self.serve(f"repos/{REPO}/pulls/7/comments", [])
-        self.serve(f"repos/{REPO}/pulls/7", {"head": {"sha": self.HEAD}})
+        self.serve(f"repos/{REPO}/pulls/7", {"head": {"sha": self.HEAD}, "base": {"ref": "main"}})
         self.permissions(alice="write")
         self.env.update(REAL_GIT=git, UPSTREAM=str(upstream), KIND="enrollment", PR="7", ISSUE="", NAME="libx",
                         HEAD_SHA=self.HEAD, BUILD="The Build check success: passed.", BINARIES="",

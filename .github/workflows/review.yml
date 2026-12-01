@@ -352,11 +352,12 @@ name: "Review"
 # The review's session goes from one push to the next in the Actions cache, under the key
 # enroll-review/<pull request>/<project>/<run id>-<attempt>: ~/.claude/projects, where Claude Code keeps its sessions,
 # and ~/.claude/ossv-last-review, one line `session=<id> head=<commit>`. The gather job restores the newest entry of
-# the pull request and project; when the head descends from the commit that session reviewed, review-gather writes the
-# diff since then and the review resumes that session (claude --resume <id>, which keeps its id) to review only that
-# diff. When a session is kept, the log of the gather step says which: "the review resumes the session <id>", or "the
-# review is fresh"; it says neither on a first review. It does so for every enrollment, whoever wrote it: the screen job
-# reads the new text of a push first, and never takes the session (.github/scripts/take-review-data).
+# the pull request and project; when the head descends from the commit that session reviewed, and no commit since that
+# commit brings in a commit of the base branch (after a merge of the base, the review is fresh), review-gather writes
+# the diff since then and the review resumes that session (claude --resume <id>, which keeps its id) to review only
+# that diff. When a session is kept, the log of the gather step says which: "the review resumes the session <id>", or
+# "the review is fresh"; it says neither on a first review. It does so for every enrollment, whoever wrote it: the
+# screen job reads the new text of a push first, and never takes the session (.github/scripts/take-review-data).
 # On workflow_run and issues GitHub gives a job read-only access to main's cache unless the job declares a
 # write-capable cache-mode, and such a job must process no untrusted input before it writes, or a run that later
 # restores the entry could act on what the pull request put there (GitHub's dependency caching reference,
