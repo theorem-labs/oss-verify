@@ -162,11 +162,13 @@ def read_rows(path, columns):
     return rows
 
 
-def language_notes(row):
-    """The notes on a project that we seeded from its row of seeds/languages.tsv."""
+def language_notes(row, split):
+    """The notes on a project that we seeded from its row of seeds/languages.tsv. `split` holds the OSS-Fuzz projects
+    that we seeded as one project for each of their repositories. The project is one of these repositories when its
+    OSS-Fuzz project is in `split`, even when it has the name of that OSS-Fuzz project."""
     language = LANGUAGE_NAMES.get(row["language"], row["language"])
     notes = [f"the release built it in its {language} build, which it did not publish"]
-    if row["oss_fuzz"] != row["project"]:
+    if row["oss_fuzz"] in split:
         notes.append(f"one of the repositories of OSS-Fuzz's project {row['oss_fuzz']}, each a project here")
     if row["held"] != "-":
         notes.append(f"the release held back these builds: {row['held']}")
@@ -667,14 +669,17 @@ def table(seeds=SEEDS, projects=PROJECTS):
         if (name in languages or name in split) and notes != "-":
             raise Error(f"seeds/oss-fuzz-projects.tsv has notes on {name}, whose notes come from "
                         "seeds/languages.tsv: give -")
-        if name in split and name in builds:
+        # A repository may have the name of its OSS-Fuzz project: its own row of seeds/languages.tsv names that
+        # project as its oss_fuzz. The repository is seeded from that row, so it needs a builds row as any other.
+        own = name in languages and languages[name]["oss_fuzz"] == name
+        if name in split and not own and name in builds:
             raise Error(f"seeds/builds.tsv has a row for {name}, which we seeded as "
                         f"{', '.join(sorted(split[name]))}: one project for each of its repositories")
         if name in split and name not in languages:
             lines.append(f"{name}\tno\t-\t-\tseeded as {', '.join(sorted(split[name]))}: one project for each of its "
                          "repositories")
         elif name in builds:
-            notes = language_notes(languages[name]) if name in languages else notes
+            notes = language_notes(languages[name], split) if name in languages else notes
             changes = port_changes(port_directory(name, seeds, projects), checked.get(name, {}))
             lines.append("\t".join((name, "yes", builds[name]["result"], build_notes(builds[name], changes), notes)))
         elif name in languages:
