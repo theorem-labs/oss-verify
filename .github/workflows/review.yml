@@ -139,12 +139,15 @@ name: "Review"
 #            review (below); no file and no artifact holds them. When the Review step fails or runs out of its 45
 #            minutes, the step "Review again" runs once more with the same inputs; no step counts the attempts.
 #            On a later push it resumes the same Claude Code session as the last review, whoever wrote the pull
-#            request (the screen still reads the new text first), so it knows what it asked
+#            request (the screen still reads the new text first), when no commit since the commit it reviewed then
+#            brings in a commit of the base branch (after a merge of the base into the branch, the review is fresh),
+#            so it knows what it asked
 #            for and why, and reviews only the diff since the commit it reviewed then, with one exception: check D3 of
 #            review.md answers each failing result of the Build run's report of the new head. For a change it checks
 #            what review-change.md says, on the pull request's diff and files read as data; on a later push it
 #            resumes the last change review's session for context (key review-<number>), with the head that review
-#            reviewed taken from its review comment only, and judges checks 4 and 5 on the whole diff again. For
+#            reviewed taken from its review comment only, under the same condition, and judges checks 4 and 5 on the
+#            whole diff again. For
 #            an issue it drafts the reply as review-issue.md says, from the issue's title, body and comments, read as
 #            data, with no session kept. No job posts the draft, and it is never the public artifact or job summary:
 #            it and what a person decides on it go to the private held-findings bucket
@@ -1077,7 +1080,8 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (sha-pinned)
         env: {SESSION_KEY: "enroll-review/${{ needs.route.outputs.pr }}/${{ steps.project.outputs.name }}/"}
         with: {path: "~/.claude/projects\n~/.claude/ossv-last-review", key: "${{ env.SESSION_KEY }}${{ github.run_id }}-${{ github.run_attempt }}", restore-keys: "${{ env.SESSION_KEY }}"}
-      # A change review resumes its last session for context only: review-gather takes the head that session reviewed
+      # A change review that resumes its last session (a later push with no commit of the base since the head that
+      # session reviewed) does so for context only: review-gather takes the head that session reviewed
       # from the review comment, never from this cache. The session job writes this cache in main's scope with what the
       # review job kept, and the model of that job read the text of the pull request, an outside one too.
       - name: Restore the last change review's session

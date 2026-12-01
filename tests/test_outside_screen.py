@@ -2017,8 +2017,9 @@ class OutsidersEnrollment(GatherJob):
 
 
 class OutsidersResume(GatherJob):
-    """c6: on a later push the review of an outside account's enrollment resumes the session of its last review, for
-    the diff since the commit that review reviewed; the screen still reads the new text first and never the session.
+    """c6: on a later push of the branch's own commits (no commit of the base since the head the last review reviewed),
+    the review of an outside account's enrollment resumes the session of its last review, for the diff since the
+    commit that review reviewed; the screen still reads the new text first and never the session.
     Which jobs restore and save the session in the Actions cache, and its paths and keys, are SessionCache's in
     test_check_checks.py."""
 
