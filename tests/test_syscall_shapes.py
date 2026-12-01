@@ -1592,7 +1592,8 @@ def test_the_record_splitter():
 
 def test_unknown_record_in_quoted_path_is_ignored():
     stub_model = SimpleNamespace(names={"openat", "exit_group"}, arms={}, brk_aslr_max=0)
-    text = '1 openat(AT_FDCWD,"1 Unknown syscall 999",O_RDONLY) = -1 errno=2\n' + EXIT
+    # A blank before the task id: without the quote guard, UNKNOWN_RECORD reads this as a call (main does).
+    text = '1 openat(AT_FDCWD,"x 1 Unknown syscall 999",O_RDONLY) = -1 errno=2\n' + EXIT
     result = S.check_trace(stub_model, text, stance="off", require_exit=True)
     assert result["names"] == ["exit_group", "openat"], result
     assert not result["unmodeled"], result
