@@ -1,9 +1,9 @@
 # mod-host's protocol layer: the command parser, the dispatcher that maps each verb onto a host backend, the scenario
 # reader and the state paths, with the fuzz targets of fuzz/ in OpenMixer's mod-host (its branch openmixer). Pinned to
-# the head of that branch. The fuzz targets read each reply from a buffer (fuzz/socket_fuzz.c in place of
-# src/socket.c), keep their scratch files in the working directory, and compare values, each check with its mutant and
-# input records.
-repo: https://github.com/Open-Mixer/mod-host#49bba8511163ce556b8ed2fa6a8d5a84d0f5a2e2
+# 127501581f22, the head of Open-Mixer/mod-host's openmixer branch. The fuzz targets read each reply from a buffer
+# (fuzz/socket_fuzz.c in place of src/socket.c), keep their scratch files in the working directory, and compare values,
+# each check with its mutant and input records.
+repo: https://github.com/Open-Mixer/mod-host#127501581f22b115aa48cade4e30c7dddd39a65a
 primary_contact: linuxnow@gmail.com
 homepage: https://github.com/Open-Mixer/mod-host
 language: c
