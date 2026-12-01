@@ -34,8 +34,8 @@ them when sources shows that lay-out-sources cannot lay out the port:
   - a path that follows more than 40 links
 It also cannot name them when the sources and the build.sh of the port take more than 1,000,000 steps (STEPS) to
 read, or when a line of build.sh that is not a comment names ov_target_begin, ov_target_build or ov_target_build_dsl
-(CALLS) other than as its first word, or names one of them and has a word with a character that the shell does not
-read as itself (SHELL): the shell then gives these functions other words.
+(CALLS) other than as its first word, or names one of them and has a word with a character that the shell can read
+as more than itself (SHELL): the shell can then give these functions other words.
 The table does not search build.sh for a key with a character that is not a word character, a dot or a dash.
 So it also cannot name the fuzz targets of a patch that a build reads through a tree of such a key. When the check
 found that the binaries match the release's, the notes also say which binaries differ, or may differ. The list of
@@ -417,17 +417,17 @@ def target_blocks(build, steps):
         and the fuzz targets that the ov_target_build and ov_target_build_dsl lines after it name.
       - other: the text of the lines that are not ov_target_begin lines, with a newline between two lines.
       - release_targets: the fuzz targets that a comment line marks as targets that the release built (RELEASE_TARGET).
-    None if `steps` run out (see text_lines). None too at a line that names ov_target_begin, ov_target_build or
-    ov_target_build_dsl (CALLS) other than as its first word, or at such a line with a word that holds a character of
-    SHELL: the table does not read these lines as the shell does."""
+    None if `steps` run out (see text_lines). None too at a line that is not a comment and names ov_target_begin,
+    ov_target_build or ov_target_build_dsl (CALLS) other than as its first word, or names one of them and has a word
+    that holds a character of SHELL: the table does not read these lines as the shell does."""
     lines = text_lines(build, steps)
     if lines is None:
         return None
     blocks, other, release_targets = [], [], set()
     for line in lines:
         words = line.split()
-        # The shell calls a function only at the first word of a command, and gives it other words than those of the
-        # line when a word holds a character of SHELL. A ; or a ( can start another command on the line.
+        # The shell calls a function only at the first word of a command, and it can give it other words than those of
+        # the line when a word holds a character of SHELL. A ; or a ( can start another command on the line.
         calls = [word for word in WORD.findall(line) if word in CALLS]
         if calls and not words[0].startswith("#") and (calls != words[:1] or any(map(SHELL.search, words))):
             return None
