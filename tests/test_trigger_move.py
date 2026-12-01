@@ -20,8 +20,9 @@ The move:
        .github/scripts/take-build-results gives its fixed line, the gather job reads the text and the diff from the
        API, and the comment job posts to that pull request at that head.
   (u)  The list of .github/scripts/steering.py is the patterns that .github/CODEOWNERS owned at commit 62081ee, all of
-       /.github/ and /src/ among them, and each file that CODEOWNERS owns today is a steering file but
-       docs/seeded-projects.tsv (NOT_STEERING): take-project and triage.py read it from the base branch.
+       /.github/ and /src/ among them, and each file that CODEOWNERS owns today is a steering file but the files of
+       NOT_STEERING: take-project and triage.py read docs/seeded-projects.tsv from the base branch, and only tests read
+       app/sentences.yaml, as data, and no workflow runs it.
   (w)  Enroll dispatch sends no enrollment that changes a steering file, and puts no label on it, until a person
        approved its head: for an open pull request and for a merge.
   (x)  No workflow with workflow_dispatch builds the code of a pull request (oss-verify check, docker).
@@ -42,6 +43,39 @@ The move:
        publish installs crane only from the archive with the SHA-256 of its pin, and no step of it writes
        GITHUB_PATH or GITHUB_ENV. Its push step stops at an unset variable before it copies, and at a base row
        outside the toolchain packages before any command of crane. It logs out of ghcr.io after its push.
+       Its jobs rows, remake-prebuilt and publish-prebuilt act on the same runs as publish, for the images of
+       toolchain-images.yaml's job prebuilt (the Python toolchain images with a prebuilt CPython runtime), and the file
+       has no other job. rows of both files, with the same step, gives the matrix of those jobs from
+       infra/toolchains.tsv: one entry for each prebuilt row, with frame_pointers 1 for a row
+       <base>-frame-pointers-prebuilt. It fails on a prebuilt row whose base row is missing, or whose name reads two
+       ways, and with no prebuilt row no job of either file runs for an entry. rows reads infra/toolchains.tsv alone,
+       with contents: read alone. prebuilt passes a row that names its start image, the image that it made, or, in a
+       row that the change did not change, an image that a tag <row>-<commit> of the package names (or, the base case,
+       python-prebuilt-<commit>, python-frame-pointers-prebuilt-<commit> for a frame-pointer row), for a commit of the
+       history of HEAD; each only when ghcr.io holds it. It refuses each other row. When the row is tested for the
+       older state, it fails when it cannot read the table before the change (the merge's first parent's on
+       pull_request, of a merge of a pull request of two commits; github.event.before's on push), the history of HEAD
+       or the tags. remake-prebuilt and publish-prebuilt then publish the image that prebuilt made whichever of those
+       images the row names. Both read prebuilt's digest where its upload lands,
+       from the run of toolchain-images.yaml. remake-prebuilt checks out the whole tree at the commit that prebuilt
+       built, makes the image again with the same make into its own registry, compares its digest with prebuilt's, and
+       uploads the image as an artifact that GitHub keeps 1 day. publish-prebuilt waits for it, checks out
+       infra/toolchains.tsv alone, pushes the image of that artifact into its own registry, and copies it to the same
+       package, under the tag <row>-<commit>, only after it compared that image's digest with prebuilt's, and only when
+       ghcr.io does not have the tag for another digest: a tampered artifact, a tag of another digest, or a tag that it
+       cannot read stops it before its push step. When ghcr.io holds the image, publish-prebuilt tags it there, and
+       pushes nothing else. Two prebuilt rows of one language get two tags. It fails
+       unless the image on ghcr.io holds one directory <flav>-<key> of the runtime of each flav. Only publish and
+       publish-prebuilt can write packages, and remake-prebuilt's token writes nothing. publish-prebuilt runs no docker
+       and no script of the repository. In both jobs the token goes to the pinned download of the digest alone, and in
+       publish-prebuilt to the push step's env too; each action is pinned by its commit, each checkout keeps no copy of
+       the token (persist-credentials: false), remake-prebuilt's make runs with no token in its environment and no
+       login of crane, and no step writes GITHUB_PATH or GITHUB_ENV (tests/test_token_jobs.py holds that make loads no
+       code from src/). The three jobs install crane only from the archive with the SHA-256 of its pin. prebuilt fails
+       unless the image that it made is the image that it starts from with one more layer, which holds only
+       /opt/oft-py/prebuilt: the manifest names the same base layers, in their order, and the configuration the same
+       diff ids. After make, it runs the probe on the image that it starts from and on the image that make made.
+       tests/test_python_runtime_scripts.py runs make and the probe themselves.
   (artifacts) Each script of .github/scripts that reads a file of a Build run's artifact (read_member) reads an
        artifact and a file that build.yaml uploads, with if-no-files-found: error. The step that writes the file, run
        in (s) and in tests/test_enroll_dispatch.py, writes it at the path of the upload.
@@ -703,11 +737,18 @@ class PullRequestWorkflows(unittest.TestCase):
 
 class ToolchainPublish(Stand):
     """(publish): toolchain-images-publish.yaml (Toolchain images: publish) starts when a run of toolchain-images.yaml
-    (Toolchain images) on main completes. Its one job, publish, has packages: write, and acts only when that run was
-    of toolchain-images.yaml, for a push to main of this repository, and passed. It copies the three images to one
-    package, each under a tag that names the language of its base row (OSSV-276)."""
+    (Toolchain images) on main completes. Its jobs act only when that run was of toolchain-images.yaml, for a push to
+    main of this repository, and passed. publish has packages: write, and copies the three frame-pointer images to one
+    package, each under a tag that names the language of its base row (OSSV-276). rows gives the prebuilt rows of
+    infra/toolchains.tsv, as toolchain-images.yaml's rows does. remake-prebuilt, whose token can only read, makes the
+    images of toolchain-images.yaml's job prebuilt again, one for each of those rows, and hands each over as an
+    artifact. publish-prebuilt, which has packages: write too, runs only pinned actions and crane: it copies the image
+    of that artifact to the same package, only when its digest is the one that prebuilt made (INFRA-5359)."""
 
     PUBLISH, IMAGES = "toolchain-images-publish.yaml", "toolchain-images.yaml"
+    # The jobs of publish's file: each acts only on the runs that publish acts on. Of them, the jobs that install crane.
+    JOBS = ("rows", "publish", "remake-prebuilt", "publish-prebuilt")
+    CRANE_JOBS = ("publish", "remake-prebuilt", "publish-prebuilt")
     # The run of Toolchain images that completed: its event, its conclusion, its head branch, its head repository and
     # its workflow file. A pull request from a fork, or from this repository, can have a head branch named main.
     # workflow_run finds the workflow by its name, so a file of another path with the name Toolchain images starts
@@ -730,20 +771,44 @@ class ToolchainPublish(Stand):
     # The start of the name of publish's step that pushes.
     PUSH = "unless ghcr.io holds it"
     # The stand-in crane of the push step: a registry in $FAKE_CRANE/registry.json. Its images map a reference by
-    # digest (repository@digest) to a manifest and a configuration, and its tags map repository:tag to a digest. made
-    # maps a base image to the image that crane mutate --env OFT_FRAME_POINTERS=1 makes of it, with that image's
-    # digest. `manifest`, `config` and `digest` of a reference answer from the registry, and fail as crane does for a
-    # reference that it does not hold. `mutate <base> --env OFT_FRAME_POINTERS=1 -t <repository>:<tag>` puts the image
-    # made of the base there, and prints repository@digest, as crane does. `copy <from> <to>` puts the image of <from>
-    # at <to>. A command that writes to ghcr.io fails unless `auth login ghcr.io` read a password, with no logout after
-    # it: the login is the file $FAKE_CRANE/login. With FAKE_CRANE_NO_PACKAGES_WRITE=1, which run_push sets for a job
-    # whose token cannot write packages, such a command also fails, as ghcr.io refuses that token (DENIED). Each call
-    # goes to $FAKE_CRANE/calls: its arguments, as a JSON list on one line. The stand-in runs no other command.
+    # digest (repository@digest) to a manifest, a configuration and, for the export, the entries of its files (each
+    # [path, "dir" or "file"]); its tags map repository:tag to a digest, and its blobs map the digest of a layer that
+    # append made to its bytes (base64). made maps a base image to the image that crane mutate --env
+    # OFT_FRAME_POINTERS=1 makes of it, with that image's digest. `manifest`, `config` and `digest` of a reference
+    # answer from the registry, and fail as crane does for a reference that it does not hold. `mutate <base> --env
+    # OFT_FRAME_POINTERS=1 -t <repository>:<tag>` puts the image made of the base there, and prints repository@digest,
+    # as crane does. `copy <from> <to>` puts the image of <from> at <to>. `tag <reference> <tag>` puts the image of the
+    # reference at the tag <tag> of its repository. `ls <repository>` prints each tag of the repository, one a line.
+    # `append -b <base> -f <tar> -t <repository>:<tag>` puts there the base image with one more layer, the tar gzipped:
+    # its manifest names the layer after the base image's, its configuration has the layer's diff id and one more entry
+    # of history, and its files are the base image's and the tar's. It prints repository@digest. FAKE_CRANE_APPEND_FAULT
+    # gives the new image one
+    # fault: with environment, the configuration also has one more variable; with "media type", the manifest has
+    # another media type; with "another base layer", the manifest names another digest for the base image's first
+    # layer, and with "base layers reordered", the base image's layers in reverse order, so the count of the layers
+    # stays; with "another diff id" and "diff ids reordered", the configuration has the same faults in the base image's
+    # diff ids; with "last diff id", the layer's diff id is the digest of the gzipped layer, not the SHA-256 of the tar.
+    # `blob <repository>@<digest>` writes the bytes of such a layer. `export <reference> -` writes a tar of
+    # the image's files. `pull --format=oci <reference> <path>` writes an OCI image layout of the image at <path>: the
+    # manifest as a blob named by the SHA-256 of its bytes (json.dumps with sort_keys, so that this is the manifest's
+    # digest), index.json, which names that blob, and stand-in.json, the image's configuration and files. `push <path>
+    # <repository>:<tag>` reads the manifest of the layout that index.json names, puts the image at the SHA-256 of the
+    # manifest's bytes, whatever name the blob has, and prints repository@digest, as crane does. A command that writes
+    # to ghcr.io fails unless `auth login ghcr.io` read a password, with no logout after it: the login is the file
+    # $FAKE_CRANE/login. With FAKE_CRANE_NO_PACKAGES_WRITE=1, which run_push sets for a job whose token cannot write
+    # packages, such a command also fails, as ghcr.io refuses that token (DENIED). A command that reads the reference,
+    # or lists the tags of the repository, $FAKE_CRANE_UNREADABLE fails with another error than MANIFEST_UNKNOWN, as
+    # when ghcr.io does not answer. Each call goes to $FAKE_CRANE/calls: its arguments, as a JSON list on one line. The
+    # stand-in runs no other command.
     CRANE = r"""#!/usr/bin/env python3
+import base64
+import gzip
+import hashlib
 import json
 import os
 import pathlib
 import sys
+import tarfile
 
 home = pathlib.Path(os.environ["FAKE_CRANE"])
 args = sys.argv[1:]
@@ -754,11 +819,18 @@ registry = json.loads((home / "registry.json").read_text())
 
 def held(ref):
     # (the digest, the image) of a reference by digest or by tag
+    if ref == os.environ.get("FAKE_CRANE_UNREADABLE"):
+        sys.exit(f"Error: GET https://{ref}: TOOMANYREQUESTS: too many requests")
     repository, digest = ref.split("@", 1) if "@" in ref else (ref.rpartition(":")[0], registry["tags"].get(ref))
     image = registry["images"].get(f"{repository}@{digest}")
     if image is None:
         sys.exit(f"Error: fetching manifest {ref}: MANIFEST_UNKNOWN: manifest unknown")
     return digest, image
+
+
+def digest_of(value):
+    # the digest of a manifest, as ToolchainPublish.digest_of gives it
+    return "sha256:" + hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
 def put(to, digest, image):
@@ -792,42 +864,164 @@ match args:
         print(put(to, made["digest"], made["image"]) + "@" + made["digest"])
     case ["copy", source, to]:
         put(to, *held(source))
+    case ["tag", source, tag] if "/" not in tag and ":" not in tag:
+        put(f"{source.partition('@')[0] if '@' in source else source.rpartition(':')[0]}:{tag}", *held(source))
+    case ["ls", repository]:
+        if repository == os.environ.get("FAKE_CRANE_UNREADABLE"):
+            sys.exit(f"Error: reading tags for {repository}: GET https://{repository}: TOOMANYREQUESTS: too many requests")
+        for at in sorted(registry["tags"]):
+            if at.rpartition(":")[0] == repository:
+                print(at.rpartition(":")[2])
+    case ["append", "-b", base, "-f", path, "-t", to]:
+        image = held(base)[1]
+        fault = os.environ.get("FAKE_CRANE_APPEND_FAULT", "")
+        data = pathlib.Path(path).read_bytes()
+        blob = gzip.compress(data, mtime=0)
+        with tarfile.open(path) as archive:
+            entries = [[member.name, "dir" if member.isdir() else "file"] for member in archive.getmembers()]
+        layer = "sha256:" + hashlib.sha256(blob).hexdigest()
+        registry.setdefault("blobs", {})[layer] = base64.b64encode(blob).decode()
+        config = json.loads(json.dumps(image["config"]))
+        rootfs = config.setdefault("rootfs", {"type": "layers", "diff_ids": []})
+        below = rootfs.get("diff_ids", [])
+        if fault == "another diff id":
+            below = ["sha256:" + "0" * 64, *below[1:]]
+        elif fault == "diff ids reordered":
+            below = below[::-1]
+        diff_id = layer if fault == "last diff id" else "sha256:" + hashlib.sha256(data).hexdigest()
+        rootfs["diff_ids"] = [*below, diff_id]
+        config["history"] = [*config.get("history", []), {"created_by": "crane append"}]
+        if fault == "environment":
+            config["config"]["Env"] = [*config["config"]["Env"], "FAULT=1"]
+        layers = image["manifest"]["layers"]
+        if fault == "another base layer":
+            layers = [{**layers[0], "digest": "sha256:" + "0" * 64}, *layers[1:]]
+        elif fault == "base layers reordered":
+            layers = layers[::-1]
+        added = {"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "size": len(blob), "digest": layer}
+        manifest = {**image["manifest"], "config": {**image["manifest"]["config"], "digest": digest_of(config)},
+                    "layers": [*layers, added]}
+        if fault == "media type":
+            manifest["mediaType"] = "application/vnd.docker.distribution.manifest.v2+json"
+        new = {"manifest": manifest, "config": config, "files": [*image.get("files", []), *entries]}
+        print(put(to, digest_of(manifest), new) + "@" + digest_of(manifest))
+    case ["blob", ref] if "@" in ref:
+        data = registry.get("blobs", {}).get(ref.partition("@")[2])
+        if data is None:
+            sys.exit(f"Error: fetching blob {ref}: BLOB_UNKNOWN: blob unknown to registry")
+        sys.stdout.buffer.write(base64.b64decode(data))
+    case ["export", ref, "-"]:
+        image = held(ref)[1]
+        with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
+            for name, kind in image.get("files", []):
+                member = tarfile.TarInfo(name)
+                member.type = tarfile.DIRTYPE if kind == "dir" else tarfile.REGTYPE
+                archive.addfile(member)
+    case ["pull", "--format=oci", ref, path]:
+        image = held(ref)[1]
+        layout = pathlib.Path(path)
+        data = json.dumps(image["manifest"], sort_keys=True).encode()
+        name = hashlib.sha256(data).hexdigest()
+        (layout / "blobs" / "sha256").mkdir(parents=True, exist_ok=True)
+        (layout / "blobs" / "sha256" / name).write_bytes(data)
+        (layout / "oci-layout").write_text(json.dumps({"imageLayoutVersion": "1.0.0"}))
+        (layout / "index.json").write_text(json.dumps({"schemaVersion": 2, "manifests": [
+            {"mediaType": image["manifest"].get("mediaType"), "digest": f"sha256:{name}", "size": len(data)}]}))
+        (layout / "stand-in.json").write_text(json.dumps({"config": image["config"], "files": image.get("files", [])}))
+    case ["push", path, to]:
+        layout = pathlib.Path(path)
+        manifests = json.loads((layout / "index.json").read_text())["manifests"]
+        if len(manifests) != 1:
+            sys.exit(f"Error: layout contains {len(manifests)} entries, consider --index")
+        data = (layout / "blobs" / manifests[0]["digest"].replace(":", "/")).read_bytes()
+        digest = "sha256:" + hashlib.sha256(data).hexdigest()
+        image = {"manifest": json.loads(data), **json.loads((layout / "stand-in.json").read_text())}
+        print(put(to, digest, image) + "@" + digest)
     case _:
         sys.exit(f"the stand-in crane does not run: crane {' '.join(args)}")
 (home / "registry.json").write_text(json.dumps(registry))
 """
 
     def case(self, tree=ROOT):
+        """Each job of publish's file acts on one run alone: a push run on main of this repository, of the file
+        toolchain-images.yaml, that passed. Its if is evaluated over each run (EVENTS, CONCLUSIONS, BRANCHES, HEADS,
+        PATHS), with a prebuilt row in infra/toolchains.tsv (rows' output any is true; rows_case holds the jobs when it
+        is false). The file has the jobs JOBS and no other, so that no job of it acts without this test."""
         import test_outside_screen
-        job = self.workflow(tree, self.PUBLISH)["jobs"]["publish"]
-        acts = set()
-        for run in itertools.product(self.EVENTS, self.CONCLUSIONS, self.BRANCHES, self.HEADS, self.PATHS):
-            event, conclusion, branch, head, path = run
-            ctx = {"github.repository": REPO, "github.event.workflow_run.event": event,
-                   "github.event.workflow_run.conclusion": conclusion,
-                   "github.event.workflow_run.head_branch": branch,
-                   "github.event.workflow_run.head_repository.full_name": head,
-                   "github.event.workflow_run.path": path}
-            if test_outside_screen.evaluate(job.get("if", "true"), ctx):
-                acts.add(run)
-        self.assertEqual(acts, {("push", "success", "main", REPO, self.PATHS[0])}, "the runs that publish acts on")
+        jobs = self.workflow(tree, self.PUBLISH)["jobs"]
+        self.assertEqual(sorted(jobs), sorted(self.JOBS), f"the jobs of {self.PUBLISH}")
+        for name in self.JOBS:
+            acts = set()
+            for run in itertools.product(self.EVENTS, self.CONCLUSIONS, self.BRANCHES, self.HEADS, self.PATHS):
+                event, conclusion, branch, head, path = run
+                ctx = {"github.repository": REPO, "github.event.workflow_run.event": event,
+                       "github.event.workflow_run.conclusion": conclusion,
+                       "github.event.workflow_run.head_branch": branch,
+                       "github.event.workflow_run.head_repository.full_name": head,
+                       "github.event.workflow_run.path": path, "needs.rows.outputs.any": "true"}
+                if test_outside_screen.evaluate(jobs[name].get("if", "true"), ctx):
+                    acts.add(run)
+            self.assertEqual(acts, {("push", "success", "main", REPO, self.PATHS[0])}, f"the runs that {name} acts on")
 
     def test_publish_acts_only_on_a_push_run_on_main_of_this_repository_that_passed(self):
         self.case()
 
-    def test_control_publish_event_check_taken_out_of_the_jobs_if(self):
+    @staticmethod
+    def in_job(job, old, new=""):
+        """A change of copy_tree: the text `old` becomes `new` in the job `job` alone, from its line `  <job>:` to the
+        line of the next job, or to the end of the file. The job holds `old` once. The jobs of both files hold many of
+        the same lines, so a control that changes one job's line names the job."""
+        def change(text):
+            start = re.search(rf"(?m)^  {re.escape(job)}:\n", text)
+            assert start, f"the file has no job {job}"
+            end = re.compile(r"(?m)^  [A-Za-z0-9_-]+:\n").search(text, start.end())
+            stop = end.start() if end else len(text)
+            count = text.count(old, start.start(), stop)
+            assert count == 1, f"the job {job} holds the text that the control changes {count} times, not once: {old!r}"
+            return text[:start.start()] + text[start.start():stop].replace(old, new) + text[stop:]
+        return change
+
+    def if_fails(self, job, old, said):
+        """case passes on an unchanged copy of the tree, and fails, saying `said`, on a copy whose publish file has the
+        text `old` taken out of the job `job` (in_job)."""
         self.passes_unchanged(self.case)
-        changed = self.copy_tree("changed", [(f".github/workflows/{self.PUBLISH}", self.EVENT_CHECK, "")])
+        changed = self.copy_tree("changed", [(f".github/workflows/{self.PUBLISH}", self.in_job(job, old))])
         with self.assertRaises(AssertionError) as caught:
             self.case(changed)
-        self.assertIn("the runs that publish acts on", str(caught.exception))
+        self.assertIn(said, str(caught.exception))
+
+    def test_control_publish_event_check_taken_out_of_the_jobs_if(self):
+        self.if_fails("publish", self.EVENT_CHECK, "the runs that publish acts on")
 
     def test_control_publish_path_check_taken_out_of_the_jobs_if(self):
+        self.if_fails("publish", self.PATH_CHECK, "the runs that publish acts on")
+
+    def test_control_publish_prebuilt_event_check_taken_out_of_the_jobs_if(self):
+        self.if_fails("publish-prebuilt", self.EVENT_CHECK, "the runs that publish-prebuilt acts on")
+
+    def test_control_publish_prebuilt_path_check_taken_out_of_the_jobs_if(self):
+        self.if_fails("publish-prebuilt", self.PATH_CHECK, "the runs that publish-prebuilt acts on")
+
+    def test_control_remake_prebuilt_event_check_taken_out_of_the_jobs_if(self):
+        self.if_fails("remake-prebuilt", self.EVENT_CHECK, "the runs that remake-prebuilt acts on")
+
+    def test_control_remake_prebuilt_path_check_taken_out_of_the_jobs_if(self):
+        self.if_fails("remake-prebuilt", self.PATH_CHECK, "the runs that remake-prebuilt acts on")
+
+    def test_control_rows_event_check_taken_out_of_the_jobs_if(self):
+        self.if_fails("rows", self.EVENT_CHECK, "the runs that rows acts on")
+
+    def test_control_rows_path_check_taken_out_of_the_jobs_if(self):
+        self.if_fails("rows", self.PATH_CHECK, "the runs that rows acts on")
+
+    def test_control_a_job_of_the_publish_file_that_the_case_does_not_know(self):
+        # A job with no if acts on each run that completes.
         self.passes_unchanged(self.case)
-        changed = self.copy_tree("changed", [(f".github/workflows/{self.PUBLISH}", self.PATH_CHECK, "")])
+        changed = self.copy_tree("changed", [(f".github/workflows/{self.PUBLISH}", lambda text: text + (
+            "\n  other:\n    runs-on: ubuntu-24.04\n    permissions: {}\n    steps:\n      - run: \"true\"\n"))])
         with self.assertRaises(AssertionError) as caught:
             self.case(changed)
-        self.assertIn("the runs that publish acts on", str(caught.exception))
+        self.assertIn(f"the jobs of {self.PUBLISH}", str(caught.exception))
 
     @staticmethod
     def digest_of(value):
@@ -974,10 +1168,12 @@ match args:
     def registry_of(self, bases):
         """The stand-in registry with the base image of each row of `bases`, and what crane mutate makes of it: the
         base image's configuration with OFT_FRAME_POINTERS=1 added, and a manifest that names it and the base image's
-        layers. Return the registry, and for each row the digest and the image that crane mutate makes."""
+        layers. The configuration names the diff id of each layer, as an image's does. Return the registry, and for
+        each row the digest and the image that crane mutate makes."""
         registry, made, fp = {"images": {}, "tags": {}, "made": {}}, {}, {}
         for row, (_, base) in bases.items():
-            config = {"architecture": "amd64", "os": "linux", "config": {"Env": ["PATH=/usr/local/bin:/usr/bin:/bin"]}}
+            config = {"architecture": "amd64", "os": "linux", "config": {"Env": ["PATH=/usr/local/bin:/usr/bin:/bin"]},
+                      "rootfs": {"type": "layers", "diff_ids": [self.digest_of([row, "diff id", n]) for n in range(3)]}}
             manifest = {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
                         "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "size": 1,
                                    "digest": self.digest_of(config)},
@@ -1079,22 +1275,34 @@ match args:
             if part == upto:
                 return tuple(found)
 
+    # Each job of publish's file, and the job of toolchain-images.yaml whose matrix, job env and, for rows, steps it
+    # copies.
+    COPIES = {"rows": "rows", "publish": "make", "remake-prebuilt": "prebuilt", "publish-prebuilt": "prebuilt"}
+
     def shared_values(self, publish, images, tree):
-        """Part 1 of handover_case: the values that both files hold, each as (publish's, toolchain-images.yaml's):
+        """Part 1 of handover_case: the values that both files hold, each as (publish's file's, the other's):
           - each name of the workflow's env that both files define,
-          - each pin in toolchain-images.yaml of an action that publish uses, and publish's pin of it,
-          - the image and the ports of each service of publish, in each job of toolchain-images.yaml with that service,
-          - each key of publish's matrix (make's), and each name of publish's job env that make's job env has too.
+          - each pin in toolchain-images.yaml of an action that a job of publish's file uses, and that file's pins of
+            it,
+          - the image and the ports of each service of each job of publish's file (COPIES), in each job of
+            toolchain-images.yaml with that service,
+          - each key of the matrix of each job of publish's file and of the job that it copies (COPIES: make's for
+            publish, prebuilt's for remake-prebuilt and publish-prebuilt), and each name of its job env that that job's
+            env has too,
+          - the script of each step of rows that runs one, in both files, by the step's name: the step that derives the
+            matrix of prebuilt, remake-prebuilt and publish-prebuilt from infra/toolchains.tsv.
+        A value of publish's own job is named as before remake-prebuilt; a value of rows, remake-prebuilt or
+        publish-prebuilt starts with the job's name.
         A job of toolchain-images.yaml that calls a workflow of `tree` (uses: ./<path>) has no steps, services or env
         there: the called workflow holds them, and a caller's env does not reach it. So the jobs and the env of that
         workflow count as toolchain-images.yaml's here, and their values name its path.
         Each kind has at least one value, and each pair is equal. The message names each value that differs. Other
         tests hold the trigger: test_publish_acts_only_on_a_push_run_on_main_of_this_repository_that_passed runs
-        publish's if over each run (case) and holds that publish acts only on a push run on main of this repository
+        the if of each job over each run (case) and holds that each acts only on a push run on main of this repository
         that passed, and test_publish_starts_on_the_runs_of_toolchain_images_by_its_name_alone holds the name of the
         workflow that publish listens to."""
-        job, make = publish["jobs"]["publish"], images["jobs"]["make"]
-        kinds = {"the env": {}, "the actions": {}, "the services": {}, "the matrix": {}, "the job env": {}}
+        kinds = {"the env": {}, "the actions": {}, "the services": {}, "the matrix": {}, "the job env": {},
+                 "the steps of rows": {}}
         # Each job, by the words that name it in a value ("make's"), and each env, by the words after its names.
         jobs, envs = {}, {"": images.get("env") or {}}
         for name, held in images["jobs"].items():
@@ -1112,25 +1320,36 @@ match args:
                 if name in theirs:
                     kinds["the env"][f"the env {name}{where}"] = (value, theirs[name])
         pins = {}
-        for step in job["steps"]:
-            if action_of(step):
-                pins.setdefault(action_of(step), set()).add(step["uses"].partition("@")[2])
+        for name in self.COPIES:
+            for step in publish["jobs"][name]["steps"]:
+                if action_of(step):
+                    pins.setdefault(action_of(step), set()).add(step["uses"].partition("@")[2])
         for who, held in jobs.items():
             for n, step in enumerate(held.get("steps") or [], 1):
                 if action_of(step) in pins:
                     kinds["the actions"][f"the pin of {action_of(step)} ({who} step {n})"] = (
                         " ".join(sorted(pins[action_of(step)])), step["uses"].partition("@")[2])
-        for service, given in (job.get("services") or {}).items():
-            for who, held in jobs.items():
-                if service in (held.get("services") or {}):
-                    for key in ("image", "ports"):
-                        kinds["the services"][f"the {key} of the service {service} ({who})"] = (
-                            given.get(key), held["services"][service].get(key))
-        for key, value in job["strategy"]["matrix"].items():
-            kinds["the matrix"][f"the matrix {key} (make's)"] = (value, make["strategy"]["matrix"].get(key))
-        for name, value in (job.get("env") or {}).items():
-            if name in (make.get("env") or {}):
-                kinds["the job env"][f"the job env {name} (make's)"] = (value, make["env"][name])
+        for name, copied in self.COPIES.items():
+            job, theirs = publish["jobs"][name], images["jobs"][copied]
+            label = "" if name == "publish" else f"{name}: "
+            for service, given in (job.get("services") or {}).items():
+                for who, held in jobs.items():
+                    if service in (held.get("services") or {}):
+                        for key in ("image", "ports"):
+                            kinds["the services"][f"{label}the {key} of the service {service} ({who})"] = (
+                                given.get(key), held["services"][service].get(key))
+            matrix = (job.get("strategy") or {}).get("matrix") or {}
+            their_matrix = (theirs.get("strategy") or {}).get("matrix") or {}
+            for key in sorted(set(matrix) | set(their_matrix)):
+                kinds["the matrix"][f"{label}the matrix {key} ({copied}'s)"] = (matrix.get(key), their_matrix.get(key))
+            for env, value in (job.get("env") or {}).items():
+                if env in (theirs.get("env") or {}):
+                    kinds["the job env"][f"{label}the job env {env} ({copied}'s)"] = (value, theirs["env"][env])
+        scripts = [{step.get("name"): step.get("run") for step in workflow["jobs"]["rows"]["steps"] if "run" in step}
+                   for workflow in (publish, images)]
+        for name in sorted(set(scripts[0]) | set(scripts[1]), key=str):
+            kinds["the steps of rows"][f"rows: the script of the step {name!r} (rows')"] = (
+                scripts[0].get(name), scripts[1].get(name))
         for kind, found in kinds.items():
             self.assertTrue(found, f"{self.EQUAL}: {kind}: no value that both files hold")
         values = {what: pair for found in kinds.values() for what, pair in found.items()}
@@ -1514,8 +1733,8 @@ match args:
         self.assertTrue(caught.endswith(f"{self.IMAGES}'s): the env FP_PACKAGE"), caught)
 
     def test_control_registry_image_changed_in_publish_alone(self):
-        caught = self.handover_fails(self.EQUAL, (f".github/workflows/{self.PUBLISH}", "image: registry:2@",
-                                                  "image: registry:3@"))
+        caught = self.handover_fails(self.EQUAL, (f".github/workflows/{self.PUBLISH}",
+                                                  self.in_job("publish", "image: registry:2@", "image: registry:3@")))
         self.assertIn("the image of the service registry (make's)", caught)
 
     def test_control_digest_artifact_renamed_in_make_alone(self):
@@ -1542,8 +1761,8 @@ match args:
         # none of make's. make stays whole, but publish downloads no digest.
         publish = f".github/workflows/{self.PUBLISH}"
         caught = self.handover_fails(
-            self.RUN, (publish, "          run-id: ${{ github.event.workflow_run.id }}\n", ""),
-            (publish, "          github-token: ${{ github.token }}\n", ""))
+            self.RUN, (publish, self.in_job("publish", "          run-id: ${{ github.event.workflow_run.id }}\n", "")),
+            (publish, self.in_job("publish", "          github-token: ${{ github.token }}\n", "")))
         self.assertIn("oss-fuzz-theorems-2026.10, none: make passes, publish fails", caught)
         self.assertIn("make gave no digest for oss-fuzz-theorems-2026.10: '': nothing pushed", caught)
 
@@ -1558,8 +1777,8 @@ match args:
     def test_control_publish_checks_out_main_not_the_built_commit(self):
         # With no ref, publish checks out main's newest commit, whose infra/toolchains.tsv names another base image of
         # the row. publish then makes another image than make made, and pushes nothing.
-        caught = self.handover_fails(self.RUN, (f".github/workflows/{self.PUBLISH}",
-                                                "          ref: ${{ github.event.workflow_run.head_sha }}\n", ""))
+        caught = self.handover_fails(self.RUN, (f".github/workflows/{self.PUBLISH}", self.in_job(
+            "publish", "          ref: ${{ github.event.workflow_run.head_sha }}\n", "")))
         self.assertIn("oss-fuzz-theorems-2026.10, none: make passes, publish fails", caught)
         self.assertIn("::error::the image made here from oss-fuzz-theorems-2026.10 is ", caught)
         self.assertIn(", but make made sha256:", caught)
@@ -1584,16 +1803,16 @@ match args:
         # With cone mode off, the sparse checkout then takes infra/other.tsv alone, and leaves infra/toolchains.tsv out
         # (sparse_takes). make stays whole, but publish fails.
         publish = f".github/workflows/{self.PUBLISH}"
-        caught = self.handover_fails(self.RUN, (publish, "sparse-checkout: infra/toolchains.tsv",
-                                                "sparse-checkout: infra/other.tsv"))
+        caught = self.handover_fails(self.RUN, (publish, self.in_job("publish", "sparse-checkout: infra/toolchains.tsv",
+                                                                     "sparse-checkout: infra/other.tsv")))
         self.assertIn("oss-fuzz-theorems-2026.10, none: make passes, publish fails", caught)
         self.assertRegex(caught, r"awk: .*infra/toolchains\.tsv.*No such file or directory")
 
     def test_control_publish_push_step_writes_github_env(self):
         # The push step then changes the env of the job's later steps, in a job with packages: write.
         line = '          PATH="$RUNNER_TEMP/bin:$PATH"\n'
-        caught = self.handover_fails(self.RUN, (f".github/workflows/{self.PUBLISH}", line,
-                                                line + '          echo "X=1" >> "$GITHUB_ENV"\n'))
+        caught = self.handover_fails(self.RUN, (f".github/workflows/{self.PUBLISH}", self.in_job(
+            "publish", line, line + '          echo "X=1" >> "$GITHUB_ENV"\n')))
         self.assertIn("wrote GITHUB_PATH or GITHUB_ENV", caught)
 
     def test_control_publish_tag_in_the_package_of_the_base_image(self):
@@ -1609,8 +1828,8 @@ match args:
     def test_control_make_row_check_without_its_comparison(self):
         # make's row check passes each row that ghcr.io holds, whatever image it names. publish refuses a row that
         # does not name the image that make made.
-        caught = self.handover_fails(self.RUN, (f".github/workflows/{self.IMAGES}",
-                                                '          [ "$named" = "$want" ] ||\n', '          true ||\n'))
+        caught = self.handover_fails(self.RUN, (f".github/workflows/{self.IMAGES}", self.in_job(
+            "make", '          [ "$named" = "$want" ] ||\n', '          true ||\n')))
         self.assertIn("oss-fuzz-theorems-2026.10, other digest: make passes, publish refuses the row", caught)
         self.assertIn("oss-fuzz-theorems-2026.10-rust, base package: make passes, publish refuses the row", caught)
 
@@ -1619,8 +1838,8 @@ match args:
         # That line read NAME, which the step's env no longer gives, so this line takes the package from the made
         # image: localhost:5000/<the path of the base package>@<digest>. make then passes the row of the base package,
         # and publish refuses it.
-        caught = self.handover_fails(self.RUN, (f".github/workflows/{self.IMAGES}", 'want="$FP_PACKAGE@${MADE#*@}"',
-                                                'want="ghcr.io/${MADE#localhost:5000/}"'))
+        caught = self.handover_fails(self.RUN, (f".github/workflows/{self.IMAGES}", self.in_job(
+            "make", 'want="$FP_PACKAGE@${MADE#*@}"', 'want="ghcr.io/${MADE#localhost:5000/}"')))
         self.assertIn("oss-fuzz-theorems-2026.10-rust, base package: make passes, publish refuses the row", caught)
         self.assertIn("oss-fuzz-theorems-2026.10-rust, made: make refuses the row, publish passes", caught)
 
@@ -1657,15 +1876,15 @@ match args:
 
     def test_control_make_upload_without_if_no_files_found_error(self):
         with self.assertRaises(AssertionError) as caught:
-            self.no_digest_case("no digest, no error", (f".github/workflows/{self.IMAGES}",
-                                                        "          if-no-files-found: error\n", ""))
+            self.no_digest_case("no digest, no error", (f".github/workflows/{self.IMAGES}", self.in_job(
+                "make", "          if-no-files-found: error\n", "")))
         self.assertIn("when no file is at the path of its upload", str(caught.exception))
 
-    def guard_fails(self, case, old, new=""):
-        """`case` passes on an unchanged copy of the tree, and fails on a copy whose publish file has `new` for `old`
-        (copy_tree). Return its message."""
+    def guard_fails(self, case, old, new="", job="publish"):
+        """`case` passes on an unchanged copy of the tree, and fails on a copy whose publish file has `new` for `old` in
+        the job `job`, publish unless another is named (copy_tree, in_job). Return its message."""
         self.passes_unchanged(case)
-        changed = self.copy_tree("changed", [(f".github/workflows/{self.PUBLISH}", old, new)])
+        changed = self.copy_tree("changed", [(f".github/workflows/{self.PUBLISH}", self.in_job(job, old, new))])
         with self.assertRaises(AssertionError) as caught:
             case(changed)
         return str(caught.exception)
@@ -1778,14 +1997,14 @@ shutil.copyfile(home / "archive", args[args.index("-o") + 1])
 """
 
     def install_case(self, tree=ROOT):
-        """publish's step install crane, with the stand-in CURL first on PATH, which gives a tar.gz of one file, crane.
-        The step must fetch CRANE_ARCHIVE of the release CRANE_VERSION of go-containerregistry. The workflow's pin
-        CRANE_SHA256 is not the SHA-256 of this archive, so the step must fail and put no crane in $RUNNER_TEMP/bin.
-        With CRANE_SHA256 set to the archive's own SHA-256, it must put the archive's crane there. After each run,
-        GITHUB_PATH and GITHUB_ENV (file_commands) are still empty: a step that writes them changes the PATH or the env
-        of the push step, in a job with packages: write."""
+        """The step install crane of each job of publish's file that runs crane (CRANE_JOBS), with the stand-in CURL
+        first on PATH, which gives a tar.gz of one file, crane. The step must fetch CRANE_ARCHIVE of the release
+        CRANE_VERSION of go-containerregistry. The workflow's pin CRANE_SHA256 is not the SHA-256 of this archive, so
+        the step must fail and put no crane in $RUNNER_TEMP/bin. With CRANE_SHA256 set to the archive's own SHA-256,
+        it must put the archive's crane there. After each run, GITHUB_PATH and GITHUB_ENV (file_commands) are still
+        empty: a step that writes them changes the PATH or the env of the job's later steps, and in publish and
+        publish-prebuilt, of the push step, in a job with packages: write. Each message names the job."""
         publish = self.workflow(tree, self.PUBLISH)
-        step = self.step(publish, "publish", "install crane")
         fake = pathlib.Path(tempfile.mkdtemp(dir=self.dir))
         (fake / "bin").mkdir()
         (fake / "bin" / "curl").write_text(self.CURL)
@@ -1796,26 +2015,30 @@ shutil.copyfile(home / "archive", args[args.index("-o") + 1])
             member.size, member.mode = len(crane), 0o755
             archive.addfile(member, io.BytesIO(crane))
         own = hashlib.sha256((fake / "archive").read_bytes()).hexdigest()
-        pin = env_of(publish, "publish", step, {})
-        self.assertNotEqual(own, pin["CRANE_SHA256"])
-        url = ("https://github.com/google/go-containerregistry/releases/download/"
-               f"{pin['CRANE_VERSION']}/{pin['CRANE_ARCHIVE']}")
-        for what, given in (("an archive whose SHA-256 is not CRANE_SHA256", {}),
-                            ("CRANE_SHA256 set to the archive's SHA-256", {"CRANE_SHA256": own})):
-            temp = pathlib.Path(tempfile.mkdtemp(dir=self.dir))
-            files = self.file_commands(temp)
-            (fake / "urls").write_text("")
-            rc, log, _ = self.run_script(step["run"], self.dir, RUNNER_TEMP=str(temp), FAKE_CURL=str(fake),
-                                         PATH=f"{fake / 'bin'}{os.pathsep}{self.env['PATH']}",
-                                         **{name: str(path) for name, path in files.items()},
-                                         **env_of(publish, "publish", step, {}, given))
-            self.assertEqual((fake / "urls").read_text().splitlines(), [url],
-                             f"install crane, with {what}: the addresses that curl fetched")
-            installed = temp / "bin" / "crane"
-            self.assertEqual((rc == 0, installed.is_file() and installed.read_bytes() == crane), (bool(given),) * 2,
-                             f"install crane, with {what}: (it passes, crane is in $RUNNER_TEMP/bin). Its log:\n{log}")
-            self.assertEqual({name: path.read_text() for name, path in files.items()}, dict.fromkeys(files, ""),
-                             f"install crane, with {what}: GITHUB_PATH and GITHUB_ENV after the step")
+        for job in self.CRANE_JOBS:
+            step = self.step(publish, job, "install crane")
+            pin = env_of(publish, job, step, {})
+            self.assertNotEqual(own, pin["CRANE_SHA256"])
+            url = ("https://github.com/google/go-containerregistry/releases/download/"
+                   f"{pin['CRANE_VERSION']}/{pin['CRANE_ARCHIVE']}")
+            for what, given in (("an archive whose SHA-256 is not CRANE_SHA256", {}),
+                                ("CRANE_SHA256 set to the archive's SHA-256", {"CRANE_SHA256": own})):
+                temp = pathlib.Path(tempfile.mkdtemp(dir=self.dir))
+                files = self.file_commands(temp)
+                (fake / "urls").write_text("")
+                rc, log, _ = self.run_script(step["run"], self.dir, RUNNER_TEMP=str(temp), FAKE_CURL=str(fake),
+                                             PATH=f"{fake / 'bin'}{os.pathsep}{self.env['PATH']}",
+                                             **{name: str(path) for name, path in files.items()},
+                                             **env_of(publish, job, step, {}, given))
+                self.assertEqual((fake / "urls").read_text().splitlines(), [url],
+                                 f"{job}: install crane, with {what}: the addresses that curl fetched")
+                installed = temp / "bin" / "crane"
+                self.assertEqual((rc == 0, installed.is_file() and installed.read_bytes() == crane),
+                                 (bool(given),) * 2,
+                                 f"{job}: install crane, with {what}: (it passes, crane is in $RUNNER_TEMP/bin). Its "
+                                 f"log:\n{log}")
+                self.assertEqual({name: path.read_text() for name, path in files.items()}, dict.fromkeys(files, ""),
+                                 f"{job}: install crane, with {what}: GITHUB_PATH and GITHUB_ENV after the step")
 
     def test_publish_installs_crane_only_from_the_archive_of_its_pin(self):
         self.install_case()
@@ -1825,6 +2048,20 @@ shutil.copyfile(home / "archive", args[args.index("-o") + 1])
                                   '          echo "$CRANE_SHA256  $RUNNER_TEMP/$CRANE_ARCHIVE" | sha256sum -c -\n')
         self.assertIn("install crane, with an archive whose SHA-256 is not CRANE_SHA256: (it passes, crane is in "
                       "$RUNNER_TEMP/bin)", caught)
+
+    def test_control_publish_prebuilt_install_without_its_check_of_the_archive(self):
+        caught = self.guard_fails(self.install_case,
+                                  '          echo "$CRANE_SHA256  $RUNNER_TEMP/$CRANE_ARCHIVE" | sha256sum -c -\n',
+                                  job="publish-prebuilt")
+        self.assertIn("publish-prebuilt: install crane, with an archive whose SHA-256 is not CRANE_SHA256: (it passes, "
+                      "crane is in $RUNNER_TEMP/bin)", caught)
+
+    def test_control_remake_prebuilt_install_without_its_check_of_the_archive(self):
+        caught = self.guard_fails(self.install_case,
+                                  '          echo "$CRANE_SHA256  $RUNNER_TEMP/$CRANE_ARCHIVE" | sha256sum -c -\n',
+                                  job="remake-prebuilt")
+        self.assertIn("remake-prebuilt: install crane, with an archive whose SHA-256 is not CRANE_SHA256: (it passes, "
+                      "crane is in $RUNNER_TEMP/bin)", caught)
 
     def test_control_publish_install_writes_github_path(self):
         tar = '          tar -xzf "$RUNNER_TEMP/$CRANE_ARCHIVE" -C "$RUNNER_TEMP/bin" crane\n'
@@ -1937,17 +2174,2020 @@ shutil.copyfile(home / "archive", args[args.index("-o") + 1])
                  for p in sorted((ROOT / ".github" / "workflows").iterdir()) if p.suffix in (".yml", ".yaml")]
         self.assertEqual(names.count(images["name"]), 1, names)
 
-    def test_publish_runs_no_docker_and_no_script_of_it_reads_github_sha_or_holds_an_expression(self):
-        steps = self.workflow(ROOT, self.PUBLISH)["jobs"]["publish"]["steps"]
-        # crane alone: no step runs docker.
+    def test_publish_starts_when_a_run_of_toolchain_images_completes(self):
+        # A requested or an in-progress run has no conclusion yet, so the if of each job of publish's file (its
+        # conclusion is success) is false there, and nothing would be published, with no error.
+        self.assertEqual(triggers(self.workflow(ROOT, self.PUBLISH))["workflow_run"]["types"], ["completed"])
+
+    def tracked(self):
+        """The path of each file of this repository that git tracks: what a checkout of the whole tree gives."""
+        done = subprocess.run([REAL_GIT, "ls-files", "-z"], cwd=ROOT, capture_output=True, text=True, check=True)
+        names = [name for name in done.stdout.split("\0") if name]
+        self.assertIn("infra/toolchains.tsv", names, "git enumerated no infra/toolchains.tsv among the tracked files")
+        return names
+
+    def no_docker_case(self, tree=ROOT):
+        """publish and publish-prebuilt run crane alone: no step runs docker or uses an action of docker.
+        remake-prebuilt runs docker, through make (token_case holds where its token goes, and writers_case that it
+        cannot write). publish-prebuilt runs no script of the repository either: of the files that git tracks
+        (tracked), its checkout gives infra/toolchains.tsv alone (sparse_takes), and no script of it names the path of
+        another one. In a workflow_run run, GITHUB_SHA is main's newest commit, not the commit that the run of Toolchain
+        images built: no script of the file reads it. No script of the file holds an expression."""
+        publish = self.workflow(tree, self.PUBLISH)
+        for name in self.JOBS:
+            steps = publish["jobs"][name]["steps"]
+            if name != "remake-prebuilt":
+                for step in steps:
+                    run = "\n".join(line for line in str(step.get("run", "")).splitlines()
+                                    if not line.lstrip().startswith("#"))
+                    self.assertNotRegex(run, r"\bdocker\b", f"{name}: {step.get('name')}")
+                    self.assertFalse(str(step.get("uses", "")).startswith(("docker://", "docker/")), f"{name}: {step}")
+            self.assertFalse([s.get("name") for s in steps if "GITHUB_SHA" in str(s.get("run", ""))
+                              or "${{" in str(s.get("run", ""))],
+                             f"{name}: the steps whose script reads GITHUB_SHA or holds an expression")
+        files, steps = self.tracked(), publish["jobs"]["publish-prebuilt"]["steps"]
+        checkouts = [step.get("with") or {} for step in steps if action_of(step) == "actions/checkout"]
+        self.assertEqual([[path for path in files if self.sparse_takes(given, path)] for given in checkouts],
+                         [["infra/toolchains.tsv"]], "publish-prebuilt: the files that each of its checkouts gives")
+        named = []
         for step in steps:
-            run = "\n".join(line for line in str(step.get("run", "")).splitlines()
-                            if not line.lstrip().startswith("#"))
-            self.assertNotRegex(run, r"\bdocker\b", step.get("name"))
-        # In a workflow_run run, GITHUB_SHA is main's newest commit, not the commit that the run of Toolchain images
-        # built. No script holds an expression.
-        self.assertFalse([s.get("name") for s in steps if "GITHUB_SHA" in str(s.get("run", ""))
-                          or "${{" in str(s.get("run", ""))])
+            run = "\n".join(line for line in str(step.get("run", "")).splitlines() if not line.lstrip().startswith("#"))
+            named += [f"{step.get('name')}: {path}" for path in files if path != "infra/toolchains.tsv"
+                      and re.search(rf"(?<![\w.-]){re.escape(path)}(?![\w.-])", run)]
+        self.assertEqual(named, [], "publish-prebuilt: the steps whose script names a file of the repository")
+
+    def test_publish_runs_no_docker_and_no_script_of_it_reads_github_sha_or_holds_an_expression(self):
+        self.no_docker_case()
+
+    def no_docker_fails(self, job, old, new, said):
+        """no_docker_case passes on an unchanged copy of the tree, and fails, saying `said`, on a copy whose job `job`
+        has `new` for `old` (in_job)."""
+        self.passes_unchanged(self.no_docker_case)
+        changed = self.copy_tree("changed", [(f".github/workflows/{self.PUBLISH}", self.in_job(job, old, new))])
+        with self.assertRaises(AssertionError) as caught:
+            self.no_docker_case(changed)
+        self.assertIn(said, str(caught.exception))
+
+    def test_control_publish_runs_docker(self):
+        line = '          PATH="$RUNNER_TEMP/bin:$PATH"\n'
+        self.no_docker_fails("publish", line, line + '          docker pull --quiet "$BASE_ROW" > /dev/null\n',
+                             f"publish: {self.PUSH}")
+
+    def test_control_publish_prebuilt_runs_docker(self):
+        line = '            crane copy "$ours@$WANT" "$TAG"\n'
+        self.no_docker_fails("publish-prebuilt", line, '            docker pull --quiet "$TAG" > /dev/null\n' + line,
+                             f"publish-prebuilt: {self.PREBUILT_PUSH}")
+
+    def test_control_publish_prebuilt_checks_out_the_whole_tree(self):
+        self.no_docker_fails("publish-prebuilt", "          sparse-checkout: infra/toolchains.tsv\n", "",
+                             "publish-prebuilt: the files that each of its checkouts gives")
+
+    def test_control_publish_prebuilt_runs_make(self):
+        # make is not on the runner, since the checkout gives infra/toolchains.tsv alone; the step names it all the
+        # same.
+        line = '          loaded=$(crane push "$RUNNER_TEMP/prebuilt-image" "$ours:$ROW")\n'
+        self.no_docker_fails("publish-prebuilt", line,
+                             '          .github/scripts/python-runtime/make "$WANT" "$ours:$ROW"\n' + line,
+                             "publish-prebuilt: the steps whose script names a file of the repository")
+
+    def test_control_publish_prebuilt_script_reads_github_sha(self):
+        self.passes_unchanged(self.no_docker_case)
+        changed = self.copy_tree("changed", [(f".github/workflows/{self.PUBLISH}", self.in_job(
+            "publish-prebuilt", self.TAG_LINE, '          tag="$FP_PACKAGE:$ROW-$GITHUB_SHA"\n'))])
+        with self.assertRaises(AssertionError) as caught:
+            self.no_docker_case(changed)
+        self.assertIn("publish-prebuilt: the steps whose script reads GITHUB_SHA", str(caught.exception))
+
+    def writers_case(self, tree=ROOT):
+        """The jobs of the workflows of `tree` whose token can write packages (grants): publish and publish-prebuilt
+        alone. A job whose token has the repository's default permissions, where neither the job nor its workflow sets
+        any, counts too: that default can write. A workflow that starts only on workflow_call has no token of its own:
+        its jobs run with the calling job's permissions at most, and this reads the calling job itself, as
+        .github/scripts/workflow-credentials does."""
+        found = set()
+        for path in sorted((tree / ".github" / "workflows").iterdir()):
+            if path.suffix not in (".yml", ".yaml"):
+                continue
+            workflow = parse(path.read_text())
+            called_only = list(triggers(workflow)) == ["workflow_call"]
+            for name, job in (workflow.get("jobs") or {}).items():
+                default = "permissions" not in job and "permissions" not in workflow and not called_only
+                if default or self.grants(workflow, name, "packages") == "write":
+                    found.add((path.name, name))
+        self.assertEqual(found, {(self.PUBLISH, "publish"), (self.PUBLISH, "publish-prebuilt")},
+                         "the jobs of the workflows whose token can write packages")
+
+    def test_only_publish_and_publish_prebuilt_can_write_packages(self):
+        self.writers_case()
+
+    def test_control_prebuilt_with_packages_write(self):
+        # prebuilt of toolchain-images.yaml runs the code of a pull request, and runs on pull_request.
+        self.passes_unchanged(self.writers_case)
+        changed = self.copy_tree("changed", [(f".github/workflows/{self.IMAGES}", self.in_job(
+            "prebuilt", "    permissions:\n", "    permissions:\n      packages: write\n"))])
+        with self.assertRaises(AssertionError) as caught:
+            self.writers_case(changed)
+        self.assertIn("the jobs of the workflows whose token can write packages", str(caught.exception))
+        self.assertIn("'prebuilt'", str(caught.exception))
+
+    def test_control_remake_prebuilt_with_packages_write(self):
+        # remake-prebuilt runs docker and the code of the commit that the run of Toolchain images built.
+        self.passes_unchanged(self.writers_case)
+        changed = self.copy_tree("changed", [(f".github/workflows/{self.PUBLISH}", self.in_job(
+            "remake-prebuilt", "    permissions:\n", "    permissions:\n      packages: write\n"))])
+        with self.assertRaises(AssertionError) as caught:
+            self.writers_case(changed)
+        self.assertIn("the jobs of the workflows whose token can write packages", str(caught.exception))
+        self.assertIn("'remake-prebuilt'", str(caught.exception))
+
+    def test_control_called_workflow_with_packages_write(self):
+        # A job of a workflow that starts only on workflow_call (codeql.yml) is not counted for its default token, but
+        # a write that it asks for is.
+        self.passes_unchanged(self.writers_case)
+        changed = self.copy_tree("changed", [(".github/workflows/codeql.yml", self.in_job(
+            "analyze", "    timeout-minutes: 30\n", "    timeout-minutes: 30\n    permissions:\n      packages: write\n"))])
+        with self.assertRaises(AssertionError) as caught:
+            self.writers_case(changed)
+        self.assertIn("('codeql.yml', 'analyze')", str(caught.exception))
+
+    def test_control_called_workflow_that_starts_on_push_too(self):
+        # The same job with no permissions counts as soon as its workflow starts on an event of its own.
+        self.passes_unchanged(self.writers_case)
+        changed = self.copy_tree("changed", [(".github/workflows/codeql.yml", "on:\n  workflow_call:\n",
+                                              "on:\n  push:\n  workflow_call:\n")])
+        with self.assertRaises(AssertionError) as caught:
+            self.writers_case(changed)
+        self.assertIn("('codeql.yml', 'analyze')", str(caught.exception))
+
+    # remake-prebuilt's step that runs make and compares its digest with prebuilt's. publish-prebuilt's step that pushes
+    # the image of remake-prebuilt's artifact into the runner's registry and compares its digest with prebuilt's, its
+    # step that checks the tag on ghcr.io, the start of the name of its one step that gets the token and pushes, and its
+    # step that checks the files of the image on ghcr.io.
+    MAKE_AGAIN = "make the image again in the runner's registry, and compare its digest with prebuilt's"
+    PREBUILT_LOAD = "push remake-prebuilt's image into the runner's registry, and compare its digest with prebuilt's"
+    PREBUILT_TAG = "the tag of the image, unless ghcr.io has it for another digest"
+    PREBUILT_PUSH = "copy the image of the runner's registry to ghcr.io"
+    PREBUILT_LISTING = "the files of the image on ghcr.io under /opt/oft-py/prebuilt"
+    # An expression that gives a step the job's token or a secret.
+    TOKEN = re.compile(r"\bgithub\.token\b|\bsecrets\.")
+
+    def given_token(self, step):
+        """Where the file gives the step `step` the job's token or a secret (TOKEN): each name of its env and of its
+        inputs whose value names one, and its script when that names one."""
+        found = [f"{part} {key}" for part in ("env", "with") for key, value in (step.get(part) or {}).items()
+                 if self.TOKEN.search(str(value))]
+        return found + (["run"] if self.TOKEN.search(str(step.get("run", ""))) else [])
+
+    def token_case(self, tree=ROOT):
+        """Where the file gives the steps of remake-prebuilt and of publish-prebuilt the job's token or a secret
+        (given_token), each step by its number and its name or action.
+          - remake-prebuilt runs make, which runs docker and the code of the commit. Its token writes no scope, and the
+            file gives it to one step alone: the pinned download of prebuilt's digest from the run of Toolchain images
+            (reads_run; its input github-token), before the step MAKE_AGAIN.
+          - publish-prebuilt holds packages: write. The file gives its token to two steps alone: the same download (its
+            input github-token), and the one push step, whose name starts with PREBUILT_PUSH (its env GH_TOKEN), after
+            PREBUILT_LOAD, which compares the digest of the image with prebuilt's, and after PREBUILT_TAG. So no run
+            step before the push step gets the token from the file.
+        Each step of either job that uses an action names it by its commit (sha-pinned). actions/checkout takes the
+        token too, by its own default, which the file does not show: each checkout of either job sets
+        persist-credentials: false, so that it keeps no copy of the token for the later steps. And no script of either
+        job names GITHUB_PATH or GITHUB_ENV, whose writes change the PATH or the env of the job's later steps, the push
+        step among them. Each message names the job."""
+        publish = self.workflow(tree, self.PUBLISH)
+        for job, first, last in (("remake-prebuilt", self.MAKE_AGAIN, None),
+                                 ("publish-prebuilt", self.PREBUILT_LOAD, self.PREBUILT_PUSH)):
+            steps = publish["jobs"][job]["steps"]
+            labels = [f"{n} {step.get('name') or step.get('uses')}" for n, step in enumerate(steps, 1)]
+            names = [str(step.get("name", "")) for step in steps]
+            self.assertIn(first, names, f"the steps of {job}")
+            downloads = [n for n, step in enumerate(steps) if action_of(step) == "actions/download-artifact"
+                         and self.reads_run(step.get("with") or {}, publish, job) == self.MAKE_RUN]
+            push = [n for n, name in enumerate(names) if last and name.startswith(last)]
+            self.assertEqual((len(downloads), len(push)), (1, 1 if last else 0),
+                             f"{job}: its downloads of the run of Toolchain images, and its push steps")
+            given = {labels[n]: where for n, step in enumerate(steps) if (where := self.given_token(step))}
+            self.assertEqual(given, {labels[downloads[0]]: ["with github-token"],
+                                     **{labels[n]: ["env GH_TOKEN"] for n in push}},
+                             f"{job}: the steps that the file gives the token or a secret, and where")
+            order = [downloads[0], names.index(first), *([names.index(self.PREBUILT_TAG), push[0]] if last else [])]
+            self.assertEqual(order, sorted(order), f"{job}: the order of its steps {[labels[n] for n in order]}")
+            self.assertEqual([label for label, step in zip(labels, steps)
+                              if "uses" in step and not re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", step["uses"])],
+                             [], f"{job}: the steps that use an action not pinned by its commit")
+            permissions = publish["jobs"][job].get("permissions", publish.get("permissions"))
+            self.assertEqual(sorted(scope for scope, level in permissions.items() if level == "write")
+                             if isinstance(permissions, dict) else [permissions],
+                             ["packages"] if last else [], f"{job}: the scopes that its token can write")
+            writes = [label for label, step in zip(labels, steps)
+                      if any(re.search(r"\bGITHUB_(?:PATH|ENV)\b", line)
+                             for line in str(step.get("run", "")).splitlines() if not line.lstrip().startswith("#"))]
+            self.assertEqual(writes, [], f"{job}: the steps whose script names GITHUB_PATH or GITHUB_ENV")
+            checkouts = [step.get("with") or {} for step in steps if action_of(step) == "actions/checkout"]
+            self.assertEqual([as_text(inputs.get("persist-credentials")) for inputs in checkouts], ["false"],
+                             f"{job}: persist-credentials of each of its checkouts")
+
+    def test_remake_prebuilt_and_publish_prebuilt_give_the_token_to_pinned_actions_and_the_push_step_alone(self):
+        self.token_case()
+
+    def token_fails(self, old, new, said, job="publish-prebuilt"):
+        """token_case passes on an unchanged copy of the tree, and fails, saying `said`, on a copy whose job `job`,
+        publish-prebuilt unless another is named, has `new` for `old`."""
+        self.passes_unchanged(self.token_case)
+        changed = self.copy_tree("changed", [(f".github/workflows/{self.PUBLISH}", self.in_job(job, old, new))])
+        with self.assertRaises(AssertionError) as caught:
+            self.token_case(changed)
+        self.assertIn(said, str(caught.exception))
+
+    # The line of remake-prebuilt's make step that gives make the image to start from.
+    MAKE_START = "          START: ${{ steps.start.outputs.image }}\n"
+    # The line of the step want of remake-prebuilt and of publish-prebuilt that reads prebuilt's digest, and a line that
+    # reads the token.
+    WANT_LINE = '          want=$(cat "$RUNNER_TEMP/prebuilt-digest/$ROW.digest" 2> /dev/null || true)\n'
+    READS_TOKEN = '          echo "${{ github.token }}" > "$RUNNER_TEMP/token"\n'
+
+    def test_control_remake_prebuilt_make_step_gets_the_token(self):
+        self.token_fails(self.MAKE_START, self.MAKE_START + "          GH_TOKEN: ${{ github.token }}\n",
+                         "remake-prebuilt: the steps that the file gives the token or a secret",
+                         job="remake-prebuilt")
+
+    def test_control_remake_prebuilt_step_before_make_reads_the_token(self):
+        self.token_fails(self.WANT_LINE, self.WANT_LINE + self.READS_TOKEN,
+                         "remake-prebuilt: the steps that the file gives the token or a secret",
+                         job="remake-prebuilt")
+
+    def test_control_remake_prebuilt_with_contents_write(self):
+        self.token_fails("      contents: read  # to check out the commit that the run of Toolchain images built\n",
+                         "      contents: write\n", "remake-prebuilt: the scopes that its token can write",
+                         job="remake-prebuilt")
+
+    def test_control_publish_prebuilt_step_before_the_push_reads_the_token(self):
+        self.token_fails(self.WANT_LINE, self.WANT_LINE + self.READS_TOKEN,
+                         "publish-prebuilt: the steps that the file gives the token or a secret")
+
+    def test_control_publish_prebuilt_uses_an_action_by_its_tag(self):
+        line = "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)\n"
+        self.token_fails(line, "      - uses: actions/checkout@v7\n",
+                         "publish-prebuilt: the steps that use an action not pinned by its commit")
+
+    def test_control_publish_prebuilt_install_writes_github_path(self):
+        tar = '          tar -xzf "$RUNNER_TEMP/$CRANE_ARCHIVE" -C "$RUNNER_TEMP/bin" crane\n'
+        self.token_fails(tar, tar + '          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"\n',
+                         "publish-prebuilt: the steps whose script names GITHUB_PATH or GITHUB_ENV")
+
+    def test_control_publish_prebuilt_checkout_without_persist_credentials(self):
+        # actions/checkout then keeps the token, its default true.
+        self.token_fails("          persist-credentials: false\n", "",
+                         "publish-prebuilt: persist-credentials of each of its checkouts")
+
+    def test_control_publish_prebuilt_checkout_with_persist_credentials_true(self):
+        self.token_fails("          persist-credentials: false\n", "          persist-credentials: true\n",
+                         "publish-prebuilt: persist-credentials of each of its checkouts")
+
+    def test_control_remake_prebuilt_checkout_without_persist_credentials(self):
+        self.token_fails("          persist-credentials: false\n", "",
+                         "remake-prebuilt: persist-credentials of each of its checkouts", job="remake-prebuilt")
+
+    def push_case(self, tree=ROOT):
+        """publish-prebuilt's push step (PREBUILT_PUSH) for each row of its matrix, run alone with the stand-in crane,
+        with the tag <row>-<commit> (prebuilt_tag) that the step PREBUILT_TAG gives. Where ghcr.io does not hold the
+        digest that prebuilt made (held false), the registry on the runner holds the image of remake-prebuilt's
+        artifact, by that digest. Five runs:
+          - honest: the step PREBUILT_LOAD gives that image: the step logs in, copies it by its digest to the tag, reads
+            the tag's digest, logs out, and passes;
+          - another image: the step PREBUILT_LOAD gives another digest than prebuilt's: the step fails, and runs no
+            command of crane before it fails: no login, no copy;
+          - another digest for the tag: ghcr.io gives another digest for the tag that the step pushed: the step fails,
+            after its logout;
+          - held: ghcr.io holds the image of that digest (held true): the step reads its manifest, logs in, tags that
+            image (crane tag), copies nothing, reads the tag's digest, logs out, and passes;
+          - held, not on ghcr.io: held is true, but ghcr.io does not hold the image: the step fails after that read,
+            with no login.
+        In none of them is a login of crane left at the end."""
+        publish = self.workflow(tree, self.PUBLISH)
+        job = publish["jobs"]["publish-prebuilt"]
+        steps = [s for s in job["steps"] if str(s.get("name", "")).startswith(self.PREBUILT_PUSH)]
+        self.assertEqual(len(steps), 1, f"the steps of publish-prebuilt whose name starts with {self.PREBUILT_PUSH!r}")
+        ours = f"localhost:5000/{self.PACKAGE.removeprefix('ghcr.io/')}"
+        image = {"manifest": {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                              "layers": []}, "config": {}}
+        want, other = self.digest_of(image["manifest"]), "sha256:" + "e" * 64
+        login = ["auth", "login", "ghcr.io", "--username", "github-actions[bot]", "--password-stdin"]
+        logout = ["auth", "logout", "ghcr.io"]
+        runs = ("honest", "another image", "another digest for the tag", "held", "held, not on ghcr.io")
+        got, expected, logs = {}, {}, {}
+        for entry in self.entries_of(publish):
+            row = entry["row"]
+            tag = f"{self.PACKAGE}:{self.prebuilt_tag(row)}"
+            copied, read = ["copy", f"{ours}@{want}", tag], ["manifest", f"{self.PACKAGE}@{want}"]
+            expected.update({(row, "honest"): (True, [login, copied, ["digest", tag], logout], False),
+                             (row, "another image"): (False, [], False),
+                             (row, "another digest for the tag"): (False, [login, copied, logout], False),
+                             (row, "held"): (True, [read, login, ["tag", f"{self.PACKAGE}@{want}",
+                                                                  self.prebuilt_tag(row)], ["digest", tag], logout],
+                                             False),
+                             (row, "held, not on ghcr.io"): (False, [read], False)})
+            for run in runs:
+                held = run.startswith("held")
+                at = {"held": f"{self.PACKAGE}@{want}", "held, not on ghcr.io": None}.get(run, f"{ours}@{want}")
+                home = self.crane_home({"images": {at: image} if at else {}, "tags": {}, "made": {}})
+                temp = pathlib.Path(tempfile.mkdtemp(dir=self.dir))
+                self.put_crane(temp / "bin")
+                if run == "another digest for the tag":
+                    # crane digest of a tag of PACKAGE gives another digest; every other command is the stand-in's.
+                    self.put_crane(temp / "real")
+                    real = temp / "real" / "crane"
+                    (temp / "bin" / "crane").write_text(
+                        "#!/usr/bin/env python3\nimport os\nimport sys\n"
+                        f"if sys.argv[1:2] == ['digest'] and sys.argv[2].startswith({self.PACKAGE + ':'!r}):\n"
+                        "    print('sha256:' + 'd' * 64)\nelse:\n"
+                        f"    os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])\n")
+                loaded = "" if held else f"{ours}@{other if run == 'another image' else want}"
+                ctx = {"matrix.row": row, "matrix.base": entry["base"],
+                       "matrix.frame_pointers": entry["frame_pointers"], "github.token": WORKFLOW_TOKEN,
+                       "github.event.workflow_run.head_sha": HEAD}
+                rc, log, _ = self.run_script(steps[0]["run"], self.dir, RUNNER_TEMP=str(temp), FAKE_CRANE=str(home),
+                                             GITHUB_ACTOR="github-actions[bot]",
+                                             **env_of(publish, "publish-prebuilt", steps[0], ctx,
+                                                      {"WANT": want, "HELD": as_text(held), "LOADED": loaded,
+                                                       "TAG": tag}))
+                calls = [json.loads(line) for line in (home / "calls").read_text().splitlines()]
+                got[(row, run)] = (rc == 0, calls, (home / "login").exists())
+                logs[(row, run)] = log
+        self.assertEqual(got, expected,
+                         "publish-prebuilt's push step on each row: (it passes, its commands of crane, a login of "
+                         "crane left at its end). Its logs:" + "".join(f"\n{key}:\n{log}" for key, log in logs.items()))
+
+    def test_publish_prebuilt_copies_only_after_its_comparison_of_the_digest(self):
+        self.push_case()
+
+    def push_fails(self, *changes):
+        """push_case passes on an unchanged copy of the tree, and fails on a copy whose publish-prebuilt has the
+        changes `changes`, each (old, new) (in_job)."""
+        self.passes_unchanged(self.push_case)
+        changed = self.copy_tree("changed", [(f".github/workflows/{self.PUBLISH}",
+                                              self.in_job("publish-prebuilt", old, new)) for old, new in changes])
+        with self.assertRaises(AssertionError) as caught:
+            self.push_case(changed)
+        self.assertIn("publish-prebuilt's push step on each row: (it passes, its commands of crane",
+                      str(caught.exception))
+
+    def test_control_publish_prebuilt_push_without_its_comparison(self):
+        self.push_fails(('              [ "$LOADED" = "$ours@$WANT" ] ||\n', "              true ||\n"))
+
+    def test_control_publish_prebuilt_logs_in_before_its_comparison(self):
+        login = '          echo "$GH_TOKEN" | crane auth login ghcr.io --username "$GITHUB_ACTOR" --password-stdin\n'
+        first = '          [[ "$WANT" =~ ^sha256:[0-9a-f]{64}$ ]] ||\n'
+        self.push_fails((login, ""), (first, login + first))
+
+    def test_control_publish_prebuilt_without_its_check_of_the_pushed_digest(self):
+        self.push_fails(('          [ "$pushed" = "$WANT" ] ||\n', "          true ||\n"))
+
+    def test_control_publish_prebuilt_tags_without_its_check_that_ghcr_io_holds_the_image(self):
+        # It then logs in before crane tag finds no image of that digest on ghcr.io.
+        self.push_fails(('              crane manifest "$FP_PACKAGE@$WANT" > /dev/null ||\n',
+                         "              true ||\n"))
+
+    def test_control_prebuilt_matrix_changed_in_toolchain_images_alone(self):
+        # prebuilt takes its matrix from another output than remake-prebuilt's and publish-prebuilt's.
+        include = "        include: ${{ fromJSON(needs.rows.outputs.prebuilt) }}\n"
+        caught = self.handover_fails(self.EQUAL, (f".github/workflows/{self.IMAGES}", self.in_job(
+            "prebuilt", include, include.replace("outputs.prebuilt", "outputs.other"))))
+        self.assertIn("publish-prebuilt: the matrix include (prebuilt's)", caught)
+
+    def test_control_rows_step_changed_in_toolchain_images_alone(self):
+        # The two files then derive other matrices from the same table: here, frame_pointers true in one and 1 in the
+        # other, for a row <base>-frame-pointers-prebuilt.
+        caught = self.handover_fails(self.EQUAL, (f".github/workflows/{self.IMAGES}", self.in_job(
+            "rows", '                  fp = "1"\n', '                  fp = "true"\n')))
+        self.assertIn(f"rows: the script of the step {self.ROWS_STEP!r} (rows')", caught)
+
+    def test_control_registry_image_changed_in_publish_prebuilt_alone(self):
+        caught = self.handover_fails(self.EQUAL, (f".github/workflows/{self.PUBLISH}", self.in_job(
+            "publish-prebuilt", "image: registry:2@", "image: registry:3@")))
+        self.assertIn("publish-prebuilt: the image of the service registry (prebuilt's)", caught)
+
+    def test_control_registry_image_changed_in_remake_prebuilt_alone(self):
+        caught = self.handover_fails(self.EQUAL, (f".github/workflows/{self.PUBLISH}", self.in_job(
+            "remake-prebuilt", "image: registry:2@", "image: registry:3@")))
+        self.assertIn("remake-prebuilt: the image of the service registry (prebuilt's)", caught)
+
+    # The stand-in of .github/scripts/python-runtime/make BASE_IMAGE TARGET, which builds the runtime with docker. It
+    # writes a layer as the contract of make has it: under opt/oft-py/prebuilt, a directory <flav>-<key> for each
+    # flav, with runtime/libpython3.11.a, records/compiles.jsonl and manifest, as a tar of fixed times and owners.
+    # <key> comes from BASE_IMAGE, so that another image to start from gives another layer, and the same image the same
+    # layer. It appends the layer with crane append -b BASE_IMAGE -f <the tar> -t TARGET, and prints last the line
+    # "made <repository>@<digest>", as make does. Each call goes to $FAKE_MAKE_CALLS: its arguments, as a JSON list on
+    # one line. With FAKE_MAKE_SEEN, each call also adds to that file, as a JSON list on one line, the names of the
+    # variables of its environment whose value holds $FAKE_MAKE_WATCHED, and "a login of crane" when the stand-in crane
+    # has one ($FAKE_CRANE/login). With FAKE_MAKE_FAULT=outside, the layer holds etc/oft-py too; with
+    # FAKE_MAKE_FAULT=twice, make appends a second layer.
+    MAKE = r"""#!/usr/bin/env python3
+import hashlib
+import io
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+if len(sys.argv) != 3:
+    sys.exit(2)
+base, target = sys.argv[1:]
+with open(os.environ["FAKE_MAKE_CALLS"], "a") as calls:
+    calls.write(json.dumps(sys.argv[1:]) + "\n")
+if os.environ.get("FAKE_MAKE_SEEN"):
+    token = os.environ.get("FAKE_MAKE_WATCHED", "")
+    seen = sorted(name for name, value in os.environ.items() if token and token in value and name != "FAKE_MAKE_WATCHED")
+    if (pathlib.Path(os.environ["FAKE_CRANE"]) / "login").exists():
+        seen.append("a login of crane")
+    with open(os.environ["FAKE_MAKE_SEEN"], "a") as file:
+        file.write(json.dumps(seen) + "\n")
+fault = os.environ.get("FAKE_MAKE_FAULT", "")
+entries = {"opt/oft-py/prebuilt": None}
+for flav in ("plain", "ubsan", "asan", "asanubsan"):
+    top = f"opt/oft-py/prebuilt/{flav}-" + hashlib.sha256(f"{base} {flav}".encode()).hexdigest()
+    entries.update({top: None, f"{top}/runtime": None, f"{top}/records": None,
+                    f"{top}/runtime/libpython3.11.a": f"libpython {top}\n".encode(),
+                    f"{top}/records/compiles.jsonl": b"{}\n", f"{top}/manifest": f"key {top}\n".encode()})
+if fault == "outside":
+    entries["etc/oft-py"] = b"outside\n"
+
+
+def append(start, names):
+    with tempfile.TemporaryDirectory() as scratch:
+        path = os.path.join(scratch, "layer.tar")
+        with tarfile.open(path, "w") as archive:
+            for name in sorted(names):
+                member = tarfile.TarInfo(name)
+                member.mtime = member.uid = member.gid = 0
+                if names[name] is None:
+                    member.type, member.mode = tarfile.DIRTYPE, 0o755
+                    archive.addfile(member)
+                else:
+                    member.size, member.mode = len(names[name]), 0o644
+                    archive.addfile(member, io.BytesIO(names[name]))
+        return subprocess.run(["crane", "append", "-b", start, "-f", path, "-t", target], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+
+print(f"make: the runtime of each flav, built in the builder FROM {base}")
+made = append(base, entries)
+if fault == "twice":
+    made = append(made, {"opt/oft-py/prebuilt/README": b"twice\n"})
+print(f"made {made}")
+"""
+
+    def put_make(self, where):
+        """`where`, with the stand-in MAKE at .github/scripts/python-runtime/make, where a checkout of the whole tree
+        puts make."""
+        path = where / ".github" / "scripts" / "python-runtime" / "make"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(self.MAKE)
+        path.chmod(0o755)
+        return where
+
+    # The stand-in of .github/scripts/python-runtime/probe BASE_IMAGE DERIVED_IMAGE, which builds the fixture with
+    # docker. Each call adds to $FAKE_PROBE_CALLS, as a JSON list on one line, its arguments and the number of calls of
+    # the stand-in MAKE before it (the lines of $FAKE_MAKE_CALLS).
+    PROBE = r"""#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import sys
+
+made = pathlib.Path(os.environ["FAKE_MAKE_CALLS"]).read_text().splitlines()
+with open(os.environ["FAKE_PROBE_CALLS"], "a") as calls:
+    calls.write(json.dumps([sys.argv[1:], len(made)]) + "\n")
+"""
+
+    def put_probe(self, where):
+        """`where`, with the stand-in PROBE at .github/scripts/python-runtime/probe."""
+        path = where / ".github" / "scripts" / "python-runtime" / "probe"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(self.PROBE)
+        path.chmod(0o755)
+        return where
+
+    @staticmethod
+    def lands_tree(down, ctx, artifact, inside, held):
+        """Where actions/download-artifact, with the inputs `down` rendered for ctx, puts the file at the path `inside`
+        of the artifact `artifact`, of `held`, the artifacts of the run that it reads: None if it does not download that
+        artifact. By name, with merge-multiple, or when its pattern matches one artifact alone, it puts each file at its
+        path under `path`; else each artifact gets a directory of its own name there (src/download-artifact.ts of the
+        pin)."""
+        into = pathlib.Path(render(down.get("path", ""), ctx))
+        if "name" in down:
+            return into / inside if artifact == render(down["name"], ctx) else None
+        matched = [name for name in held if fnmatch.fnmatchcase(name, render(down.get("pattern", "*"), ctx))]
+        if artifact not in matched:
+            return None
+        merge = str(down.get("merge-multiple", "")).lower() == "true"
+        return into / inside if merge or len(matched) == 1 else into / artifact / inside
+
+    def run_job(self, workflow, job, ctx, where, artifacts, own_run, home, on_path=True, probes=False, upto=None,
+                **extra):
+        """The job `job` of `workflow`, step by step, as a runner of its own runs it, in `where`, its checkout, with a
+        new $RUNNER_TEMP (the stand-in crane in its bin/) and the stand-in registry of `home`. ctx gives the job's
+        context (matrix, github). `artifacts` maps (a run, an artifact) to the files of the artifact, {its path in the
+        artifact: the file}; this job's own run is `own_run`. `extra` goes to each step's environment.
+          - GitHub skips a step whose if is false (test_outside_screen.evaluate, with the outputs of the steps before
+            it), and stops the job at its first step that fails.
+          - The steps that the stand-ins replace do not run: actions/checkout (`where` is the checkout), install crane,
+            and a step that runs a probe, which runs docker. With probes, a step that runs a probe runs too: `where`
+            then holds a stand-in of the probe (put_probe).
+          - actions/download-artifact puts each file of each artifact of the run that it reads (reads_run) where the
+            action puts it (lands_tree). A download by name of an artifact that that run does not hold fails, as the
+            action does.
+          - actions/upload-artifact hands over the files of its path, and fails with if-no-files-found: error when there
+            is none.
+          - With on_path, crane is on the job's PATH, where install crane puts it (GITHUB_PATH). Else a crane that fails
+            comes first on PATH, so that a step reaches the stand-in only by putting $RUNNER_TEMP/bin first on its own
+            PATH, as the steps of a job with packages: write do.
+          - With upto, the job ends after its step of that name, as if it passed there.
+        Return (the outcome: "passes", or "fails at <the step>"; the log; the uploads, {(own_run, the artifact): its
+        files}; the runner temp; ctx with the outputs of the steps)."""
+        import test_outside_screen
+        temp = pathlib.Path(tempfile.mkdtemp(dir=self.dir))
+        self.put_crane(temp / "bin")
+        ctx = {**ctx, "runner.temp": str(temp)}
+        first = temp / "bin"
+        if not on_path:
+            first = temp / "no-crane"
+            first.mkdir()
+            (first / "crane").write_text('#!/bin/sh\necho "crane: command not found" >&2\nexit 127\n')
+            (first / "crane").chmod(0o755)
+        given = {"RUNNER_TEMP": str(temp), "FAKE_CRANE": str(home), "PATH": f"{first}{os.pathsep}{self.env['PATH']}",
+                 "GITHUB_STEP_SUMMARY": str(temp / "summary"), "GITHUB_ACTOR": "github-actions[bot]",
+                 **{name: str(path) for name, path in self.file_commands(temp).items()}, **extra}
+        log, uploads = "", {}
+        for n, step in enumerate(workflow["jobs"][job]["steps"], 1):
+            label = str(step.get("name") or action_of(step) or n)
+            action = action_of(step)
+            if "if" in step and not test_outside_screen.evaluate(step["if"], ctx):
+                continue
+            if action == "actions/checkout" or label == "install crane" or (
+                    not probes and "/probe " in str(step.get("run", ""))):
+                continue
+            if action == "actions/download-artifact":
+                down = step.get("with") or {}
+                run = self.reads_run(down, workflow, job)
+                run = own_run if run == "publish's own run" else run
+                held = {artifact: files for (at, artifact), files in artifacts.items() if at == run}
+                if "name" in down and render(down["name"], ctx) not in held:
+                    return f"fails at {label}", f"{log}{label}:\nArtifact '{render(down['name'], ctx)}' not found\n", \
+                        uploads, temp, ctx
+                for artifact, files in held.items():
+                    for inside, source in files.items():
+                        to = self.lands_tree(down, ctx, artifact, inside, held)
+                        if to is not None:
+                            to.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copyfile(source, to)
+                continue
+            if action == "actions/upload-artifact":
+                up = step.get("with") or {}
+                source = pathlib.Path(render(up.get("path", ""), ctx))
+                files = ({str(f.relative_to(source)): f for f in sorted(source.rglob("*")) if f.is_file()}
+                         if source.is_dir() else {source.name: source} if source.is_file() else {})
+                if not files and up.get("if-no-files-found") == "error":
+                    return f"fails at its upload of {source}", log, uploads, temp, ctx
+                uploads[(own_run, render(up.get("name", "artifact"), ctx))] = files
+                continue
+            rc, out, got = self.run_script(step["run"], where, **{**given, **env_of(workflow, job, step, ctx)})
+            log += f"{label}:\n{out}"
+            if rc:
+                return f"fails at {label}", log, uploads, temp, ctx
+            if "id" in step:
+                ctx.update({f"steps.{step['id']}.outputs.{k}": v for k, v in got.items()})
+            if label == upto:
+                break
+        return "passes", log, uploads, temp, ctx
+
+    @staticmethod
+    def no_runner_registry(home):
+        """The stand-in registry of `home` without the images of a runner's registry (localhost:5000): each job has a
+        registry service of its own, which holds none of another job's images."""
+        state = json.loads((home / "registry.json").read_text())
+        for part in ("images", "tags"):
+            state[part] = {at: value for at, value in state[part].items() if not at.startswith("localhost:")}
+        (home / "registry.json").write_text(json.dumps(state))
+
+    # The name of the message of prebuilt_case.
+    PREBUILT_RUN = "prebuilt, remake-prebuilt and publish-prebuilt, on one table"
+    # The Python base row, its prebuilt row, and the prebuilt row of its frame-pointer image, which infra/toolchains.tsv
+    # does not have yet. The cases of prebuilt take their matrix from rows on the table with that row too
+    # (table_with_fp_prebuilt), so that prebuilt, remake-prebuilt and publish-prebuilt run on an entry of each kind.
+    PYTHON_ROW = "oss-fuzz-theorems-2026.10-python"
+    PREBUILT_ROW = f"{PYTHON_ROW}-prebuilt"
+    FP_PREBUILT_ROW = f"{PYTHON_ROW}-frame-pointers-prebuilt"
+    # Two images of PACKAGE other than a row's start image and the image that prebuilt makes.
+    OLD, OTHER = f"{PACKAGE}@sha256:{'e' * 64}", f"{PACKAGE}@sha256:{'c' * 64}"
+    # The tables of prebuilt_case, each as what the row names and what it named before the push (None: no row): start,
+    # its start image; old, OLD; made, the image that prebuilt makes. They are the row as it begins (the state not
+    # derived yet); a row that the push did not change, which names an older image that publish-prebuilt tagged for a
+    # commit of the history of HEAD (older); and the row moved to the image that prebuilt makes (current). ghcr.io
+    # holds the image that the row names.
+    PREBUILT_TABLES = {"start": ("start", None), "older": ("old", "old"), "made": ("made", "start")}
+
+    @staticmethod
+    def prebuilt_tag(row, commit=HEAD):
+        """The tag that publish-prebuilt writes for the prebuilt row `row` and the commit `commit`, HEAD unless another
+        is named: <row>-<commit>."""
+        return f"{row}-{commit}"
+
+    @staticmethod
+    def legacy_tag(entry, commit):
+        """The tag that publish-prebuilt wrote before the tag <row>-<commit>, for the entry `entry` of rows and the
+        commit `commit`: python-prebuilt-<commit>, or python-frame-pointers-prebuilt-<commit> for frame_pointers 1."""
+        return f"python-{'frame-pointers-' if entry['frame_pointers'] else ''}prebuilt-{commit}"
+
+    # rows' step, which gives the matrix.
+    ROWS_STEP = "the prebuilt rows of infra/toolchains.tsv, each with the row that it starts from"
+
+    def table_with_fp_prebuilt(self):
+        """This repository's infra/toolchains.tsv with the row FP_PREBUILT_ROW added."""
+        return (ROOT / "infra" / "toolchains.tsv").read_text() + (
+            f"{self.FP_PREBUILT_ROW}\t{self.OTHER}\tfixed\tpython\tthe frame-pointer image of the row "
+            f"{self.PYTHON_ROW} with the CPython runtime of each of the four builds\n")
+
+    def rows_job(self, workflow, text):
+        """The job rows of `workflow` (run_job) in a checkout whose infra/toolchains.tsv is `text`: its outcome, its
+        log, and its outputs as it gives them to the jobs that need it."""
+        where = pathlib.Path(tempfile.mkdtemp(dir=self.dir))
+        (where / "infra").mkdir()
+        (where / "infra" / "toolchains.tsv").write_text(text)
+        result, log, _, _, ctx = self.run_job(workflow, "rows", {}, where, {}, self.MAKE_RUN,
+                                              self.crane_home({"images": {}, "tags": {}, "made": {}}))
+        return result, log, {name: render(value, ctx)
+                             for name, value in (workflow["jobs"]["rows"].get("outputs") or {}).items()}
+
+    def entries_of(self, workflow):
+        """The entries of the matrix that rows of `workflow` gives on the table table_with_fp_prebuilt: rows must pass
+        there."""
+        result, log, given = self.rows_job(workflow, self.table_with_fp_prebuilt())
+        self.assertEqual(result, "passes", f"rows of {workflow.get('name')}: {log}")
+        return json.loads(given["prebuilt"])
+
+    def start_of(self, entry, bases, registry):
+        """The start image of the entry `entry` of rows, as its row names it: the image of its base row of `bases`, or,
+        for frame_pointers 1, the frame-pointer image of that row in PACKAGE, which crane mutate makes of it in the
+        stand-in registry `registry` (registry_of)."""
+        base = bases[entry["base"]][1]
+        return f"{self.PACKAGE}@{registry['made'][base]['digest']}" if entry["frame_pointers"] else base
+
+    def begun(self, entries, bases, registry):
+        """The lines of infra/toolchains.tsv that give each entry of `entries` the row that names its start image
+        (start_of), as a row begins. The stand-in ghcr.io `registry` then holds each start image."""
+        lines = ""
+        for entry in entries:
+            start = self.start_of(entry, bases, registry)
+            registry["images"].setdefault(start, registry["made"][bases[entry["base"]][1]]["image"])
+            lines += f"{entry['row']}\t{start}\n"
+        return lines
+
+    # The line that the first commit of the pull request of history adds to the table, beside the table of its head.
+    PULL_FIRST = "# the first commit of the pull request\n"
+
+    def history(self, earlier, now, event, reachable=True):
+        """A checkout of a commit whose infra/toolchains.tsv is `now`, as prebuilt's checkout (fetch-depth: 2) gives it
+        for `event`, of a repository of this test that git reaches by file:// (origin), and that serves a partial clone
+        (uploadpack.allowFilter), as GitHub does. origin's main has a first commit (root), with no
+        infra/toolchains.tsv, and then a commit whose table is `earlier` (None: a commit with no such file). The branch
+        side holds one more commit off that one (side): a commit of origin that is not in the history of the checkout.
+          - pull_request: a pull request of two commits off main: the first's table is `now` with the line PULL_FIRST,
+            a table that differs from `earlier`, and the head's table is `now`. The checkout's commit is the merge of
+            the pull request into main (--no-ff), whose first parent is main's commit, with the table `earlier`, and
+            whose second parent is the head. At depth 2 the checkout holds the merge and its two parents alone.
+          - push: main's next commit, with the table `now`. The checkout holds that commit alone, as when the push
+            brings more commits than one, so that prebuilt must fetch github.event.before.
+        With `reachable` false, origin is gone after the clone, so that no fetch reaches it. Return {checkout: the
+        checkout, before: the commit with the table `earlier` (the merge's first parent, or github.event.before),
+        root, side}."""
+        origin = pathlib.Path(tempfile.mkdtemp(dir=self.dir)) / "origin"
+        self.git("init", "-q", "-b", "main", str(origin), cwd=self.dir)
+        self.git("config", "uploadpack.allowFilter", "true", cwd=origin)
+        table = origin / "infra" / "toolchains.tsv"
+
+        def commit(text, message):
+            if text is None:
+                table.unlink(missing_ok=True)
+            else:
+                table.parent.mkdir(exist_ok=True)
+                table.write_text(text)
+            self.git("add", "-A", cwd=origin)
+            self.git("commit", "-q", "--allow-empty", "-m", message, cwd=origin)
+            return self.git("rev-parse", "HEAD", cwd=origin)
+
+        (origin / "README.md").write_text("main\n")
+        found = {"root": commit(None, "root"), "before": commit(earlier, "the table before")}
+        self.git("checkout", "-q", "-b", "side", cwd=origin)
+        found["side"] = commit(earlier, "a commit of another branch")
+        self.git("checkout", "-q", "main", cwd=origin)
+        if event == "pull_request":
+            self.git("checkout", "-q", "-b", "pull", cwd=origin)
+            commit(now + self.PULL_FIRST, "the first commit of the pull request")
+            commit(now, "the head of the pull request")
+            self.git("checkout", "-q", "-b", "merge", "main", cwd=origin)
+            self.git("merge", "-q", "--no-ff", "-m", "the merge", "pull", cwd=origin)
+            self.assertEqual(self.git("rev-parse", "HEAD^1", cwd=origin), found["before"], "the merge's first parent")
+            self.assertEqual(table.read_text(), now, "the table of the merge")
+        else:
+            commit(now, "the push")
+        checkout = pathlib.Path(tempfile.mkdtemp(dir=self.dir)) / "checkout"
+        self.git("clone", "-q", "--depth", "2" if event == "pull_request" else "1", "--branch",
+                 "merge" if event == "pull_request" else "main", f"file://{origin}", str(checkout), cwd=self.dir)
+        if not reachable:
+            origin.rename(origin.with_name("gone"))
+        return {"checkout": checkout, **found}
+
+    def after_prebuilt(self, publish, job, ctx, where, artifacts, home, found, **extra):
+        """The job `job` of publish's file (run_job) in `where`, after the job before it, on the stand-in registry of
+        `home`, with the artifacts `artifacts`: its runner's registry starts empty (no_runner_registry), no login of
+        crane is there, and its uploads go to this run, publish's own. It runs with crane off its PATH: each of its
+        steps that runs crane, make among them, puts it on its own PATH. `found`, a dict, gets what it did: the calls
+        of the stand-in MAKE (makes), the names of the variables of make's environment that hold the token, and a login
+        of crane that make sees (sights), its calls of crane (crane), whether a login of crane is left at its end
+        (login), and what it wrote to GITHUB_PATH and GITHUB_ENV (written). Return its outcome, its log and its
+        uploads."""
+        scratch = pathlib.Path(tempfile.mkdtemp(dir=self.dir))
+        calls, seen = scratch / "make-calls", scratch / "make-seen"
+        for path in (calls, seen, home / "calls"):
+            path.write_text("")
+        self.no_runner_registry(home)
+        (home / "login").unlink(missing_ok=True)
+        result, log, uploads, temp, _ = self.run_job(publish, job, ctx, where, artifacts, "this run", home,
+                                                     on_path=False, FAKE_MAKE_CALLS=str(calls),
+                                                     FAKE_MAKE_SEEN=str(seen), FAKE_MAKE_WATCHED=WORKFLOW_TOKEN,
+                                                     **extra)
+        found.update(makes=[json.loads(line) for line in calls.read_text().splitlines()],
+                     sights=[json.loads(line) for line in seen.read_text().splitlines()],
+                     crane=[json.loads(line) for line in (home / "calls").read_text().splitlines()],
+                     login=(home / "login").exists(),
+                     written={name: path.read_text() for name, path in self.file_commands(temp).items()
+                              if path.read_text()})
+        return result, log, uploads
+
+    def prebuilt_case(self, tree=ROOT):
+        """What toolchain-images.yaml's job prebuilt hands over to remake-prebuilt, and remake-prebuilt to
+        publish-prebuilt, run as each job runs (run_job, after_prebuilt), for each entry of rows (entries_of), on the
+        tables PREBUILT_TABLES, on push. Each table holds the base row of this repository's infra/toolchains.tsv and
+        the row. Each checkout is a repository (history) whose commit before the push holds the row as it was. The
+        three jobs check out the commit HEAD that prebuilt built: prebuilt and remake-prebuilt the whole tree, with the
+        stand-in MAKE, and publish-prebuilt infra/toolchains.tsv alone; here publish-prebuilt runs in the whole tree
+        too, so that a step of it that runs make shows. Each job has a runner and a registry of its own, and shares
+        ghcr.io with the others. Each upload of prebuilt reaches the run MAKE_RUN, and each upload of remake-prebuilt
+        this run. Where a job fails, the job after it gets the uploads of the table start. GitHub skips
+        publish-prebuilt where remake-prebuilt failed (needs); here it runs there too, so that its own outcome shows.
+        The checks:
+          - publish-prebuilt waits for remake-prebuilt (needs);
+          - both check out HEAD, and remake-prebuilt's checkout gives make and the builder;
+          - rows of publish's file gives the entries of rows of toolchain-images.yaml;
+          - prebuilt's make starts from the base row's image, or, for frame_pointers 1, from the image that crane
+            mutate makes of it, as make makes it; its target is in the runner's registry, in FP_PACKAGE's path;
+          - the three jobs pass each table: remake-prebuilt and publish-prebuilt take the row that prebuilt passed,
+            whichever of the three images it names;
+          - remake-prebuilt makes the image again only where ghcr.io does not hold it, from the image that prebuilt
+            starts from, and its make sees no token in its environment and no login of crane; publish-prebuilt runs no
+            make;
+          - the commands of crane of both jobs name ghcr.io only in PACKAGE and as the row's base image; those of
+            remake-prebuilt write only to its own registry, and those of publish-prebuilt only to PACKAGE and to its
+            own registry;
+          - where ghcr.io does not hold the image that prebuilt made (the tables start and older), publish-prebuilt
+            copies that digest to PACKAGE, under the tag <row>-<commit> (prebuilt_tag), and says so; where ghcr.io
+            holds it (made), it copies nothing, and tags the image that ghcr.io holds (crane tag) with that tag; on each
+            table, ghcr.io then gives that digest for that tag;
+          - publish-prebuilt logs out of ghcr.io after its copy or its tag and its check of the pushed tag, and leaves
+            no login; neither job writes GITHUB_PATH or GITHUB_ENV.
+        On the table older, ghcr.io has publish-prebuilt's tag <row>-<root> of OLD, for the first commit of the
+        history (root).
+        Return the outcome on each table, as (prebuilt's, remake-prebuilt's, publish-prebuilt's)."""
+        run = self.PREBUILT_RUN
+        publish, images = self.workflow(tree, self.PUBLISH), self.workflow(tree, self.IMAGES)
+        needs = publish["jobs"]["publish-prebuilt"].get("needs") or []
+        self.assertIn("remake-prebuilt", [needs] if isinstance(needs, str) else needs,
+                      f"{run}: the jobs that publish-prebuilt waits for (needs), and whose upload it downloads")
+        for job in ("remake-prebuilt", "publish-prebuilt"):
+            found = [s for s in publish["jobs"][job]["steps"] if action_of(s) == "actions/checkout"]
+            self.assertEqual(len(found), 1, f"{run}: the checkouts of {job}")
+            self.assertEqual(self.checks_out(found[0], publish, job), HEAD, f"{run}: the commit of {job}'s checkout")
+            if job == "remake-prebuilt":
+                given = found[0].get("with") or {}
+                self.assertTrue(all(self.sparse_takes(given, path) for path in (".github/scripts/python-runtime/make",
+                                                                               "infra/base-builder/compile")),
+                                f"{run}: remake-prebuilt's checkout gives make and the builder")
+        listed = self.entries_of(images)
+        self.assertEqual(self.entries_of(publish), listed,
+                         f"{run}: the entries of rows of {self.PUBLISH}, and those of rows of {self.IMAGES}")
+        entries = {entry["row"]: entry for entry in listed}
+        bases = self.base_rows(sorted({entry["base"] for entry in entries.values()}))
+        registry, mutated, _ = self.registry_of(bases)
+        lines = "".join(line + "\n" for line, _ in bases.values())
+        ours = f"localhost:5000/{self.PACKAGE.removeprefix('ghcr.io/')}"
+        calls = pathlib.Path(tempfile.mkdtemp(dir=self.dir)) / "make-calls"
+        results, logs, made, starts, prebuilt, done, tagged = ({} for _ in range(7))
+        for row, entry in entries.items():
+            base = bases[entry["base"]][1]
+            starts[row] = (f"localhost:5000/{base.partition('@')[0].removeprefix('ghcr.io/')}@{mutated[entry['base']]}"
+                           if entry["frame_pointers"] else base)
+            names = {"start": self.start_of(entry, bases, registry), "old": self.OLD}
+            image, handed = None, {}
+
+            def outcome(result, log, row=row):
+                refusal = f"::error::infra/toolchains.tsv's row {row} names "
+                return "passes" if result == "passes" else "refuses the row" if refusal in log else result
+
+            for table, (named, earlier) in self.PREBUILT_TABLES.items():
+                key = (row, table)
+                if "made" in (named, earlier) and row not in made:
+                    results[key] = ("no image of the table start",) * 3
+                    continue
+                got = self.history(lines + (f"{row}\t{names[earlier]}\n" if earlier else ""),
+                                   lines + f"{row}\t{names[named]}\n", "push")
+                where, before = got["checkout"], got["before"]
+                self.put_make(where)
+                ghcr = json.loads(json.dumps(registry))
+                ghcr["images"].setdefault(names[named], image or registry["made"][base]["image"])
+                if table == "older":
+                    ghcr["tags"][f"{self.PACKAGE}:{self.prebuilt_tag(row, got['root'])}"] = self.OLD.partition("@")[2]
+                home = self.crane_home(ghcr)
+                ctx = {"matrix.row": row, "matrix.base": entry["base"],
+                       "matrix.frame_pointers": entry["frame_pointers"], "github.token": WORKFLOW_TOKEN,
+                       "github.event.workflow_run.head_sha": HEAD, "github.event.workflow_run.id": self.MAKE_RUN,
+                       "github.event_name": "push", "github.event.before": before}
+                calls.write_text("")
+                result, log, uploads, _, out = self.run_job(images, "prebuilt", ctx, where, {}, self.MAKE_RUN, home,
+                                                            FAKE_MAKE_CALLS=str(calls))
+                prebuilt[key] = [json.loads(line) for line in calls.read_text().splitlines()]
+                if table == "start" and result == "passes":
+                    made[row] = out["steps.made.outputs.ref"].partition("@")[2]
+                    names["made"] = f"{self.PACKAGE}@{made[row]}"
+                    image = json.loads((home / "registry.json").read_text())["images"][f"{ours}@{made[row]}"]
+                    handed = dict(uploads)
+                logs[key] = f"prebuilt:\n{log}"
+                outcomes = [outcome(result, log)]
+                artifacts = uploads if result == "passes" else {at: files for at, files in handed.items()
+                                                                if at[0] == self.MAKE_RUN}
+                for job in ("remake-prebuilt", "publish-prebuilt"):
+                    done[key + (job,)] = {}
+                    result, log, uploads = self.after_prebuilt(publish, job, ctx, where, artifacts, home,
+                                                               done[key + (job,)])
+                    logs[key] += f"{job}:\n{log}"
+                    outcomes.append(outcome(result, log))
+                    if job == "remake-prebuilt":
+                        if table == "start" and result == "passes":
+                            handed.update(uploads)
+                        artifacts = {**artifacts, **(uploads if result == "passes" else {
+                            at: files for at, files in handed.items() if at[0] == "this run"})}
+                results[key] = tuple(outcomes)
+                tagged[key] = json.loads((home / "registry.json").read_text())["tags"].get(
+                    f"{self.PACKAGE}:{self.prebuilt_tag(row)}")
+
+        def shown(keys):
+            return "".join(f"\n{row}, {table}:\n{logs.get((row, table), '')}" for row, table in keys)
+
+        self.assertEqual({key: prebuilt.get(key) for key in results if key[1] == "start"},
+                         {(row, "start"): [[starts[row], f"{ours}:{row}"]] for row in entries},
+                         f"{run}: the images that prebuilt's make starts from, and its targets")
+        differ = {key: result for key, result in results.items() if result != ("passes",) * 3}
+        self.assertEqual(differ, {}, f"{run}: the tables on which prebuilt, remake-prebuilt or publish-prebuilt does "
+                         "not pass:" + "".join(f"\n  {row}, {table}: prebuilt {by_prebuilt}, remake-prebuilt "
+                                               f"{by_remake}, publish-prebuilt {by_publish}"
+                                               for (row, table), (by_prebuilt, by_remake, by_publish) in differ.items())
+                         + "\nTheir logs:" + shown(differ))
+        every = [key for key, result in results.items() if result == ("passes",) * 3]
+        self.assertEqual({key: done[key + ("remake-prebuilt",)]["makes"] for key in every},
+                         {key: [] if key[1] == "made" else [[starts[key[0]], f"{ours}:{key[0]}"]] for key in every},
+                         f"{run}: the calls of remake-prebuilt's make on each table that the three jobs pass"
+                         + shown(every))
+        self.assertEqual({key: found["makes"] for key, found in done.items()
+                          if key[2] == "publish-prebuilt" and found["makes"]}, {},
+                         f"{run}: the calls of make by publish-prebuilt, on each table")
+        sights = {key: found["sights"] for key, found in done.items() if any(found["sights"])}
+        self.assertEqual(sights, {}, f"{run}: the variables of the environment of remake-prebuilt's make that hold the "
+                         f"token, or a login of crane that it sees, on each table: {sights}")
+        foreign = {}
+        for (row, table, job), found in done.items():
+            base = bases[entries[row]["base"]][1]
+            allowed = ("localhost:5000/",) + ((f"{self.PACKAGE}:", f"{self.PACKAGE}@") if job == "publish-prebuilt"
+                                              else ())
+            targets = [call[2] if call[0] in ("copy", "push") else call[call.index("-t") + 1] for call in found["crane"]
+                       if call[0] in ("copy", "push") or "-t" in call]
+            targets += [f"{call[1].partition('@')[0]}:{call[2]}" for call in found["crane"] if call[0] == "tag"]
+            # An argument of ghcr.io: its registry, the part before the first /, is ghcr.io.
+            names = [f"crane {' '.join(call)} names {arg}" for call in found["crane"] for arg in call
+                     if arg.partition("/")[:2] == ("ghcr.io", "/") and arg != base
+                     and not arg.startswith((f"{self.PACKAGE}@", f"{self.PACKAGE}:"))]
+            names += [f"crane writes to {to}" for to in targets if not to.startswith(allowed)]
+            if names:
+                foreign[(row, table, job)] = names
+        self.assertEqual(foreign, {}, f"{run}: the commands of crane of remake-prebuilt and of publish-prebuilt that "
+                         "name a package of ghcr.io other than PACKAGE and the row's base image, or write outside the "
+                         "job's own registry and, for publish-prebuilt, PACKAGE")
+        self.assertEqual({key: [(call[0], call[2], call[1].rpartition("@")[2]) for call in done[
+                              key + ("publish-prebuilt",)]["crane"] if call[0] in ("copy", "tag")] for key in every},
+                         {key: [("tag", self.prebuilt_tag(key[0]), made[key[0]])] if key[1] == "made" else
+                          [("copy", f"{self.PACKAGE}:{self.prebuilt_tag(key[0])}", made[key[0]])] for key in every},
+                         f"{run}: the copies and the tags of publish-prebuilt's crane, each with its target and the "
+                         "digest that it names, on each table that the three jobs pass" + shown(every))
+        self.assertEqual({key: tagged[key] for key in every}, {key: made[key[0]] for key in every},
+                         f"{run}: the digest of the tag <row>-{HEAD} on ghcr.io after publish-prebuilt, on each table")
+        for key in every:
+            how = (f"already on ghcr.io, tagged {self.prebuilt_tag(key[0])}" if key[1] == "made" else
+                   f"pushed under the tag {self.prebuilt_tag(key[0])}")
+            self.assertIn(f"`{self.PACKAGE}@{made[key[0]]}` ({how})", logs[key], f"{run}: {key}")
+        logouts = {}
+        for (row, table, job), found in done.items():
+            if job == "publish-prebuilt":
+                crane = found["crane"]
+                logins = [n for n, call in enumerate(crane) if call[:2] == ["auth", "login"]]
+                pushed = [n for n, call in enumerate(crane) if logins and n > logins[0] and (
+                    call[0] in ("copy", "tag") or call == ["digest", f"{self.PACKAGE}:{self.prebuilt_tag(row)}"])]
+                last = max(logins + pushed, default=0)
+                logouts[(row, table)] = (not logins or ["auth", "logout", "ghcr.io"] in crane[last + 1:],
+                                         found["login"])
+        self.assertEqual(logouts, dict.fromkeys(logouts, (True, False)),
+                         f"{run}: (a logout of ghcr.io after publish-prebuilt's copy or tag and its check of the pushed "
+                         "tag, a login of crane left at its end) on each table")
+        self.assertEqual({key: found["written"] for key, found in done.items() if found["written"]}, {},
+                         f"{run}: the tables on which remake-prebuilt or publish-prebuilt wrote GITHUB_PATH or "
+                         "GITHUB_ENV, which change the PATH or the env of the job's later steps")
+        return results
+
+    def test_prebuilt_hands_over_to_remake_prebuilt_and_publish_prebuilt(self):
+        self.prebuilt_case()
+
+    def prebuilt_fails(self, *changes):
+        """prebuilt_case passes on an unchanged copy of the tree, and fails on a copy with `changes` (copy_tree). Its
+        message names PREBUILT_RUN. Return the message."""
+        self.passes_unchanged(self.prebuilt_case)
+        changed = self.copy_tree("changed", changes)
+        with self.assertRaises(AssertionError) as caught:
+            self.prebuilt_case(changed)
+        self.assertIn(f"{self.PREBUILT_RUN}: ", str(caught.exception))
+        return str(caught.exception)
+
+    def test_control_prebuilt_starts_the_frame_pointer_row_from_the_base_image(self):
+        caught = self.prebuilt_fails((f".github/workflows/{self.IMAGES}", self.in_job(
+            "prebuilt", "          case $FRAME_POINTERS in\n", '          case "" in\n')))
+        self.assertIn("the images that prebuilt's make starts from", caught)
+
+    def test_control_prebuilt_digest_artifact_renamed_in_prebuilt_alone(self):
+        # The pattern prebuilt-digest-* of remake-prebuilt and publish-prebuilt then matches no upload of prebuilt.
+        caught = self.prebuilt_fails((f".github/workflows/{self.IMAGES}", self.in_job(
+            "prebuilt", "name: prebuilt-digest-${{ matrix.row }}", "name: prebuilt-made-${{ matrix.row }}")))
+        self.assertIn(f"{self.PREBUILT_ROW}, start: prebuilt passes", caught)
+        self.assertIn(f"::error::prebuilt gave no digest for {self.PREBUILT_ROW}: ''", caught)
+
+    # The check of the row of remake-prebuilt and of publish-prebuilt: the row is in the table. And the check that it
+    # replaced: the row, once the table had it, had to name the image that prebuilt made, else the job pushed nothing.
+    ROW_EXISTS = ("          # The row is in infra/toolchains.tsv, which rows read. Whichever image it names, prebuilt "
+                  "passed it.\n"
+                  "          named=$(awk -F'\\t' -v row=\"$ROW\" '$1 == row { print $2 }' infra/toolchains.tsv)\n"
+                  '          [ -n "$named" ] ||\n'
+                  '            { echo "::error::infra/toolchains.tsv has no row $ROW: nothing pushed"; exit 1; }\n')
+    ROW_GUARD = ("          # the row, once infra/toolchains.tsv has it, must name this image: else push nothing\n"
+                 "          named=$(awk -F'\\t' -v row=\"$ROW\" '$1 == row { print $2 }' infra/toolchains.tsv)\n"
+                 '          [ -z "$named" ] || [ "$named" = "$ref" ] ||\n'
+                 '            { echo "::error::infra/toolchains.tsv\'s row $ROW names $named, not $ref: nothing'
+                 ' pushed"; exit 1; }\n')
+
+    def test_control_remake_prebuilt_with_the_row_guard_back(self):
+        # remake-prebuilt then refuses a row that names its start image or an older image. The image made from a new
+        # row, or after a change of the builder, is then never published, and no row can move to it.
+        caught = self.prebuilt_fails((f".github/workflows/{self.PUBLISH}", self.in_job(
+            "remake-prebuilt", self.ROW_EXISTS, self.ROW_GUARD)))
+        for row in (self.PREBUILT_ROW, self.FP_PREBUILT_ROW):
+            for table in ("start", "older"):
+                self.assertIn(f"\n  {row}, {table}: prebuilt passes, remake-prebuilt refuses the row, publish-prebuilt "
+                              "fails", caught)
+        self.assertNotIn(f"\n  {self.PREBUILT_ROW}, made: ", caught)
+
+    def test_control_publish_prebuilt_with_the_row_guard_back(self):
+        caught = self.prebuilt_fails((f".github/workflows/{self.PUBLISH}", self.in_job(
+            "publish-prebuilt", self.ROW_EXISTS, self.ROW_GUARD)))
+        for row in (self.PREBUILT_ROW, self.FP_PREBUILT_ROW):
+            for table in ("start", "older"):
+                self.assertIn(f"\n  {row}, {table}: prebuilt passes, remake-prebuilt passes, publish-prebuilt refuses "
+                              "the row", caught)
+        self.assertNotIn(f"\n  {self.PREBUILT_ROW}, made: ", caught)
+
+    # The states of a prebuilt row for row_state_case, each as (what the row names; whether ghcr.io holds it; what the
+    # row named before this change; the tag of the package that names an image for the row; a fault; what prebuilt
+    # must do). What a row names: start, its start image; made, the image that prebuilt makes; old, OLD; other, OTHER;
+    # foreign, FOREIGN. Before this change, None is no such row, and unreadable a table that cannot be read. The tag:
+    # row, publish-prebuilt's tag <row>-<root> of the row's image (prebuilt_tag), for the first commit of the history
+    # (root); legacy, the tag that it wrote for root before that tag (legacy_tag); side, <row>-<side> of the row's
+    # image, for a commit of another branch; another digest, <row>-<root> of OTHER; None, none. Beside it, ghcr.io has
+    # the tags of the row's image of noise_tags, which prove nothing. The fault: tags unreadable, crane cannot list the
+    # tags of the package; a tag unreadable, crane cannot read the digest of the tag <row>-<root>; history unreadable,
+    # origin is gone after the clone. What prebuilt must do: pass, with the state that its step summary names; refuse
+    # the row, for the reason that its error gives (REFUSALS); or fail, as it cannot read the table before, the tags, a
+    # tag or the history.
+    ROW_STATES = {
+        "start": ("start", True, None, None, None, "not derived yet"),
+        "made": ("made", True, "start", None, None, "current"),
+        "older": ("old", True, "old", "row", None, "older"),
+        "older, legacy tag": ("old", True, "old", "legacy", None, "older"),
+        "older, set here": ("old", True, "other", "row", None, "refuses the row: it changed"),
+        "older, no tag": ("old", True, "old", None, None, "refuses the row: no tag"),
+        "older, tag of another branch": ("old", True, "old", "side", None, "refuses the row: no tag"),
+        "older, tag of another digest": ("old", True, "old", "another digest", None, "refuses the row: no tag"),
+        "older, tags unreadable": ("old", True, "old", "row", "tags unreadable", "cannot read the tags"),
+        "older, a tag unreadable": ("old", True, "old", "row", "a tag unreadable", "cannot read a tag"),
+        "older, history unreadable": ("old", True, "old", "row", "history unreadable", "cannot read the history"),
+        "made, not on ghcr.io": ("made", False, "start", None, None, "refuses the row: ghcr.io does not hold it"),
+        "not on ghcr.io": ("other", False, "other", None, None, "refuses the row: no tag"),
+        "outside the packages": ("foreign", True, "foreign", None, None, "refuses the row: outside the packages"),
+        "table before unreadable": ("old", True, "unreadable", "row", None, "cannot read the table before")}
+    ROW_EVENTS = ("pull_request", "push")
+    # The reason of a refusal of the row, by the words of the error after what the row names.
+    REFUSALS = {", which is neither an image of ": "outside the packages",
+                ", but before this change it named ": "it changed", ", but no tag ": "no tag",
+                ", which ghcr.io does not hold": "ghcr.io does not hold it"}
+    # prebuilt's row check, and the name of the message of row_state_case.
+    PREBUILT_ROW_CHECK = ("the prebuilt row names its start image, the image made here or its unchanged image that "
+                          "publish-prebuilt tagged, and ghcr.io holds it")
+    ROW_STATES_RUN = "prebuilt's check of its row, on each row, state and event"
+
+    def noise_tags(self, entry, commit):
+        """Tags for the commit `commit` that are not publish-prebuilt's tags of the row of the entry `entry`: the tag of
+        another row whose name starts with the row's, a tag of the row for the commit's first 12 hex digits, the tag of
+        the frame-pointer image of the base row, and the tag that publish-prebuilt wrote, before <row>-<commit>, for the
+        other kind of row (legacy_tag)."""
+        return [f"{entry['row']}-x-{commit}", f"{entry['row']}-{commit[:12]}", f"frame-pointers-python-{commit}",
+                self.legacy_tag({**entry, "frame_pointers": "" if entry["frame_pointers"] else "1"}, commit)]
+
+    def row_state_case(self, tree=ROOT):
+        """prebuilt (run_job, up to its row check PREBUILT_ROW_CHECK) for each entry of rows (entries_of), on each state
+        of ROW_STATES, on pull_request and on push (ROW_EVENTS). Its checkout is a repository (history) whose table
+        holds the base row and the row as the state has it, and whose table before this change holds the base row and
+        the row as it was there. On pull_request that is the table of the merge's first parent; the pull request's
+        first commit has another table. The table before cannot be read on pull_request when the first parent has no
+        infra/toolchains.tsv, and on push when origin does not hold github.event.before: here the zeros of a new
+        branch. Where prebuilt passes, its step summary names the state. Where it refuses the row, its error names the
+        row and what it names, why (REFUSALS), the start image and the image that prebuilt made. Where it cannot read
+        the table before, the tags, a tag or the history, its error names what it could not read. In each other state
+        it fails at its row check."""
+        images = self.workflow(tree, self.IMAGES)
+        entries = self.entries_of(images)
+        bases = self.base_rows(sorted({entry["base"] for entry in entries}))
+        registry, _, _ = self.registry_of(bases)
+        lines = "".join(line + "\n" for line, _ in bases.values())
+        calls = pathlib.Path(tempfile.mkdtemp(dir=self.dir)) / "make-calls"
+        got, want, logs = {}, {}, {}
+        for entry in entries:
+            row, base = entry["row"], bases[entry["base"]][1]
+            names = {"start": self.start_of(entry, bases, registry), "old": self.OLD, "other": self.OTHER,
+                     "foreign": self.FOREIGN}
+            for state, (named, held, earlier, tag, fault, then) in self.ROW_STATES.items():
+                for event in self.ROW_EVENTS:
+                    key = (row, state, event)
+                    want[key] = then
+                    if "made" in (named, earlier) and "made" not in names:
+                        got[key] = "no image made in the state start"
+                        continue
+                    if earlier == "unreadable":
+                        before = None if event == "pull_request" else lines
+                    else:
+                        before = lines + (f"{row}\t{names[earlier]}\n" if earlier else "")
+                    repo = self.history(before, lines + f"{row}\t{names[named]}\n", event,
+                                        reachable=fault != "history unreadable")
+                    ctx = {"matrix.row": row, "matrix.base": entry["base"],
+                           "matrix.frame_pointers": entry["frame_pointers"], "github.event_name": event}
+                    if event == "push":
+                        ctx["github.event.before"] = "0" * 40 if earlier == "unreadable" else repo["before"]
+                    ghcr, image = json.loads(json.dumps(registry)), registry["made"][base]["image"]
+                    if held:
+                        ghcr["images"].setdefault(names[named], image)
+                    else:
+                        ghcr["images"].pop(names[named], None)
+                    digest = names[named].partition("@")[2]
+                    if names[named].startswith(f"{self.PACKAGE}@"):
+                        ghcr["tags"].update({f"{self.PACKAGE}:{noise}": digest
+                                             for noise in self.noise_tags(entry, repo["root"])})
+                    if tag == "another digest":
+                        ghcr["images"].setdefault(self.OTHER, image)
+                        ghcr["tags"][f"{self.PACKAGE}:{self.prebuilt_tag(row, repo['root'])}"] = \
+                            self.OTHER.partition("@")[2]
+                    elif tag:
+                        commit = repo["side"] if tag == "side" else repo["root"]
+                        name = self.legacy_tag(entry, commit) if tag == "legacy" else self.prebuilt_tag(row, commit)
+                        ghcr["tags"][f"{self.PACKAGE}:{name}"] = digest
+                    extra = ({"FAKE_CRANE_UNREADABLE": self.PACKAGE} if fault == "tags unreadable" else
+                             {"FAKE_CRANE_UNREADABLE": f"{self.PACKAGE}:{self.prebuilt_tag(row, repo['root'])}"}
+                             if fault == "a tag unreadable" else {})
+                    calls.write_text("")
+                    result, log, _, _, out = self.run_job(images, "prebuilt", ctx, self.put_make(repo["checkout"]), {},
+                                                          self.MAKE_RUN, self.crane_home(ghcr),
+                                                          upto=self.PREBUILT_ROW_CHECK, FAKE_MAKE_CALLS=str(calls),
+                                                          **extra)
+                    made = out.get("steps.made.outputs.ref", "")
+                    if "made" not in names and re.fullmatch(r"localhost:5000/[^@]+@sha256:[0-9a-f]{64}", made):
+                        names["made"] = f"{self.PACKAGE}@{made.partition('@')[2]}"
+                    logs[key] = log
+                    said = [word for word in ("not derived yet", "current", "older")
+                            if f"row {row} names `{names[named]}`, and ghcr.io holds it. {word}: " in log]
+                    reasons = [why for words, why in self.REFUSALS.items()
+                               if f"::error::infra/toolchains.tsv's row {row} names {names[named]}{words}" in log]
+                    allowed = (f"It may name {names['start']}, the image that prebuilt starts from; {names.get('made')}, "
+                               "the image made here; or, if this change did not change the row, an image that a tag "
+                               f"{row}-<commit> of {self.PACKAGE} names for a commit of the history of HEAD; and only "
+                               "an image that ghcr.io holds.")
+                    what = "HEAD^1" if event == "pull_request" else ctx["github.event.before"]
+                    unread = {f"::error::cannot read infra/toolchains.tsv of {what}": "cannot read the table before",
+                              f"::error::cannot read the tags of {self.PACKAGE}": "cannot read the tags",
+                              f"::error::cannot read the tag {self.prebuilt_tag(row, repo['root'])} of {self.PACKAGE}":
+                                  "cannot read a tag",
+                              "::error::cannot read the history of HEAD, ": "cannot read the history"}
+                    if result == "passes":
+                        got[key] = said[0] if len(said) == 1 else f"passes, and its summary names the states {said}"
+                    elif result != f"fails at {self.PREBUILT_ROW_CHECK}":
+                        got[key] = result
+                    elif len(reasons) == 1 and allowed in log:
+                        got[key] = f"refuses the row: {reasons[0]}"
+                    else:
+                        got[key] = next((failure for text, failure in unread.items() if text in log),
+                                        "fails at its row check with another error")
+        differ = [key for key in want if got[key] != want[key]]
+        self.assertEqual(got, want, f"{self.ROW_STATES_RUN}: where it differs, what it does:"
+                         + "".join(f"\n  {row}, {state}, {event}: {got[(row, state, event)]}"
+                                   for row, state, event in differ)
+                         + "\nIts logs there:" + "".join(f"\n{key}:\n{logs.get(key, '')}" for key in differ))
+
+    def test_prebuilt_passes_a_row_that_names_its_start_image_the_image_made_or_its_unchanged_tagged_image(self):
+        self.row_state_case()
+
+    def row_state_fails(self, change, *states, events=ROW_EVENTS):
+        """row_state_case passes on an unchanged copy of the tree, and fails on a copy whose toolchain-images.yaml has
+        the change `change` (copy_tree); its message names each of `states` on each of `events`, on the row
+        PREBUILT_ROW. Return the message."""
+        self.passes_unchanged(self.row_state_case)
+        changed = self.copy_tree("changed", [(f".github/workflows/{self.IMAGES}", change)])
+        with self.assertRaises(AssertionError) as caught:
+            self.row_state_case(changed)
+        message = str(caught.exception)
+        self.assertIn(f"{self.ROW_STATES_RUN}: ", message)
+        for state in states:
+            for event in events:
+                self.assertIn(f"\n  {self.PREBUILT_ROW}, {state}, {event}: ", message)
+        return message
+
+    def test_control_prebuilt_row_check_without_the_state_current(self):
+        self.row_state_fails(self.in_job("prebuilt", '          if [ "$named" = "$want" ]; then\n',
+                                         "          if false; then\n"), "made")
+
+    def test_control_prebuilt_row_check_without_the_state_not_derived_yet(self):
+        self.row_state_fails(self.in_job("prebuilt", '          elif [ "$named" = "$start" ]; then\n',
+                                         "          elif false; then\n"), "start")
+
+    def test_control_prebuilt_row_check_without_the_state_older(self):
+        self.row_state_fails(self.in_job("prebuilt", '            [ "$before" = "$named" ] || refuse',
+                                         "            false || refuse"), "older", "older, legacy tag")
+
+    def test_control_prebuilt_row_check_takes_each_row_as_unchanged(self):
+        caught = self.row_state_fails(self.in_job("prebuilt", '            [ "$before" = "$named" ] || refuse',
+                                                  "            true || refuse"), "older, set here")
+        self.assertIn(f"\n  {self.PREBUILT_ROW}, older, set here, push: older", caught)
+
+    def test_control_prebuilt_row_check_reads_the_table_before_from_the_pull_requests_first_commit(self):
+        # The parent of the head of the pull request, not the merge's first parent: there the row already names OLD.
+        # The checkout holds two levels of the history alone, so the change reads that commit from the repository
+        # of the history of HEAD.
+        caught = self.row_state_fails(self.in_job(
+            "prebuilt", "                earlier=$(git show HEAD^1:infra/toolchains.tsv) ||\n",
+            '                earlier=$(git -C "$history" show "$head^2^1:infra/toolchains.tsv") ||\n'),
+            "older, set here",
+            events=("pull_request",))
+        self.assertIn(f"\n  {self.PREBUILT_ROW}, older, set here, pull_request: older", caught)
+
+    def test_control_prebuilt_row_check_without_its_check_that_ghcr_io_holds_the_image(self):
+        self.row_state_fails(self.in_job("prebuilt", '          crane manifest "$named" > /dev/null || refuse',
+                                         "          true || refuse"), "made, not on ghcr.io")
+
+    def test_control_prebuilt_row_check_takes_an_unreadable_table_before_as_unchanged(self):
+        failed = '{ echo "::error::cannot read $what: no row of it to compare with"; exit 1; }'
+
+        def change(text):
+            self.assertEqual(text.count(failed), 2, "the failures of the row check on a table before it cannot read")
+            return text.replace(failed, "earlier=$(cat infra/toolchains.tsv)")
+        caught = self.row_state_fails(change, "table before unreadable")
+        self.assertIn(f"\n  {self.PREBUILT_ROW}, table before unreadable, push: older", caught)
+
+    def test_control_prebuilt_row_check_without_its_check_of_the_package(self):
+        self.row_state_fails(self.in_job(
+            "prebuilt", '            refuse ", which is neither an image of $FP_PACKAGE by its digest nor the image of '
+                        'another row"\n', "            true\n"), "outside the packages")
+
+    def test_control_prebuilt_row_check_without_its_ancestor_check(self):
+        caught = self.row_state_fails(self.in_job(
+            "prebuilt", '                if git -C "$history" merge-base --is-ancestor "$commit" "$head"; then\n',
+            "                if true; then\n"), "older, tag of another branch")
+        self.assertIn(f"\n  {self.PREBUILT_ROW}, older, tag of another branch, push: older", caught)
+
+    def test_control_prebuilt_row_check_without_the_legacy_tag(self):
+        caught = self.row_state_fails(self.in_job("prebuilt", '              for prefix in "$ROW" "$legacy"; do\n',
+                                                  '              for prefix in "$ROW"; do\n'), "older, legacy tag")
+        self.assertIn(f"\n  {self.PREBUILT_ROW}, older, legacy tag, push: refuses the row: no tag", caught)
+
+    def test_control_prebuilt_row_check_without_its_comparison_of_the_tags_digest(self):
+        caught = self.row_state_fails(self.in_job("prebuilt", '                [ "$FP_PACKAGE@$digest" = "$named" ] ||'
+                                                  " continue\n", "                true || continue\n"),
+                                      "older, tag of another digest")
+        self.assertIn(f"\n  {self.PREBUILT_ROW}, older, tag of another digest, push: older", caught)
+
+    def test_control_prebuilt_row_check_takes_a_tag_of_a_short_commit(self):
+        # The tag <row>-<the first 12 hex digits of root> then proves the image: git takes the 12 digits for root.
+        caught = self.row_state_fails(self.in_job(
+            "prebuilt", '                [ "$commit" != "$tag" ] && [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || continue\n',
+            '                [ "$commit" != "$tag" ] || continue\n'), "older, no tag")
+        self.assertIn(f"\n  {self.PREBUILT_ROW}, older, no tag, push: older", caught)
+
+    def test_control_prebuilt_row_check_takes_unreadable_tags_as_none(self):
+        caught = self.row_state_fails(self.in_job("prebuilt", '            tags=$(crane ls "$FP_PACKAGE") ||\n',
+                                                  '            tags=$(crane ls "$FP_PACKAGE" || true) ||\n'),
+                                      "older, tags unreadable")
+        self.assertIn(f"\n  {self.PREBUILT_ROW}, older, tags unreadable, push: refuses the row: no tag", caught)
+
+    def test_control_prebuilt_row_check_skips_a_tag_that_it_cannot_read(self):
+        # The row is then refused for want of a tag, and the error does not name the tag that crane could not read.
+        caught = self.row_state_fails(self.in_job(
+            "prebuilt", '                  { echo "::error::cannot read the tag $tag of $FP_PACKAGE: no proof of $named '
+                        'from it"; exit 1; }\n', "                  continue\n"), "older, a tag unreadable")
+        self.assertIn(f"\n  {self.PREBUILT_ROW}, older, a tag unreadable, push: refuses the row: no tag", caught)
+
+    # The fetch of prebuilt's row check that reads the history of HEAD into a repository of its own.
+    HISTORY = '              git -C "$history" fetch --quiet --no-tags --filter=tree:0 origin "$head"; } ||\n'
+
+    def test_control_prebuilt_row_check_without_the_history_of_head(self):
+        # The fetch then takes two levels of the history alone, as the checkout holds them, and no commit of a tag,
+        # root, is in it.
+        caught = self.row_state_fails(self.in_job("prebuilt", self.HISTORY, self.HISTORY.replace(
+            "--filter=tree:0 ", "--filter=tree:0 --depth 2 ")), "older", "older, legacy tag")
+        self.assertIn(f"\n  {self.PREBUILT_ROW}, older, push: refuses the row: no tag", caught)
+
+    # The tables of rows_case (rows_table).
+    ROWS_TABLES = ("this repository's", "with a frame-pointer prebuilt row", "with no prebuilt row",
+                   "with a prebuilt row whose base row is missing", "with a name that reads two ways")
+    # The jobs of each file that run once for each entry of rows.
+    ENTRY_JOBS = {IMAGES: ("prebuilt",), PUBLISH: ("remake-prebuilt", "publish-prebuilt")}
+    # The matrix of each of them.
+    ENTRIES = "${{ fromJSON(needs.rows.outputs.prebuilt) }}"
+
+    def rows_table(self, table):
+        """The table `table` of ROWS_TABLES, a change of this repository's infra/toolchains.tsv, and what rows must give
+        on it: ("passes", its entries as (row, base, frame_pointers), its output any), or ("fails", its error)."""
+        text = (ROOT / "infra" / "toolchains.tsv").read_text()
+        plain = (self.PREBUILT_ROW, self.PYTHON_ROW, "")
+        if table == "this repository's":
+            return text, ("passes", [plain], "true")
+        if table == "with a frame-pointer prebuilt row":
+            return self.table_with_fp_prebuilt(), ("passes", [plain, (self.FP_PREBUILT_ROW, self.PYTHON_ROW, "1")],
+                                                   "true")
+        if table == "with a name that reads two ways":
+            return (self.table_with_fp_prebuilt() + f"{self.PYTHON_ROW}-frame-pointers\t{self.OLD}\tfixed\tpython\tthe "
+                    f"frame-pointer image of the row {self.PYTHON_ROW}\n",
+                    ("fails", f"::error::infra/toolchains.tsv has the rows {self.PYTHON_ROW}-frame-pointers and "
+                              f"{self.FP_PREBUILT_ROW}: the name {self.FP_PREBUILT_ROW} reads two ways"))
+        if table == "with no prebuilt row":
+            kept = "".join(line for line in text.splitlines(True) if not line.split("\t")[0].endswith("-prebuilt"))
+            want = ("passes", [], "false")
+        elif table == "with a prebuilt row whose base row is missing":
+            kept = "".join(line for line in text.splitlines(True) if line.split("\t")[0] != self.PYTHON_ROW)
+            want = ("fails", f"::error::infra/toolchains.tsv has the prebuilt row {self.PREBUILT_ROW}, but no row "
+                             f"{self.PYTHON_ROW} to start from")
+        else:
+            self.fail(f"rows_case has no table {table!r}")
+        self.assertNotEqual(kept, text, f"the table {table}: no line of infra/toolchains.tsv left out")
+        return kept, want
+
+    def rows_case(self, tree=ROOT, table="this repository's"):
+        """rows of each file (IMAGES, PUBLISH), run (rows_job) on the table `table` (rows_table), gives what it must.
+        Where it passes, each job of that file that runs once for each entry of rows (ENTRY_JOBS) needs rows, takes its
+        matrix from rows' output prebuilt (ENTRIES), and acts on a run that it acts on otherwise only when rows' output
+        any is true: on a push for toolchain-images.yaml, and for publish's file on a push run on main of this
+        repository that passed, as case runs it. GitHub refuses a matrix of no entry, so with no prebuilt row no such
+        job runs."""
+        import test_outside_screen
+        text, want = self.rows_table(table)
+        acting = {self.IMAGES: {"github.event_name": "push"},
+                  self.PUBLISH: {"github.repository": REPO, "github.event.workflow_run.event": "push",
+                                 "github.event.workflow_run.conclusion": "success",
+                                 "github.event.workflow_run.head_branch": "main",
+                                 "github.event.workflow_run.head_repository.full_name": REPO,
+                                 "github.event.workflow_run.path": self.PATHS[0]}}
+        for name in (self.IMAGES, self.PUBLISH):
+            workflow = self.workflow(tree, name)
+            result, log, given = self.rows_job(workflow, text)
+            if want[0] == "fails":
+                self.assertEqual((result, want[1] in log), (f"fails at {self.ROWS_STEP}", True),
+                                 f"rows of {name} on the table {table}: (its outcome, it says {want[1]!r}). Its "
+                                 f"log:\n{log}")
+                continue
+            try:
+                entries = [(entry["row"], entry["base"], entry["frame_pointers"])
+                           for entry in json.loads(given["prebuilt"])]
+            except (KeyError, TypeError, ValueError):
+                entries = None
+            self.assertEqual((result, entries, given.get("any")), want,
+                             f"rows of {name} on the table {table}: (its outcome, its entries as (row, base, "
+                             f"frame_pointers), its output any). Its log:\n{log}")
+            jobs = {}
+            for job in self.ENTRY_JOBS[name]:
+                held = workflow["jobs"][job]
+                needs = held.get("needs") or []
+                ctx = {**acting[name], "needs.rows.outputs.any": given["any"]}
+                jobs[job] = ("rows" in ([needs] if isinstance(needs, str) else needs),
+                             ((held.get("strategy") or {}).get("matrix") or {}).get("include"),
+                             bool(test_outside_screen.evaluate(held.get("if", "true"), ctx)))
+            self.assertEqual(jobs, dict.fromkeys(self.ENTRY_JOBS[name], (True, self.ENTRIES, given["any"] == "true")),
+                             f"{name} on the table {table}: the jobs that run once for each entry of rows: (they need "
+                             "rows, their matrix include, they act)")
+
+    def test_rows_gives_the_prebuilt_row_of_this_repository_as_one_entry(self):
+        self.rows_case(table="this repository's")
+
+    def test_rows_gives_frame_pointers_1_for_a_frame_pointers_prebuilt_row(self):
+        self.rows_case(table="with a frame-pointer prebuilt row")
+
+    def test_rows_gives_no_entry_and_no_job_acts_on_a_table_with_no_prebuilt_row(self):
+        self.rows_case(table="with no prebuilt row")
+
+    def test_rows_fails_on_a_prebuilt_row_whose_base_row_is_missing(self):
+        self.rows_case(table="with a prebuilt row whose base row is missing")
+
+    def test_rows_fails_on_a_name_that_reads_two_ways(self):
+        self.rows_case(table="with a name that reads two ways")
+
+    def rows_fails(self, table, *changes):
+        """rows_case on the table `table` passes on an unchanged copy of the tree, and fails on a copy with `changes`
+        (copy_tree). Return its message."""
+        self.passes_unchanged(self.rows_case, table=table)
+        changed = self.copy_tree("changed", changes)
+        with self.assertRaises(AssertionError) as caught:
+            self.rows_case(changed, table=table)
+        return str(caught.exception)
+
+    def test_control_rows_without_its_frame_pointer_branch(self):
+        # The row <base>-frame-pointers-prebuilt is then the prebuilt row of <base>-frame-pointers, which the table
+        # does not have.
+        caught = self.rows_fails("with a frame-pointer prebuilt row", (f".github/workflows/{self.IMAGES}", self.in_job(
+            "rows", "                if (base ~ /-frame-pointers$/) {\n", "                if (0) {\n")))
+        self.assertIn(f"rows of {self.IMAGES} on the table with a frame-pointer prebuilt row: (its outcome, its "
+                      "entries", caught)
+
+    def test_control_rows_any_stuck_at_true(self):
+        caught = self.rows_fails("with no prebuilt row", (f".github/workflows/{self.PUBLISH}", self.in_job(
+            "rows", "          any=$(jq -r 'length > 0' <<< \"$prebuilt\")\n", "          any=true\n")))
+        self.assertIn(f"rows of {self.PUBLISH} on the table with no prebuilt row: (its outcome, its entries", caught)
+
+    def test_control_rows_without_its_check_of_the_base_row(self):
+        caught = self.rows_fails("with a prebuilt row whose base row is missing", (
+            f".github/workflows/{self.IMAGES}", self.in_job("rows", "                if (!(base in held)) {\n",
+                                                            "                if (0) {\n")))
+        self.assertIn(f"rows of {self.IMAGES} on the table with a prebuilt row whose base row is missing: (its "
+                      "outcome, it says", caught)
+
+    def test_control_rows_without_its_check_of_a_name_that_reads_two_ways(self):
+        caught = self.rows_fails("with a name that reads two ways", (
+            f".github/workflows/{self.PUBLISH}", self.in_job("rows", "                  if (base in held) {\n",
+                                                             "                  if (0) {\n")))
+        self.assertIn(f"rows of {self.PUBLISH} on the table with a name that reads two ways: (its outcome, it says",
+                      caught)
+
+    def test_control_prebuilt_runs_with_no_prebuilt_row(self):
+        caught = self.rows_fails("with no prebuilt row", (f".github/workflows/{self.IMAGES}", self.in_job(
+            "prebuilt", "    if: needs.rows.outputs.any == 'true'\n")))
+        self.assertIn(f"{self.IMAGES} on the table with no prebuilt row: the jobs that run once for each entry of "
+                      "rows", caught)
+
+    def test_control_publish_prebuilt_runs_with_no_prebuilt_row(self):
+        caught = self.rows_fails("with no prebuilt row", (f".github/workflows/{self.PUBLISH}", self.in_job(
+            "publish-prebuilt", "\n      && needs.rows.outputs.any == 'true'")))
+        self.assertIn(f"{self.PUBLISH} on the table with no prebuilt row: the jobs that run once for each entry of "
+                      "rows", caught)
+
+    def rows_checkout_case(self, tree=ROOT):
+        """rows of each file (IMAGES, PUBLISH) reads infra/toolchains.tsv alone and holds nothing more: its token can
+        read contents alone; its one checkout gives infra/toolchains.tsv alone of the files that git tracks (tracked,
+        sparse_takes), keeps no copy of the token (persist-credentials: false), and checks out in publish's file the
+        commit that the run of Toolchain images built (github.event.workflow_run.head_sha, HEAD here), and in
+        toolchain-images.yaml its own run's commit (no ref); no step gets the token or a secret from the file
+        (given_token); each action is pinned by its commit."""
+        files = self.tracked()
+        for name in (self.IMAGES, self.PUBLISH):
+            workflow = self.workflow(tree, name)
+            steps = workflow["jobs"]["rows"]["steps"]
+            checkouts = [step.get("with") or {} for step in steps if action_of(step) == "actions/checkout"]
+            got = {"permissions": workflow["jobs"]["rows"].get("permissions", workflow.get("permissions")),
+                   "checkouts": [([path for path in files if self.sparse_takes(given, path)],
+                                  as_text(given.get("persist-credentials")),
+                                  render(given.get("ref", ""), {"github.event.workflow_run.head_sha": HEAD}))
+                                 for given in checkouts],
+                   "token": {str(step.get("name") or action_of(step)): where for step in steps
+                             if (where := self.given_token(step))},
+                   "unpinned": [step["uses"] for step in steps
+                                if "uses" in step and not re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", step["uses"])]}
+            self.assertEqual(got, {"permissions": {"contents": "read"},
+                                   "checkouts": [(["infra/toolchains.tsv"], "false",
+                                                  HEAD if name == self.PUBLISH else "")],
+                                   "token": {}, "unpinned": []},
+                             f"rows of {name}: its permissions; its checkouts, each as (the files that it gives, "
+                             "persist-credentials, its ref); the steps that the file gives the token or a secret; the "
+                             "actions not pinned by their commit")
+
+    def test_rows_reads_infra_toolchains_tsv_alone_with_contents_read(self):
+        self.rows_checkout_case()
+
+    def rows_checkout_fails(self, file, old, new=""):
+        """rows_checkout_case passes on an unchanged copy of the tree, and fails on a copy whose rows of `file` has
+        `new` for `old` (in_job). Return its message."""
+        self.passes_unchanged(self.rows_checkout_case)
+        changed = self.copy_tree("changed", [(f".github/workflows/{file}", self.in_job("rows", old, new))])
+        with self.assertRaises(AssertionError) as caught:
+            self.rows_checkout_case(changed)
+        return str(caught.exception)
+
+    def test_control_rows_checks_out_the_whole_tree(self):
+        caught = self.rows_checkout_fails(self.IMAGES, "          sparse-checkout: infra/toolchains.tsv\n")
+        self.assertIn(f"rows of {self.IMAGES}: its permissions; its checkouts", caught)
+
+    def test_control_rows_of_publish_checks_out_main(self):
+        # rows would then give the matrix of main's newest table, not of the commit that prebuilt built.
+        caught = self.rows_checkout_fails(self.PUBLISH, "          ref: ${{ github.event.workflow_run.head_sha }}\n")
+        self.assertIn(f"rows of {self.PUBLISH}: its permissions; its checkouts", caught)
+
+    def test_control_rows_with_packages_write(self):
+        line = ("      contents: read  # to check out infra/toolchains.tsv at the commit that the run of Toolchain images"
+                " built\n")
+        caught = self.rows_checkout_fails(self.PUBLISH, line, line + "      packages: write\n")
+        self.assertIn(f"rows of {self.PUBLISH}: its permissions", caught)
+
+    # The line of the permissions of remake-prebuilt and of publish-prebuilt that lets their token read the artifacts of
+    # the run of Toolchain images.
+    ACTIONS_READ = ("      actions: read   # to download the artifacts prebuilt-digest-<row> of the run of Toolchain"
+                    " images\n")
+
+    def test_control_publish_prebuilt_without_actions_read(self):
+        # Its token then cannot read the artifacts of the run of Toolchain images.
+        caught = self.prebuilt_fails((f".github/workflows/{self.PUBLISH}", self.in_job("publish-prebuilt",
+                                                                                     self.ACTIONS_READ)))
+        self.assertIn(f"{self.PREBUILT_ROW}, start: prebuilt passes, remake-prebuilt passes, publish-prebuilt fails",
+                      caught)
+        self.assertIn(f"::error::prebuilt gave no digest for {self.PREBUILT_ROW}: ''", caught)
+
+    def test_control_remake_prebuilt_without_actions_read(self):
+        caught = self.prebuilt_fails((f".github/workflows/{self.PUBLISH}", self.in_job("remake-prebuilt",
+                                                                                     self.ACTIONS_READ)))
+        self.assertIn(f"{self.PREBUILT_ROW}, start: prebuilt passes, remake-prebuilt fails", caught)
+        self.assertIn(f"::error::prebuilt gave no digest for {self.PREBUILT_ROW}: ''", caught)
+
+    def test_control_publish_prebuilt_digest_download_from_its_own_run(self):
+        # Its own run holds remake-prebuilt's uploads alone, which the pattern prebuilt-digest-* does not match.
+        publish = f".github/workflows/{self.PUBLISH}"
+        caught = self.prebuilt_fails(
+            (publish, self.in_job("publish-prebuilt", "          run-id: ${{ github.event.workflow_run.id }}\n")),
+            (publish, self.in_job("publish-prebuilt", "          github-token: ${{ github.token }}\n")))
+        self.assertIn("prebuilt gave no digest for oss-fuzz-theorems-2026.10-python-prebuilt: '': nothing pushed",
+                      caught)
+
+    def test_control_remake_prebuilt_makes_again_what_ghcr_io_holds(self):
+        caught = self.prebuilt_fails((f".github/workflows/{self.PUBLISH}", self.in_job(
+            "remake-prebuilt", '          if crane manifest "$ref" > /dev/null 2>&1; then held=true; else held=false; '
+            'fi\n', "          held=false\n")))
+        self.assertIn("the calls of remake-prebuilt's make on each table that the three jobs pass", caught)
+
+    def test_control_publish_prebuilt_does_not_wait_for_remake_prebuilt(self):
+        caught = self.prebuilt_fails((f".github/workflows/{self.PUBLISH}", self.in_job(
+            "publish-prebuilt", "    needs: [rows, remake-prebuilt]\n", "    needs: rows\n")))
+        self.assertIn("the jobs that publish-prebuilt waits for (needs)", caught)
+
+    def test_control_publish_prebuilt_checks_out_main(self):
+        caught = self.prebuilt_fails((f".github/workflows/{self.PUBLISH}", self.in_job(
+            "publish-prebuilt", "          ref: ${{ github.event.workflow_run.head_sha }}\n")))
+        self.assertIn("the commit of publish-prebuilt's checkout", caught)
+
+    def test_control_remake_prebuilt_checks_out_main(self):
+        caught = self.prebuilt_fails((f".github/workflows/{self.PUBLISH}", self.in_job(
+            "remake-prebuilt", "          ref: ${{ github.event.workflow_run.head_sha }}\n")))
+        self.assertIn("the commit of remake-prebuilt's checkout", caught)
+
+    def test_control_remake_prebuilt_checks_out_infra_toolchains_tsv_alone(self):
+        line = "          ref: ${{ github.event.workflow_run.head_sha }}\n"
+        caught = self.prebuilt_fails((f".github/workflows/{self.PUBLISH}", self.in_job(
+            "remake-prebuilt", line, line + "          sparse-checkout: infra/toolchains.tsv\n")))
+        self.assertIn("remake-prebuilt's checkout gives make and the builder", caught)
+
+    def test_control_remake_prebuilt_make_step_gets_the_token_at_run_time(self):
+        caught = self.prebuilt_fails((f".github/workflows/{self.PUBLISH}", self.in_job(
+            "remake-prebuilt", self.MAKE_START, self.MAKE_START + "          GH_TOKEN: ${{ github.token }}\n")))
+        self.assertIn("the variables of the environment of remake-prebuilt's make that hold the token", caught)
+        self.assertIn("['GH_TOKEN']", caught)
+
+    def test_control_remake_prebuilt_logs_in_before_make(self):
+        line = '          echo "start from $ref"\n'
+        caught = self.prebuilt_fails((f".github/workflows/{self.PUBLISH}", self.in_job(
+            "remake-prebuilt", line,
+            line + '          echo x | crane auth login ghcr.io --username "$GITHUB_ACTOR" --password-stdin\n')))
+        self.assertIn("['a login of crane']", caught)
+
+    # publish-prebuilt's line that makes the tag of the row.
+    TAG_LINE = '          tag="$FP_PACKAGE:$ROW-$HEAD_SHA"\n'
+    # The second Python base row of two_rows_case, its image, and its prebuilt row.
+    SECOND_ROW = "oss-fuzz-theorems-2026.10-python-second"
+    SECOND_IMAGE = f"ghcr.io/theorem-labs/oss-fuzz-theorems-toolchain-python@sha256:{'b' * 64}"
+    SECOND_PREBUILT = f"{SECOND_ROW}-prebuilt"
+    # The message of two_rows_case.
+    TWO_ROWS_RUN = "prebuilt, remake-prebuilt and publish-prebuilt for two prebuilt rows of one language"
+
+    def two_rows_case(self, tree=ROOT):
+        """Two Python base rows, each with its prebuilt row, which names its start image: this repository's table with
+        SECOND_ROW and SECOND_PREBUILT too. rows (of publish's file) gives an entry of each, of one kind
+        (frame_pointers empty). For each entry, prebuilt, remake-prebuilt and publish-prebuilt run in turn (run_job,
+        after_prebuilt), and the entries share one ghcr.io, where the first's publish-prebuilt runs before the second's,
+        as the jobs of a matrix do. The two images differ, all the jobs pass, each publish-prebuilt copies its row's
+        image to its own tag <row>-<commit> (prebuilt_tag), and ghcr.io ends with each tag naming its row's image."""
+        publish, images = self.workflow(tree, self.PUBLISH), self.workflow(tree, self.IMAGES)
+        text = ((ROOT / "infra" / "toolchains.tsv").read_text()
+                + f"{self.SECOND_ROW}\t{self.SECOND_IMAGE}\tfixed\tpython\tanother Python toolchain\n")
+        result, log, given = self.rows_job(publish, text + f"{self.SECOND_PREBUILT}\t{self.SECOND_IMAGE}\tfixed\t"
+                                                          "python\tthe row above with the CPython runtime\n")
+        self.assertEqual(result, "passes", f"{self.TWO_ROWS_RUN}: rows: {log}")
+        entries = json.loads(given["prebuilt"])
+        self.assertEqual([(entry["row"], entry["base"], entry["frame_pointers"]) for entry in entries],
+                         [(self.PREBUILT_ROW, self.PYTHON_ROW, ""), (self.SECOND_PREBUILT, self.SECOND_ROW, "")],
+                         f"{self.TWO_ROWS_RUN}: the entries of rows")
+        bases = self.base_rows([self.PYTHON_ROW])
+        bases[self.SECOND_ROW] = (f"{self.SECOND_ROW}\t{self.SECOND_IMAGE}", self.SECOND_IMAGE)
+        registry, _, _ = self.registry_of(bases)
+        begun = self.begun(entries, bases, registry)
+        home = self.crane_home(registry)
+        calls = pathlib.Path(tempfile.mkdtemp(dir=self.dir)) / "make-calls"
+        outcomes, made, copies, logs = {}, {}, {}, {}
+        for entry in entries:
+            row = entry["row"]
+            ctx = {"matrix.row": row, "matrix.base": entry["base"], "matrix.frame_pointers": entry["frame_pointers"],
+                   "github.token": WORKFLOW_TOKEN, "github.event.workflow_run.head_sha": HEAD,
+                   "github.event.workflow_run.id": self.MAKE_RUN}
+            where = self.put_make(self.checkout_of(bases, begun))
+            self.no_runner_registry(home)
+            calls.write_text("")
+            result, log, digests, _, out = self.run_job(images, "prebuilt", ctx, where, {}, self.MAKE_RUN, home,
+                                                        FAKE_MAKE_CALLS=str(calls))
+            made[row] = out.get("steps.made.outputs.ref", "").partition("@")[2]
+            outcomes[row], logs[row] = [result], f"prebuilt:\n{log}"
+            artifacts = dict(digests)
+            for job in ("remake-prebuilt", "publish-prebuilt"):
+                found = {}
+                result, log, uploads = self.after_prebuilt(publish, job, ctx, where, artifacts, home, found)
+                artifacts.update(uploads)
+                outcomes[row].append(result)
+                logs[row] += f"{job}:\n{log}"
+            copies[row] = [(call[2], call[1].rpartition("@")[2]) for call in found["crane"] if call[0] == "copy"]
+        shown = "".join(f"\n{row}:\n{log}" for row, log in logs.items())
+        self.assertEqual(outcomes, dict.fromkeys(outcomes, ["passes"] * 3),
+                         f"{self.TWO_ROWS_RUN}: the outcomes of the three jobs for each row:"
+                         + "".join(f"\n  {row}: {found}" for row, found in outcomes.items()) + "\nTheir logs:" + shown)
+        self.assertEqual(len(set(made.values())), 2, f"{self.TWO_ROWS_RUN}: the images that prebuilt made: {made}")
+        self.assertEqual(copies, {row: [(f"{self.PACKAGE}:{self.prebuilt_tag(row)}", made[row])] for row in made},
+                         f"{self.TWO_ROWS_RUN}: the targets of publish-prebuilt's crane copy, each with its digest")
+        tags = json.loads((home / "registry.json").read_text())["tags"]
+        self.assertEqual({row: tags.get(f"{self.PACKAGE}:{self.prebuilt_tag(row)}") for row in made}, made,
+                         f"{self.TWO_ROWS_RUN}: the digest of each row's tag on ghcr.io at the end")
+
+    def test_publish_prebuilt_gives_two_prebuilt_rows_of_one_language_two_tags(self):
+        self.two_rows_case()
+
+    def test_control_publish_prebuilt_tags_by_the_language_of_the_row(self):
+        # The tag of the image before <row>-<commit>: both rows then get one tag, and the second publish-prebuilt stops
+        # at the tag of the first row's image.
+        self.passes_unchanged(self.two_rows_case)
+        changed = self.copy_tree("changed", [(f".github/workflows/{self.PUBLISH}", self.in_job(
+            "publish-prebuilt", self.TAG_LINE, '          tag="$FP_PACKAGE:python-prebuilt-$HEAD_SHA"\n'))])
+        with self.assertRaises(AssertionError) as caught:
+            self.two_rows_case(changed)
+        self.assertIn(f"{self.TWO_ROWS_RUN}: the outcomes of the three jobs for each row", str(caught.exception))
+        self.assertIn(f"\n  {self.SECOND_PREBUILT}: ['passes', 'passes', 'fails at {self.PREBUILT_TAG}']",
+                      str(caught.exception))
+
+    def test_control_publish_prebuilt_pushes_nothing_when_ghcr_io_holds_the_image(self):
+        # publish-prebuilt as it was: its push step runs only when ghcr.io does not hold the image. On the table made,
+        # ghcr.io then gets no tag <row>-<commit>, and the check of the files finds no tag of the push step.
+        caught = self.prebuilt_fails((f".github/workflows/{self.PUBLISH}", self.in_job(
+            "publish-prebuilt", "        id: push\n",
+            "        if: steps.want.outputs.held == 'false'\n        id: push\n")))
+        self.assertIn(f"\n  {self.PREBUILT_ROW}, made: prebuilt passes, remake-prebuilt passes, publish-prebuilt fails "
+                      f"at {self.PREBUILT_LISTING}", caught)
+
+    def test_control_publish_prebuilt_without_its_logout(self):
+        caught = self.prebuilt_fails((f".github/workflows/{self.PUBLISH}", self.in_job(
+            "publish-prebuilt", "          crane auth logout ghcr.io\n")))
+        self.assertIn("a logout of ghcr.io after publish-prebuilt's copy", caught)
+
+    def test_control_publish_prebuilt_writes_to_a_second_package(self):
+        line = '            crane copy "$ours@$WANT" "$TAG"\n'
+        caught = self.prebuilt_fails((f".github/workflows/{self.PUBLISH}", self.in_job(
+            "publish-prebuilt", line, line + '            crane copy "$ours@$WANT" "$FP_PACKAGE-python:prebuilt"\n')))
+        self.assertIn("the commands of crane of remake-prebuilt and of publish-prebuilt that name a package of ghcr.io "
+                      "other than PACKAGE", caught)
+
+    def test_control_publish_prebuilt_push_step_writes_github_env(self):
+        line = '            crane copy "$ours@$WANT" "$TAG"\n'
+        caught = self.prebuilt_fails((f".github/workflows/{self.PUBLISH}", self.in_job(
+            "publish-prebuilt", line, line + '            echo "X=1" >> "$GITHUB_ENV"\n')))
+        self.assertIn("remake-prebuilt or publish-prebuilt wrote GITHUB_PATH or GITHUB_ENV", caught)
+
+    # The faults of the hand-over from remake-prebuilt to publish-prebuilt, each with the step of publish-prebuilt that
+    # must stop it: none, where publish-prebuilt passes; held, where ghcr.io holds the image already, and
+    # publish-prebuilt passes too; an artifact prebuilt-image-<row> whose manifest is another (tampered); ghcr.io has
+    # the row's tag for another digest, with the image and without it; crane cannot read that tag
+    # (FAKE_CRANE_UNREADABLE).
+    ARTIFACT_FAULTS = {"none": None, "held": None, "tampered artifact": PREBUILT_LOAD,
+                       "tag of another digest": PREBUILT_TAG, "held, tag of another digest": PREBUILT_TAG,
+                       "tag unreadable": PREBUILT_TAG}
+    # The message of artifact_case.
+    ARTIFACT_RUN = "publish-prebuilt on each fault of the hand-over from remake-prebuilt"
+
+    @staticmethod
+    def tampered(files, where):
+        """A copy in `where` of the OCI image layout `files` ({its path in the layout: the file}) whose manifest has one
+        more annotation, under the digest of its own bytes, which index.json names: the layout that crane pull writes
+        of another image. Return the files of the copy, as `files`."""
+        for inside, source in files.items():
+            (where / inside).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, where / inside)
+        index = json.loads((where / "index.json").read_text())
+        blobs = where / "blobs" / "sha256"
+        manifest = json.loads((blobs / index["manifests"][0]["digest"].partition(":")[2]).read_bytes())
+        data = json.dumps({**manifest, "annotations": {"tampered": "yes"}}, sort_keys=True).encode()
+        (blobs / hashlib.sha256(data).hexdigest()).write_bytes(data)
+        index["manifests"][0].update(digest="sha256:" + hashlib.sha256(data).hexdigest(), size=len(data))
+        (where / "index.json").write_text(json.dumps(index))
+        return {str(path.relative_to(where)): path for path in sorted(where.rglob("*")) if path.is_file()}
+
+    def artifact_case(self, tree=ROOT):
+        """prebuilt's digest, remake-prebuilt's artifact of the image, and publish-prebuilt's push. For each entry of
+        rows (entries_of), prebuilt and then remake-prebuilt run (run_job, after_prebuilt) on a table whose row names
+        its start image (begun), and both pass: remake-prebuilt uploads the artifact prebuilt-image-<row>. Then
+        publish-prebuilt runs after them with each fault of ARTIFACT_FAULTS. With none, it logs in, and copies the image
+        of the digest that prebuilt made, which it reads from prebuilt's artifact, to the row's tag <row>-<commit>. With
+        held, it logs in, and tags the image that ghcr.io holds, by that digest, with that tag. With each other fault,
+        it fails at the step that the fault names, before the push step: no login of crane, no copy and no tag, and
+        the row's tag on ghcr.io stays as it was."""
+        publish, images = self.workflow(tree, self.PUBLISH), self.workflow(tree, self.IMAGES)
+        entries = {entry["row"]: entry for entry in self.entries_of(images)}
+        bases = self.base_rows(sorted({entry["base"] for entry in entries.values()}))
+        registry, _, _ = self.registry_of(bases)
+        begun = self.begun(entries.values(), bases, registry)
+        ours = f"localhost:5000/{self.PACKAGE.removeprefix('ghcr.io/')}"
+        login = ["auth", "login", "ghcr.io", "--username", "github-actions[bot]", "--password-stdin"]
+        other = "sha256:" + "e" * 64
+        calls = pathlib.Path(tempfile.mkdtemp(dir=self.dir)) / "make-calls"
+        got, want, logs = {}, {}, {}
+        for row, entry in entries.items():
+            ctx = {"matrix.row": row, "matrix.base": entry["base"], "matrix.frame_pointers": entry["frame_pointers"],
+                   "github.token": WORKFLOW_TOKEN, "github.event.workflow_run.head_sha": HEAD,
+                   "github.event.workflow_run.id": self.MAKE_RUN}
+            where, home = self.put_make(self.checkout_of(bases, begun)), self.crane_home(registry)
+            calls.write_text("")
+            result, log, digests, _, out = self.run_job(images, "prebuilt", ctx, where, {}, self.MAKE_RUN, home,
+                                                        FAKE_MAKE_CALLS=str(calls))
+            self.assertEqual(result, "passes", f"{self.ARTIFACT_RUN}: {row}: prebuilt:\n{log}")
+            digest = out["steps.made.outputs.ref"].partition("@")[2]
+            image = json.loads((home / "registry.json").read_text())["images"][f"{ours}@{digest}"]
+            result, log, uploads = self.after_prebuilt(publish, "remake-prebuilt", ctx, where, digests, home, {})
+            self.assertEqual((result, [artifact for _, artifact in uploads]), ("passes", [f"prebuilt-image-{row}"]),
+                             f"{self.ARTIFACT_RUN}: {row}: remake-prebuilt and its uploads:\n{log}")
+            ghcr = json.loads((home / "registry.json").read_text())
+            tag = f"{self.PACKAGE}:{self.prebuilt_tag(row)}"
+            for fault, step in self.ARTIFACT_FAULTS.items():
+                state, artifacts, extra = json.loads(json.dumps(ghcr)), {**digests, **uploads}, {}
+                if fault.startswith("held"):
+                    state["images"][f"{self.PACKAGE}@{digest}"] = image
+                if fault == "tampered artifact":
+                    artifacts.update({at: self.tampered(files, pathlib.Path(tempfile.mkdtemp(dir=self.dir)))
+                                      for at, files in uploads.items()})
+                elif fault.endswith("tag of another digest"):
+                    state["images"][f"{self.PACKAGE}@{other}"] = image
+                    state["tags"][tag] = other
+                elif fault == "tag unreadable":
+                    extra["FAKE_CRANE_UNREADABLE"] = tag
+                home, found = self.crane_home(state), {}
+                result, log, _ = self.after_prebuilt(publish, "publish-prebuilt", ctx, where, artifacts, home, found,
+                                                     **extra)
+                got[(row, fault)] = (result, [call for call in found["crane"]
+                                              if call[0] in ("copy", "tag") or call[:2] == ["auth", "login"]],
+                                     json.loads((home / "registry.json").read_text())["tags"].get(tag))
+                pushed = (["tag", f"{self.PACKAGE}@{digest}", self.prebuilt_tag(row)] if fault == "held" else
+                          ["copy", f"{ours}@{digest}", tag])
+                want[(row, fault)] = (("passes", [login, pushed], digest) if step is None
+                                      else (f"fails at {step}", [], state["tags"].get(tag)))
+                logs[(row, fault)] = log
+        self.assertEqual(got, want, f"{self.ARTIFACT_RUN}, on each row: its outcome; its logins of crane and its "
+                         "copies; the digest of the row's tag on ghcr.io at its end:"
+                         + "".join(f"\n  {row}, {fault}: {result}; {calls}; {at}"
+                                   for (row, fault), (result, calls, at) in got.items())
+                         + "\nIts logs:" + "".join(f"\n{key}:\n{log}" for key, log in logs.items()))
+
+    def test_publish_prebuilt_pushes_exactly_the_digest_that_prebuilt_made_from_remake_prebuilts_artifact(self):
+        self.artifact_case()
+
+    def artifact_fails(self, old, new):
+        """artifact_case passes on an unchanged copy of the tree, and fails on a copy whose publish-prebuilt has `new`
+        for `old`. Return the message."""
+        self.passes_unchanged(self.artifact_case)
+        changed = self.copy_tree("changed", [(f".github/workflows/{self.PUBLISH}",
+                                              self.in_job("publish-prebuilt", old, new))])
+        with self.assertRaises(AssertionError) as caught:
+            self.artifact_case(changed)
+        self.assertIn(self.ARTIFACT_RUN, str(caught.exception))
+        return str(caught.exception)
+
+    def test_control_publish_prebuilt_without_its_comparison_after_crane_push(self):
+        # The tampered artifact then reaches the push step, the step that gets the token. Its own comparison stops it
+        # there, and its copy names prebuilt's digest, which the runner's registry does not hold.
+        caught = self.artifact_fails('          [ "$loaded" = "$ours@$WANT" ] ||\n', "          true ||\n")
+        self.assertIn(f"oss-fuzz-theorems-2026.10-python-prebuilt, tampered artifact: fails at {self.PREBUILT_PUSH}",
+                      caught)
+
+    def test_control_publish_prebuilt_without_its_check_of_the_tag_on_ghcr_io(self):
+        # It then moves the tag to the image that it pushes.
+        caught = self.artifact_fails('            [ "$named" = "$WANT" ] ||\n', "            true ||\n")
+        self.assertIn("oss-fuzz-theorems-2026.10-python-prebuilt, tag of another digest: passes; [[", caught)
+
+    def test_control_publish_prebuilt_takes_an_unreadable_tag_for_an_absent_one(self):
+        # It then logs in and copies to a tag that it could not read.
+        caught = self.artifact_fails('          elif ! grep -q MANIFEST_UNKNOWN "$RUNNER_TEMP/tag.log"; then\n',
+                                     "          elif false; then\n")
+        self.assertIn(f"oss-fuzz-theorems-2026.10-python-prebuilt, tag unreadable: fails at {self.PREBUILT_PUSH}",
+                      caught)
+
+    def upload_case(self, tree=ROOT):
+        """remake-prebuilt uploads one artifact: the image that it made, as prebuilt-image-<row>, which GitHub keeps
+        for 1 day (retention-days), and whose upload fails the job when it holds no file (if-no-files-found). The
+        artifact holds the whole image, and publish-prebuilt reads it when remake-prebuilt ends (artifact_case)."""
+        job = self.workflow(tree, self.PUBLISH)["jobs"]["remake-prebuilt"]
+        self.assertEqual([(up.get("name"), as_text(up.get("retention-days")), up.get("if-no-files-found"))
+                          for up in (step.get("with") or {} for step in job["steps"]
+                                     if action_of(step) == "actions/upload-artifact")],
+                         [("prebuilt-image-${{ matrix.row }}", "1", "error")],
+                         "remake-prebuilt's uploads: (the artifact, retention-days, if-no-files-found)")
+
+    def test_remake_prebuilt_keeps_the_image_for_1_day(self):
+        self.upload_case()
+
+    def upload_fails(self, old, new):
+        """upload_case passes on an unchanged copy of the tree, and fails on a copy whose remake-prebuilt has `new` for
+        `old`."""
+        self.passes_unchanged(self.upload_case)
+        changed = self.copy_tree("changed", [(f".github/workflows/{self.PUBLISH}",
+                                              self.in_job("remake-prebuilt", old, new))])
+        with self.assertRaises(AssertionError) as caught:
+            self.upload_case(changed)
+        self.assertIn("remake-prebuilt's uploads: (the artifact, retention-days, if-no-files-found)",
+                      str(caught.exception))
+
+    def test_control_remake_prebuilt_keeps_the_image_for_30_days(self):
+        self.upload_fails("          retention-days: 1\n", "          retention-days: 30\n")
+
+    def test_control_remake_prebuilt_upload_without_retention_days(self):
+        # GitHub then keeps it for the repository's retention, by default 90 days.
+        self.upload_fails("          retention-days: 1\n", "")
+
+    # The faults of the image on ghcr.io that publish-prebuilt's step PREBUILT_LISTING checks for, in its files under
+    # /opt/oft-py/prebuilt.
+    LISTING_FAULTS = ("none", "no manifest of asan", "two directories of plain", "another directory", "no file")
+
+    @staticmethod
+    def prebuilt_entries(fault):
+        """The entries of the files of a prebuilt image ([path, "dir" or "file"]), as crane export gives them, with the
+        fault `fault` of LISTING_FAULTS."""
+        if fault == "no file":
+            return [["opt", "dir"], ["opt/musl-sysroot", "dir"]]
+        entries = [["opt", "dir"], ["opt/oft-py", "dir"], ["opt/oft-py/prebuilt", "dir"]]
+        for flav in ("plain", "ubsan", "asan", "asanubsan"):
+            keys = [hashlib.sha256(flav.encode()).hexdigest()]
+            if fault == "two directories of plain" and flav == "plain":
+                keys.append(hashlib.sha256(b"another plain").hexdigest())
+            for key in keys:
+                top = f"opt/oft-py/prebuilt/{flav}-{key}"
+                entries += [[top, "dir"], [f"{top}/runtime", "dir"], [f"{top}/runtime/libpython3.11.a", "file"],
+                            [f"{top}/records", "dir"], [f"{top}/records/compiles.jsonl", "file"]]
+                if not (fault == "no manifest of asan" and flav == "asan"):
+                    entries.append([f"{top}/manifest", "file"])
+        if fault == "another directory":
+            entries.append(["opt/oft-py/prebuilt/python", "dir"])
+        return entries
+
+    def listing_case(self, tree=ROOT):
+        """publish-prebuilt's step PREBUILT_LISTING for each row of its matrix, on a ghcr.io that holds the image of the
+        digest that prebuilt made, with each fault of LISTING_FAULTS. The step must pass only where there is no fault:
+        else a run on main ends green with an image that a row of infra/toolchains.tsv would then name. Where it
+        passes, its step summary lists one manifest of each flav."""
+        publish = self.workflow(tree, self.PUBLISH)
+        step = self.step(publish, "publish-prebuilt", self.PREBUILT_LISTING)
+        results, summaries = {}, {}
+        for entry in self.entries_of(publish):
+            row = entry["row"]
+            for fault in self.LISTING_FAULTS:
+                config = {"architecture": "amd64", "os": "linux", "config": {"Env": []}}
+                manifest = {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                            "config": {"digest": self.digest_of(config)}, "annotations": {"fault": fault, "row": row}}
+                digest, image = self.digest_of(manifest), {"manifest": manifest, "config": config,
+                                                           "files": self.prebuilt_entries(fault)}
+                home = self.crane_home({"images": {f"{self.PACKAGE}@{digest}": image}, "tags": {}, "made": {}})
+                temp = pathlib.Path(tempfile.mkdtemp(dir=self.dir))
+                self.put_crane(temp / "bin")
+                ctx = {"matrix.row": row, "matrix.base": entry["base"],
+                       "matrix.frame_pointers": entry["frame_pointers"]}
+                rc, log, _ = self.run_script(step["run"], self.dir, RUNNER_TEMP=str(temp), FAKE_CRANE=str(home),
+                                             GITHUB_STEP_SUMMARY=str(temp / "summary"),
+                                             **env_of(publish, "publish-prebuilt", step, ctx,
+                                                      {"WANT": digest, "HELD": "true", "TAG": self.prebuilt_tag(row)}))
+                results[(row, fault)] = (rc, log)
+                summaries[(row, fault)] = (temp / "summary").read_text() if (temp / "summary").exists() else ""
+        self.assertEqual({key: rc == 0 for key, (rc, _) in results.items()},
+                         {key: key[1] == "none" for key in results},
+                         "publish-prebuilt's check of the files passes only on an image on ghcr.io with no fault: "
+                         f"{results}")
+        manifests = r"(?m)^opt/oft-py/prebuilt/(plain|ubsan|asan|asanubsan)-[0-9a-f]{64}/manifest$"
+        self.assertEqual({key: sorted(re.findall(manifests, text)) for key, text in summaries.items()
+                          if key[1] == "none"},
+                         {key: ["asan", "asanubsan", "plain", "ubsan"] for key in summaries if key[1] == "none"},
+                         "the manifests of each flav in publish-prebuilt's step summary")
+
+    def test_publish_prebuilt_checks_the_files_of_the_image_on_ghcr_io(self):
+        self.listing_case()
+
+    def listing_fails(self, old, new="            true ||\n"):
+        """listing_case passes on an unchanged copy of the tree, and fails on a copy whose publish-prebuilt has `new`
+        for `old`."""
+        self.passes_unchanged(self.listing_case)
+        changed = self.copy_tree("changed", [(f".github/workflows/{self.PUBLISH}",
+                                              self.in_job("publish-prebuilt", old, new))])
+        with self.assertRaises(AssertionError) as caught:
+            self.listing_case(changed)
+        self.assertIn("publish-prebuilt's check of the files passes only on an image on ghcr.io with no fault",
+                      str(caught.exception))
+
+    def test_control_publish_prebuilt_without_its_count_of_the_directories_of_a_flav(self):
+        self.listing_fails('            if [ "$count" != 1 ]; then\n', "            if false; then\n")
+
+    def test_control_publish_prebuilt_without_its_check_of_the_files_of_a_flav(self):
+        self.listing_fails('              grep -qxF "opt/oft-py/prebuilt/$dirs/$file" "$RUNNER_TEMP/prebuilt.txt" ||\n',
+                           "              true ||\n")
+
+    def test_control_publish_prebuilt_without_its_check_of_other_entries(self):
+        self.listing_fails('          [ -z "$others" ] ||\n', "          true ||\n")
+
+    # The faults of the image that prebuilt's make makes, which prebuilt's step CHECK checks for: a layer that holds an
+    # entry outside /opt/oft-py/prebuilt (MAKE), two layers more than the image it starts from (MAKE), a configuration
+    # with another environment, a manifest of another media type, a manifest that names another first layer or the
+    # layers of the image it starts from in another order, and a configuration with another first diff id or with the
+    # diff ids in another order (the stand-in crane's append). The last four keep the count of the layers and of the
+    # diff ids.
+    LAYER_FAULTS = {"none": {}, "outside": {"FAKE_MAKE_FAULT": "outside"}, "two layers": {"FAKE_MAKE_FAULT": "twice"},
+                    "another environment": {"FAKE_CRANE_APPEND_FAULT": "environment"},
+                    "another media type": {"FAKE_CRANE_APPEND_FAULT": "media type"},
+                    "another base layer": {"FAKE_CRANE_APPEND_FAULT": "another base layer"},
+                    "base layers reordered": {"FAKE_CRANE_APPEND_FAULT": "base layers reordered"},
+                    "another diff id": {"FAKE_CRANE_APPEND_FAULT": "another diff id"},
+                    "diff ids reordered": {"FAKE_CRANE_APPEND_FAULT": "diff ids reordered"}}
+    CHECK = "the new image is the image it starts from with one more layer, which holds only /opt/oft-py/prebuilt"
+
+    def layer_case(self, tree=ROOT):
+        """prebuilt's steps (run_job) for each entry of rows (entries_of), on a table whose row names its start image
+        (begun), with each fault of LAYER_FAULTS. The job must pass only where there is no fault, and fail at CHECK on
+        each fault."""
+        images = self.workflow(tree, self.IMAGES)
+        entries = self.entries_of(images)
+        bases = self.base_rows(sorted({entry["base"] for entry in entries}))
+        registry, _, _ = self.registry_of(bases)
+        begun = self.begun(entries, bases, registry)
+        calls = pathlib.Path(tempfile.mkdtemp(dir=self.dir)) / "make-calls"
+        got = {}
+        for entry in entries:
+            ctx = {"matrix.row": entry["row"], "matrix.base": entry["base"],
+                   "matrix.frame_pointers": entry["frame_pointers"]}
+            for fault, extra in self.LAYER_FAULTS.items():
+                calls.write_text("")
+                where = self.put_make(self.checkout_of(bases, begun))
+                result, log, _, _, _ = self.run_job(images, "prebuilt", ctx, where, {}, self.MAKE_RUN,
+                                                    self.crane_home(registry), FAKE_MAKE_CALLS=str(calls), **extra)
+                got[(entry["row"], fault)] = (result, log)
+        self.assertEqual({key: result for key, (result, _) in got.items()},
+                         {key: "passes" if key[1] == "none" else f"fails at {self.CHECK}" for key in got},
+                         f"prebuilt's outcome on each fault of the image that make makes: {got}")
+
+    def test_prebuilt_checks_the_manifest_the_configuration_and_the_layer_of_the_image_it_made(self):
+        self.layer_case()
+
+    def layer_fails(self, old, new):
+        """layer_case passes on an unchanged copy of the tree, and fails on a copy whose prebuilt has `new` for
+        `old`. Return the message."""
+        self.passes_unchanged(self.layer_case)
+        changed = self.copy_tree("changed", [(f".github/workflows/{self.IMAGES}", self.in_job("prebuilt", old, new))])
+        with self.assertRaises(AssertionError) as caught:
+            self.layer_case(changed)
+        self.assertIn("prebuilt's outcome on each fault of the image that make makes", str(caught.exception))
+        return str(caught.exception)
+
+    def test_control_prebuilt_without_its_check_of_the_manifest(self):
+        self.layer_fails("'$n[0].layers[:-1] == $b[0].layers"
+                         " and ($n[0].layers | length) == ($b[0].layers | length) + 1\n"
+                         "             and $b[0].mediaType == $n[0].mediaType'", "'true'")
+
+    def test_control_prebuilt_without_its_check_of_the_configuration(self):
+        self.layer_fails("($b[0] | del(.history, .rootfs.diff_ids)) == ($n[0] | del(.history, .rootfs.diff_ids))",
+                         "true")
+
+    def test_control_prebuilt_without_its_check_of_the_entries_of_the_layer(self):
+        self.layer_fails('          [ "$outside" = 0 ] ||\n', "          true ||\n")
+
+    def test_control_prebuilt_without_its_comparison_of_the_base_layers(self):
+        # The count of the layers stays: a manifest that names another first layer, or the same layers in another
+        # order, then passes.
+        caught = self.layer_fails("'$n[0].layers[:-1] == $b[0].layers and (", "'(")
+        for fault in ("another base layer", "base layers reordered"):
+            self.assertIn(f"'{fault}'): ('passes'", caught)
+
+    def test_control_prebuilt_without_its_comparison_of_the_base_diff_ids(self):
+        # The count of the diff ids stays: a configuration with another first diff id, or the same diff ids in another
+        # order, then passes.
+        caught = self.layer_fails("             and $n[0].rootfs.diff_ids[:-1] == $b[0].rootfs.diff_ids\n", "")
+        for fault in ("another diff id", "diff ids reordered"):
+            self.assertIn(f"'{fault}'): ('passes'", caught)
+
+    # The name of the message of probe_case.
+    PROBE_RUN = "prebuilt's outcome, and its calls of the probe"
+
+    def probe_case(self, tree=ROOT):
+        """prebuilt's steps (run_job, with probes) for each entry of rows (entries_of), on a table whose row names its
+        start image (begun), with the stand-ins MAKE and PROBE. The job must pass, and run the probe once, after make:
+        with the image that it starts from (the base row's image, or for frame_pointers 1 the image that crane mutate
+        makes of it), then the image that make made, by its digest."""
+        images = self.workflow(tree, self.IMAGES)
+        entries = self.entries_of(images)
+        bases = self.base_rows(sorted({entry["base"] for entry in entries}))
+        registry, mutated, _ = self.registry_of(bases)
+        begun = self.begun(entries, bases, registry)
+        scratch = pathlib.Path(tempfile.mkdtemp(dir=self.dir))
+        makes, probes = scratch / "make-calls", scratch / "probe-calls"
+        got, want = {}, {}
+        for entry in entries:
+            row, base = entry["row"], bases[entry["base"]][1]
+            start = (f"localhost:5000/{base.partition('@')[0].removeprefix('ghcr.io/')}@{mutated[entry['base']]}"
+                     if entry["frame_pointers"] else base)
+            ctx = {"matrix.row": row, "matrix.base": entry["base"], "matrix.frame_pointers": entry["frame_pointers"]}
+            for path in (makes, probes):
+                path.write_text("")
+            where = self.put_probe(self.put_make(self.checkout_of(bases, begun)))
+            result, log, _, _, out = self.run_job(images, "prebuilt", ctx, where, {}, self.MAKE_RUN,
+                                                  self.crane_home(registry), probes=True, FAKE_MAKE_CALLS=str(makes),
+                                                  FAKE_PROBE_CALLS=str(probes))
+            made = out.get("steps.made.outputs.ref", "")
+            self.assertRegex(made, r"^localhost:5000/[^@]+@sha256:[0-9a-f]{64}$", f"{row}: the image that make made")
+            got[row] = (result, [json.loads(line) for line in probes.read_text().splitlines()], log)
+            # The probe's arguments, and the number of calls of make before it.
+            want[row] = ("passes", [[[start, made], 1]])
+        self.assertEqual({row: found[:2] for row, found in got.items()}, want,
+                         f"{self.PROBE_RUN} on each row: (the outcome, [[its arguments, the calls of make before "
+                         "it]]). "
+                         "Its logs:" + "".join(f"\n{row}:\n{found[2]}" for row, found in got.items()))
+
+    def test_prebuilt_probes_the_image_it_starts_from_and_the_image_that_make_made(self):
+        self.probe_case()
+
+    def probe_fails(self, *changes):
+        """probe_case passes on an unchanged copy of the tree, and fails on a copy whose prebuilt has the changes
+        `changes`, each (old, new) (in_job)."""
+        self.passes_unchanged(self.probe_case)
+        changed = self.copy_tree("changed", [(f".github/workflows/{self.IMAGES}", self.in_job("prebuilt", old, new))
+                                             for old, new in changes])
+        with self.assertRaises(AssertionError) as caught:
+            self.probe_case(changed)
+        self.assertIn(f"{self.PROBE_RUN} on each row", str(caught.exception))
+
+    # prebuilt's step that runs the probe, and the comment above it.
+    PROBE_STEP = ("      # The probe reads the image that this job made and checked, from this job's registry: the"
+                  " image of"
+                  " the digest\n      # above.\n"
+                  "      - name: the probe, on the image it starts from and on the new image\n"
+                  "        env:\n"
+                  "          START: ${{ steps.start.outputs.image }}\n"
+                  "          NEW: ${{ steps.made.outputs.ref }}\n"
+                  '        run: .github/scripts/python-runtime/probe "$START" "$NEW"\n')
+
+    def test_control_prebuilt_without_its_probe(self):
+        self.probe_fails((self.PROBE_STEP, ""))
+
+    def test_control_prebuilt_probe_with_its_images_swapped(self):
+        self.probe_fails(('probe "$START" "$NEW"\n', 'probe "$NEW" "$START"\n'))
+
+    def test_control_prebuilt_probe_before_make(self):
+        # Its NEW is then empty: make has not run.
+        make = '      # make prints what it does, and last the line "made <repository>@<digest>".\n'
+        self.probe_fails((self.PROBE_STEP, ""), (make, self.PROBE_STEP + "\n" + make))
 
 
 class FirstRunArtifact(Stand):
@@ -2057,7 +4297,8 @@ class FirstRunArtifact(Stand):
             ctx.update({"needs.route.outputs.free": "", "needs.gather.result": "success",
                         "needs.gather.outputs.checks": build["checks"], "needs.gather.outputs.sizes": build["sizes"],
                         "needs.gather.outputs.screen": "true",
-                        "needs.gather.outputs.name": "x", "needs.screen.result": "success",
+                        "needs.gather.outputs.name": "x", "needs.gather.outputs.outside": "0",
+                        "needs.screen.result": "success",
                         "needs.screen.outputs.verdict": "clean", "needs.screen.outputs.checks": "claude",
                         "needs.review.result": "success", "needs.review.outputs.comment": "Thanks.\n",
                         "needs.review.outputs.verdicts": json.dumps({check: "pass" for check in ids}),
@@ -2070,7 +4311,12 @@ class FirstRunArtifact(Stand):
             sent = [r for r in self.requests(since) if r["method"] != "GET"]
             self.assertEqual([(r["token"], r["method"], r["endpoint"]) for r in sent],
                              [(APP_TOKEN, "POST", f"repos/{REPO}/issues/7/comments"),
+                              (APP_TOKEN, "POST", f"repos/{REPO}/check-runs"),
                               (APP_TOKEN, "POST", f"repos/{REPO}/check-runs")], f"the comment job's post ({label})")
+            # After Enrollment review, the check run review: this enrollment changes only projects/x/.
+            self.assertEqual((sent[1]["body"]["name"], sent[2]["body"]["name"], sent[2]["body"]["head_sha"],
+                              sent[2]["body"]["conclusion"]), ("Enrollment review", "review", HEAD, "success"),
+                             f"the comment job's post ({label})")
             self.assertTrue(sent[0]["body"]["body"].endswith(f"\n<!-- oss-verify-review-head {HEAD} -->\n"),
                             f"the comment job's post ({label})")
             self.assertEqual((sent[1]["body"]["head_sha"], sent[1]["body"]["external_id"]), (HEAD, PR),
@@ -2426,7 +4672,8 @@ class WorkflowRunNames(Stand):
     one workflow file of .github/workflows."""
 
     # The files that listen to a workflow_run at the head.
-    LISTENERS = {"enroll-dispatch.yml", "held-runs.yml", "review.yml", "toolchain-images-publish.yaml"}
+    LISTENERS = {"enroll-dispatch.yml", "held-runs.yml", "required-checks.yml", "review.yml",
+                 "toolchain-images-publish.yaml"}
 
     def case(self, tree=ROOT):
         """Each workflow file of `tree` with a workflow_run trigger, and each name in its workflows: exactly one
@@ -2496,9 +4743,11 @@ class SteeringFiles(unittest.TestCase):
     # add no steering file: AGENTS*.md and CLAUDE*.md already match each AGENTS.md and CLAUDE.md, and a skill that
     # Claude Code loads in the review job is under .claude/.
     INSTRUCTIONS = ("**/AGENTS.md", "**/CLAUDE.md", "**/SKILL.md", "skills/")
-    # Owned, but no steering file, each with why: a pull request that changes it changes nothing its own runs do.
+    # Owned, but no steering file, each with why: a change to it changes no code that a workflow runs, and nothing that
+    # Claude Code loads in the review job.
     NOT_STEERING = {"/docs/seeded-projects.tsv": "take-project and triage.py read it from the base branch, never from "
-                                                 "the pull request"}
+                                                 "the pull request",
+                    "/app/sentences.yaml": "only tests read it, as data, and no workflow runs it"}
 
     @staticmethod
     def steering():
@@ -2539,8 +4788,7 @@ class SteeringFiles(unittest.TestCase):
         self.assertEqual(self.owned_but_not_steering(codeowners, steering), [])
         # The check reads the owned lines: /.github/ is one of them.
         self.assertIn("/.github/ @theorem-labs/engineering @theorem-labs/research", codeowners)
-        # src/ has no owner, by Sami's choice (dispatch://OSSV-276/ask/6c92b099-08f4-4177-aa5a-6a3fc6292878), and every
-        # file under it is still a steering file.
+        # src/ has no owner, on purpose, and every file under it is still a steering file.
         self.assertIn("/src/", steering.STEERING)
         patterns = [line.split()[0] for line in codeowners.splitlines() if line.strip() and not line.startswith("#")]
         self.assertFalse([pattern for pattern in patterns if pattern.startswith("/src")], patterns)
@@ -3037,8 +5285,11 @@ class HeldApproval(Stand):
         """The check run that the step records for that hold when the oss-verify App has no check run Enrollment
         review of pull request 7 at HEAD: the body of its request."""
         rc, log, out, sent = self.hold_of_held_head(trust, screen, verdict, self.not_app_runs)
-        self.assertEqual((rc, out, [(r["method"], r["endpoint"]) for r in sent]),
-                         (0, {"recorded": "true"}, [("POST", f"repos/{REPO}/check-runs")]), log)
+        self.assertEqual((rc, out, [(r["method"], r["endpoint"], r["body"]["name"]) for r in sent]),
+                         (0, {"recorded": "true"}, [("POST", f"repos/{REPO}/check-runs", "Enrollment review"),
+                                                    ("POST", f"repos/{REPO}/check-runs", "review")]), log)
+        # The hold fails the check run review too.
+        self.assertEqual(sent[1]["body"]["conclusion"], "failure", log)
         return sent[0]["body"]
 
     def test_held_a_hold_of_a_held_head_replaces_no_verdict_of_the_review_at_that_head(self):
@@ -3079,7 +5330,8 @@ class HeldApproval(Stand):
                 self.assertEqual(earlier["output"]["title"], title)
                 rc, log, out, sent = self.hold_of_held_head(*screen_hold, (*self.not_app_runs, earlier))
                 self.assertEqual((rc, out), (0, {"recorded": "true"}), f"the earlier hold stands: {log}")
-                self.assertEqual([(r["method"], r["endpoint"], r["body"]) for r in sent],
+                self.assertEqual([(r["method"], r["endpoint"], r["body"]) for r in sent
+                                  if r["body"]["name"] == "Enrollment review"],
                                  [("POST", f"repos/{REPO}/check-runs", alone)], log)
 
     def test_held_the_newest_check_run_of_the_app_at_a_held_head_decides(self):
@@ -3095,7 +5347,8 @@ class HeldApproval(Stand):
                 rc, log, out, sent = self.hold_of_held_head(*self.HOLDS[0][1:4], runs)
                 if replaced:
                     self.assertEqual((rc, out), (0, {"recorded": "true"}), f"the newer hold stands: {log}")
-                    self.assertEqual([(r["method"], r["endpoint"], r["body"]) for r in sent],
+                    self.assertEqual([(r["method"], r["endpoint"], r["body"]) for r in sent
+                                      if r["body"]["name"] == "Enrollment review"],
                                      [("POST", f"repos/{REPO}/check-runs", self.recorded(*self.HOLDS[0][1:4]))], log)
                 else:
                     self.assertEqual((rc, out, sent), (0, {}, []), f"the hold replaces the newer verdict: {log}")
@@ -3450,7 +5703,7 @@ class HeldScreen(Stand):
                     {"id": n * 10, "name": name, "expired": False, "workflow_run": {"id": n}} for n in marked]})
             rc, log, _ = self.run_script(".github/scripts/screened-review-cap", ROOT, REPO=REPO, RUN_ID="1000",
                                          ACCOUNT="mallory", NOW=now,
-                                         **{k: str(review["env"][k]) for k in ("ALLOWED_BOTS", "REVIEW_CAP",
+                                         **{k: str(review["env"][k]) for k in ("WRITER_BOTS", "REVIEW_CAP",
                                                                                 "REVIEW_CAP_AUTHOR")})
             self.assertEqual(rc, 0, log)
             self.assertEqual(dict(re.findall(r"^(count|account_count)=(.*)$", log, re.M)),
@@ -3979,6 +6232,22 @@ class HeldRuns(Stand):
                                  ("workflow_dispatch", "refs/heads/other", False)):
             self.assertEqual(bool(test_outside_screen.evaluate(job["if"], {"github.event_name": event,
                                                                            "github.ref": ref})), runs, (event, ref))
+
+    def test_held_runs_workflow_starts_on_events_alone_and_runs_no_action(self):
+        # Events only, never a schedule: a run of Build, Triage or Tests that ended (not Terms: the file says why), a
+        # push to main, an issue opened or reopened, and a run by hand. Each of them runs main's copy of the file. No
+        # job runs an action or calls a workflow: a job may hold actions: write (the test above), which can approve
+        # held runs, and an action is code that this file does not hold.
+        workflow = parse(self.workflow_text)
+        self.assertEqual(triggers(workflow), {
+            "workflow_run": {"workflows": ["Build", "Triage", "Tests"], "types": ["completed"]},
+            "push": {"branches": ["main"]},
+            "issues": {"types": ["opened", "reopened"]},
+            "workflow_dispatch": None})
+        self.assertTrue(workflow["jobs"])
+        for name, job in workflow["jobs"].items():
+            self.assertNotIn("uses", job, name)
+            self.assertEqual([s for s in job.get("steps") or [] if "uses" in s], [], name)
 
 
 class ReviewThatPasses(Stand):

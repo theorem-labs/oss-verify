@@ -20,6 +20,8 @@ import tempfile
 import unittest
 import zipfile
 
+import pytest
+
 from oss_verify import check_checks
 from oss_verify import check_records
 from oss_verify import validate
@@ -28,7 +30,7 @@ from oss_verify import validate
 from test_enroll_dispatch import marked_encrypted  # noqa: E402
 # The workflow tests' workflow reader, expression evaluator, job graph, collector and step runner with a stand-in gh,
 # review.yml and its jobs, and route's outputs for each kind of item.
-from test_outside_screen import (ITEMS, REVIEW, REVIEW_JOBS, Runner, comment_job_env, evaluate,  # noqa: E402
+from test_outside_screen import (ITEMS, REVIEW, REVIEW_JOBS, Runner, as_text, comment_job_env, evaluate,  # noqa: E402
                                  interpolated, read_workflow, required, run_graph, step)
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -532,15 +534,17 @@ class ImageFiles(unittest.TestCase):
 
 
 class WorkflowArguments(unittest.TestCase):
-    """What review.yml and enroll-dispatch.yml do with the credentials they hold, as far as their text shows it: each
-    named credential reaches a command through a pipe or a shell builtin and never as a process's argument; and in
-    these files and in build.yaml and triage.yaml, only the jobs that run no code of the pull request can ask for a
-    GitHub identity token. This reads the files; it does not run them, so it proves nothing about what a called script
-    does with what it is given."""
+    """What review.yml, enroll-dispatch.yml and required-checks.yml do with the credentials they hold, as far as their
+    text shows it: each named credential reaches a command through a pipe or a shell builtin and never as a process's
+    argument; and in these files and in build.yaml and triage.yaml, only the jobs that run no code of the pull request
+    can ask for a GitHub identity token. This reads the files; it does not run them, so it proves nothing about what a
+    called script does with what it is given."""
 
     # The jobs of each workflow that read the App's key, in the GitHub Environment `comment`: review.yml's hold job
-    # sends held findings, and its triage job posts the triage comment, with the App's token.
-    KEY_JOBS = {"review.yml": ("comment", "hold", "triage"), "enroll-dispatch.yml": ("dispatch",)}
+    # sends held findings, and its triage job posts the triage comment, with the App's token. required-checks.yml's post
+    # job posts the four required checks with it, from its own environment, required-checks (KEY_ENVIRONMENTS).
+    KEY_JOBS = {"review.yml": ("comment", "hold", "triage"), "enroll-dispatch.yml": ("dispatch",),
+                "required-checks.yml": ("post",)}
 
     def steps(self, workflow):
         return [step for job in read_workflow(workflow)["jobs"].values() for step in job["steps"] if "run" in step]
@@ -580,7 +584,8 @@ class WorkflowArguments(unittest.TestCase):
         # The App's key and the base64 it is decoded from are shell variables of their step, so they are named here
         # by those names, beside the environment variables.
         for workflow, names in (("review.yml", ("GCP_ACCESS_TOKEN", "key", "payload")),
-                                ("enroll-dispatch.yml", ("GCP_ACCESS_TOKEN", "key", "payload"))):
+                                ("enroll-dispatch.yml", ("GCP_ACCESS_TOKEN", "key", "payload")),
+                                ("required-checks.yml", ("GCP_ACCESS_TOKEN", "key", "payload"))):
             steps = self.steps(workflow)
             for name in names:
                 used = 0
@@ -615,7 +620,8 @@ class WorkflowArguments(unittest.TestCase):
         # The screen job runs no code of the pull request either, and its token reaches only the screen's identities
         # (its environment, review-screen; ScreenJob).
         for workflow, want in (("review.yml", {"review", "comment", "hold", "screen", "triage"}),
-                               ("build.yaml", set()), ("triage.yaml", set()), ("enroll-dispatch.yml", {"dispatch"})):
+                               ("build.yaml", set()), ("triage.yaml", set()), ("enroll-dispatch.yml", {"dispatch"}),
+                               ("required-checks.yml", {"post"})):
             parsed = read_workflow(workflow)
             default = parsed.get("permissions") or {}
             got = set()
@@ -735,33 +741,47 @@ class WorkflowArguments(unittest.TestCase):
                     self.assertNotIn(value, path.read_text(), path.name)
 
     APP_ACCOUNT = "ossv-app-comment@theorem-agent-root.iam.gserviceaccount.com"
+    # Each GitHub Environment whose jobs may read the App's key, and the one account its jobs sign in as: `comment` for
+    # review.yml's and enroll-dispatch.yml's key jobs, and `required-checks`, of its own account, which reads the key
+    # alone, for required-checks.yml's post job (Theorem's infrastructure code).
+    KEY_ACCOUNTS = {"comment": APP_ACCOUNT,
+                    "required-checks": "ossv-required-checks@theorem-agent-root.iam.gserviceaccount.com"}
+    # The environment of each workflow's key jobs, `comment` unless named here.
+    KEY_ENVIRONMENTS = {"required-checks.yml": "required-checks"}
 
-    def app_key_jobs_problems(self, jobs, key_jobs=("comment",)):
+    def app_key_jobs_problems(self, jobs, key_jobs=("comment",), environment="comment"):
         """Why these jobs could let a job other than `key_jobs` read the App's key, or [] if they cannot.
 
-        The account that reads the key can be acted as only by an oss-verify job whose identity token carries
-        `environment: comment` (Theorem's infrastructure code). GitHub accepts an environment as a string,
+        An account that reads the key can be acted as only by an oss-verify job whose identity token carries one of
+        the environments of KEY_ACCOUNTS (Theorem's infrastructure code). GitHub accepts an environment as a string,
         as an object with `name`, and through an expression, and compares names without regard to case. An expression
         can compute `comment` from text that does not contain it (format('com{0}', 'ment')), so another job's
-        environment is refused if it holds an expression at all, or if its text names `comment` in any case; the
-        review job's own, the plain name enroll-review, passes. The key jobs' must be the plain name `comment`, with
-        nothing but `deployment: false` beside it."""
+        environment is refused if it holds an expression at all, or if its text names one of those environments in
+        any case; the review job's own, the plain name enroll-review, passes. The key jobs' must be the plain name
+        `environment`, with nothing but `deployment: false` beside it, and sign in as that environment's account."""
         problems = []
+        account = self.KEY_ACCOUNTS[environment]
         for name, job in jobs.items():
             if name in key_jobs:
-                if job.get("environment") not in ("comment", {"name": "comment", "deployment": False}):
-                    problems.append(f"{name}: environment {job.get('environment')!r}, want the plain name 'comment'")
-                if (job.get("env") or {}).get("GCP_SERVICE_ACCOUNT") != self.APP_ACCOUNT:
-                    problems.append(f"{name}: does not sign in as {self.APP_ACCOUNT}")
+                if job.get("environment") not in (environment, {"name": environment, "deployment": False}):
+                    problems.append(f"{name}: environment {job.get('environment')!r}, want the plain name "
+                                    f"{environment!r}")
+                if (job.get("env") or {}).get("GCP_SERVICE_ACCOUNT") != account:
+                    problems.append(f"{name}: does not sign in as {account}")
+                for other in set(self.KEY_ACCOUNTS.values()) - {account}:
+                    if other in json.dumps(job):
+                        problems.append(f"{name}: names {other}")
             else:
                 text = json.dumps(job.get("environment", ""))
                 if "${{" in text:
                     problems.append(f"{name}: its environment ({job['environment']!r}) is an expression")
-                if "comment" in text.lower():
-                    problems.append(f"{name}: its environment ({job['environment']!r}) names comment; only "
-                                    f"{', '.join(key_jobs)} may")
-                if self.APP_ACCOUNT in json.dumps(job):
-                    problems.append(f"{name}: names {self.APP_ACCOUNT}")
+                for key_environment in self.KEY_ACCOUNTS:
+                    if key_environment in text.lower():
+                        problems.append(f"{name}: its environment ({job['environment']!r}) names {key_environment}; "
+                                        f"only {', '.join(key_jobs)} may")
+                for key_account in self.KEY_ACCOUNTS.values():
+                    if key_account in json.dumps(job):
+                        problems.append(f"{name}: names {key_account}")
         return problems
 
     def test_only_the_key_jobs_can_read_the_app_key(self):
@@ -769,7 +789,21 @@ class WorkflowArguments(unittest.TestCase):
             jobs = read_workflow(workflow)["jobs"]
             for key_job in key_jobs:
                 self.assertIn(key_job, jobs, workflow)
-            self.assertEqual(self.app_key_jobs_problems(jobs, key_jobs), [], workflow)
+            self.assertEqual(self.app_key_jobs_problems(jobs, key_jobs, self.KEY_ENVIRONMENTS.get(workflow, "comment")),
+                             [], workflow)
+
+    def test_the_required_checks_poster_reads_the_key_through_its_own_environment_alone(self):
+        jobs = read_workflow("required-checks.yml")["jobs"]
+        for environment in ("comment", {"name": "comment", "deployment": False}):
+            changed = json.loads(json.dumps(jobs))
+            changed["post"]["environment"] = environment
+            self.assertTrue(self.app_key_jobs_problems(changed, ("post",), "required-checks"), environment)
+        changed = json.loads(json.dumps(jobs))
+        changed["post"]["env"]["GCP_SERVICE_ACCOUNT"] = self.APP_ACCOUNT
+        self.assertTrue(self.app_key_jobs_problems(changed, ("post",), "required-checks"))
+        changed = json.loads(json.dumps(jobs))
+        changed["read"]["environment"] = "required-checks"
+        self.assertTrue(self.app_key_jobs_problems(changed, ("post",), "required-checks"))
 
     @unittest.skipUnless(shutil.which("jq") and shutil.which("base64"), "the key step needs jq and base64")
     def test_the_app_key_is_masked_in_every_key_job(self):
@@ -844,7 +878,7 @@ class GoogleIdentities(unittest.TestCase):
     INPUTS = {"workload_identity_provider": "provider", "service_account": "account"}
     # The jobs that sign in to Google, by file. The test must find each of them, so that it cannot pass on no job.
     JOBS = {("review.yml", "screen"), ("review.yml", "review"), ("review.yml", "hold"), ("review.yml", "comment"),
-            ("review.yml", "triage"), ("enroll-dispatch.yml", "dispatch")}
+            ("review.yml", "triage"), ("enroll-dispatch.yml", "dispatch"), ("required-checks.yml", "post")}
 
     def identities(self):
         """The (file, job) pairs of the workflows of .github/workflows that name a provider or an account, and each way
@@ -984,15 +1018,16 @@ class PostingStep(Runner):
         self.serve(f"repos/{self.REPO}/check-runs", {"id": 1})
         if label:
             self.serve(f"repos/{self.REPO}/issues/8/labels/review-held", [])
+        if name is None:
+            name = "libreac" if kind == "enrollment" else ""
         given = {"PR": "8", "HEAD_SHA": head, "RUN_URL": self.RUN_URL, "REVIEW": review,
                  "VERDICTS": "" if verdicts is None else json.dumps(verdicts), "REASONS": json.dumps(reasons or {}),
+                 "CHANGE": "", "OUTSIDE": "0" if kind == "enrollment" else "", "NAME": name,
                  "CHECKS": "### new report\n" if kind == "enrollment" else "", "SCREENED": "",
                  "TRUST": "writer", "FREE": "", "GATHER_RESULT": "success", "SCREEN_RESULT": "skipped",
                  "SCREEN_VERDICT": "", "REVIEW_RESULT": "success", "HELD": "false", "HOLD_RESULT": "success",
                  "CRITICALITY_SCORE": "", "OSS_FUZZ": "", "SIZES": ""}
         given.update(env)
-        if name is None:
-            name = "libreac" if kind == "enrollment" else ""
         needs = {"needs.route.outputs.kind": kind, "needs.route.outputs.trust": given["TRUST"],
                  "needs.route.outputs.held": "false", "needs.gather.outputs.name": name,
                  "needs.review.result": given["REVIEW_RESULT"], "needs.screen.result": given["SCREEN_RESULT"],
@@ -1028,9 +1063,11 @@ class PostingStep(Runner):
         return [(m, e, b["body"]) for m, e, b in requests if m in ("POST", "PATCH") and "/comments" in e]
 
     def record(self, requests):
-        """The one check run that the run sent, with the fields that are the same on every run: it names pull request 8
-        by its number, as its external_id."""
-        runs = [b for m, e, b in requests if (m, e) == ("POST", f"repos/{self.REPO}/check-runs")]
+        """The one check run Enrollment review that the run sent, with the fields that are the same on every run: it
+        names pull request 8 by its number, as its external_id. The check run review beside it is
+        tests/test_review_check.py's."""
+        runs = [b for m, e, b in requests if (m, e) == ("POST", f"repos/{self.REPO}/check-runs")
+                and b["name"] == "Enrollment review"]
         self.assertEqual(len(runs), 1, runs)
         run = runs[0]
         self.assertEqual((run["name"], run["head_sha"], run["external_id"], run["status"], run["details_url"],
@@ -1155,12 +1192,13 @@ class PostingStep(Runner):
         self.assertEqual((method, endpoint), ("POST", f"repos/{self.REPO}/issues/8/comments"))
         self.assertNotIn("<details>", text)
 
-    def test_a_change_review_posts_its_comment_and_no_check_run(self):
-        _, requests = self.post(kind="change", review="Thanks.\n")
+    def test_a_change_review_posts_its_comment_and_no_check_run_enrollment_review(self):
+        change = {"verdicts": {str(n): "pass" for n in range(1, 6)}, "choices": []}
+        _, requests = self.post(kind="change", review="Thanks.\n", CHANGE=json.dumps(change))
         [(method, _, text)] = self.comments(requests)
-        self.assertTrue(text.startswith(self.MARKER + "\n<sub>Claude wrote this review of `bbbbbbb` from "
-                                        "`review-change.md`."), text[:120])
-        self.assertEqual([e for _, e, _ in requests if "check-runs" in e], [])
+        self.assertTrue(text.startswith(self.MARKER + "\nNothing blocks this pull request.\n\n<sub>Claude wrote this "
+                                        "review of `bbbbbbb` from `review-change.md`."), text[:160])
+        self.assertEqual([b["name"] for m, e, b in requests if "check-runs" in e], ["review"])
         # Its posted review takes the label review-held off (Hold in test_outside_screen).
         self.assertEqual([e for m, e, _ in requests if m == "DELETE"],
                          [f"repos/{self.REPO}/issues/8/labels/review-held"])
@@ -2459,6 +2497,14 @@ class SeedHex(unittest.TestCase):
     """review-gather's seeds/<target>.hex.txt: the first 512 bytes of each of the first 200 inputs of a seed corpus, in
     hexadecimal. The seed corpus is a zip in the pull request's projects/<name>/."""
 
+    @staticmethod
+    def script():
+        """The python script that review-gather runs on each seed corpus, as `python3 -P - <zip> <hex file>`."""
+        gather = (ROOT / ".github" / "scripts" / "review-gather").read_text()
+        opener = "python3 -P - \"$zip\" \"$out/seeds/$target.hex.txt\" <<'EOF'\n"
+        start = gather.index(opener) + len(opener)
+        return gather[start:gather.index("\nEOF\n", start) + 1]
+
     def test_a_member_of_64_mib_in_a_small_zip_is_read_in_little_memory(self):
         """A deflated member and a bzip2 member each hold 64 MiB of spaces, in a zip of less than 1 MiB. The script of
         review-gather runs in this process, so that tracemalloc sees its memory. It takes less than 16 MiB: a read of
@@ -2468,10 +2514,7 @@ class SeedHex(unittest.TestCase):
         password."""
         import tracemalloc
         from unittest import mock
-        gather = (ROOT / ".github" / "scripts" / "review-gather").read_text()
-        opener = "python3 -P - \"$zip\" \"$out/seeds/$target.hex.txt\" <<'EOF'\n"
-        start = gather.index(opener) + len(opener)
-        script = gather[start:gather.index("\nEOF\n", start) + 1]
+        script = self.script()
         stored, deflated, spaces, size = bytes(range(256)) * 3, b"seed " * 200, b" " * (1 << 20), 64 << 20
         with tempfile.TemporaryDirectory() as directory:
             corpus, hex_file = pathlib.Path(directory) / "x_seed_corpus.zip", pathlib.Path(directory) / "x.hex.txt"
@@ -2520,6 +2563,179 @@ class SeedHex(unittest.TestCase):
                          ["(not read: compression method 12, not stored or deflated)"])
         self.assertEqual(members["== 'encrypted': 768 bytes"], ["(not read: encrypted)"])
 
+    # Three deflated inputs, for the tests of an input that cannot be read: the second, between two that are read.
+    INPUTS = {"first": b"first " * 100, "second": b"second " * 100, "third": bytes(range(256)) * 2}
+
+    @staticmethod
+    def entry(raw, info):
+        """Where the central directory entry of the member `info` starts in the zip `raw`. The end of central directory
+        record, the last 22 bytes, gives the offset of the first entry 16 bytes into it. An entry is 46 bytes, then its
+        name, extra field and comment, whose lengths are 28, 30 and 32 bytes into it; it gives the offset of its
+        member's local file header 42 bytes into it."""
+        def word(at, size):
+            return int.from_bytes(raw[at:at + size], "little")
+        at = word(len(raw) - 22 + 16, 4)
+        while word(at + 42, 4) != info.header_offset:
+            at += 46 + word(at + 28, 2) + word(at + 30, 2) + word(at + 32, 2)
+        return at
+
+    def flag(self, local, central):
+        """A change for second_of_three: set the bits `local` in the general purpose bit flag of the second input's
+        local file header, 6 bytes into it, and the bits `central` in that of its central directory entry, 8 bytes into
+        it."""
+        def change(raw, info):
+            for at, bits in ((info.header_offset + 6, local), (self.entry(raw, info) + 8, central)):
+                raw[at:at + 2] = (int.from_bytes(raw[at:at + 2], "little") | bits).to_bytes(2, "little")
+        return change
+
+    def second_of_three(self, change, before=""):
+        """Run the script, as review-gather runs it, on a zip of the three INPUTS, each deflated, after `change` has
+        changed its bytes: it gets them as a bytearray, and the ZipInfo of the second input. The python `before` runs
+        first, in the same process. Check that the script exits 0, that each input gets its line "== <name>: <size>
+        bytes", and that the first and the third get their rows. Return the lines that the second gets."""
+        with tempfile.TemporaryDirectory() as directory:
+            corpus, hex_file = pathlib.Path(directory) / "x_seed_corpus.zip", pathlib.Path(directory) / "x.hex.txt"
+            with zipfile.ZipFile(corpus, "w") as archive:
+                for name, data in self.INPUTS.items():
+                    archive.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
+            raw = bytearray(corpus.read_bytes())
+            with zipfile.ZipFile(corpus) as archive:
+                change(raw, archive.getinfo("second"))
+            corpus.write_bytes(bytes(raw))
+            with zipfile.ZipFile(corpus) as archive:
+                names = [info.filename for info in archive.infolist()]
+            run = subprocess.run([sys.executable, "-P", "-", str(corpus), str(hex_file)], input=before + self.script(),
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            lines = hex_file.read_text().splitlines()
+        members = {}
+        for line in lines:
+            if line.startswith("== "):
+                rows = members.setdefault(line, [])
+            else:
+                rows.append(line)
+        heads = [f"== {name!r}: {len(data)} bytes" for name, data in zip(names, self.INPUTS.values())]
+        self.assertEqual(list(members), heads)
+        for head, data in ((heads[0], self.INPUTS["first"]), (heads[2], self.INPUTS["third"])):
+            self.assertEqual(b"".join(bytes.fromhex(row[6:53]) for row in members[head]), data[:512], head)
+        return members[heads[1]]
+
+    def test_an_input_whose_data_cannot_be_read_gets_a_line_and_the_next_are_read(self):
+        """The second of three deflated inputs has a deflate stream that zlib cannot decompress (its first byte gives
+        the block type 3, which deflate does not have): it gets a line that says that it is not read, with the error,
+        and the first and the third get their rows."""
+        def corrupt(raw, info):
+            # The local header: 30 bytes, then the name and the extra field, whose lengths are at 26 and 28.
+            at = info.header_offset
+            at += 30 + int.from_bytes(raw[at + 26:at + 28], "little") + int.from_bytes(raw[at + 28:at + 30], "little")
+            raw[at:at + 4] = b"\xff" * 4
+        self.assertEqual(self.second_of_three(corrupt),
+                         ["(not read: error: Error -3 while decompressing data: invalid block type)"])
+
+    def test_an_input_of_compressed_patched_data_gets_a_line_and_the_next_are_read(self):
+        """open() raises NotImplementedError for a member whose bit 0x20 of the general purpose bit flag (compressed
+        patched data) is set. The second of three inputs has it set, in its local file header and in its central
+        directory entry, and bit 0x1 not set: it gets a line that says that it is not read, and why."""
+        self.assertEqual(self.second_of_three(self.flag(0x20, 0x20)), ["(not read: compressed patched data)"])
+
+    def test_an_input_of_strong_encryption_gets_a_line_and_the_next_are_read(self):
+        """open() raises NotImplementedError for a member whose bit 0x40 of the general purpose bit flag (strong
+        encryption) is set. The second of three inputs has it set, in its local file header and in its central
+        directory entry, and bit 0x1 not set: it gets a line that says that it is not read, and why."""
+        self.assertEqual(self.second_of_three(self.flag(0x40, 0x40)), ["(not read: strong encryption)"])
+
+    def test_an_input_with_two_reasons_gets_the_line_of_the_first(self):
+        """The reasons are tested in this order, and the first that holds is written: the compression method, bit 0x1
+        (encrypted), bit 0x20 (compressed patched data), bit 0x40 (strong encryption). open() raises for bits 0x20 and
+        0x40 before it looks at bit 0x1, so the order is the script's own. The second of three inputs has two reasons,
+        in its local file header and in its central directory entry: it gets the line of the first, and the next input
+        is read. The compression method is two bytes, 8 bytes into the local file header and 10 bytes into the central
+        directory entry."""
+        def method(value, bits):
+            def change(raw, info):
+                for at in (info.header_offset + 8, self.entry(raw, info) + 10):
+                    raw[at:at + 2] = value.to_bytes(2, "little")
+                self.flag(bits, bits)(raw, info)
+            return change
+        bzip2 = "(not read: compression method 12, not stored or deflated)"
+        for why, change, line in (("method 12 and bit 0x1", method(12, 0x1), bzip2),
+                                  ("method 12 and bit 0x20", method(12, 0x20), bzip2),
+                                  ("bits 0x1 and 0x20", self.flag(0x21, 0x21), "(not read: encrypted)"),
+                                  ("bits 0x1 and 0x40", self.flag(0x41, 0x41), "(not read: encrypted)"),
+                                  ("bits 0x20 and 0x40", self.flag(0x60, 0x60), "(not read: compressed patched data)")):
+            with self.subTest(why):
+                self.assertEqual(self.second_of_three(change), [line])
+
+    def test_an_input_whose_name_is_marked_utf_8_and_is_not_gets_a_line_and_the_next_are_read(self):
+        """open() raises UnicodeDecodeError, a ValueError, for a member whose local file header has bit 0x800 of the
+        general purpose bit flag set (its name is UTF-8) and a name that is not UTF-8. The second of three inputs has
+        the name b"s\\xffcond" in its local file header (30 bytes into it) and in its central directory entry (46 bytes
+        into it), and the bit set in its local file header alone, so that ZipFile() reads the entry's name as cp437 and
+        only open() fails: it gets a line that says that it is not read, with the error."""
+        def rename(raw, info):
+            for at in (info.header_offset + 30, self.entry(raw, info) + 46):
+                raw[at:at + 6] = b"s\xffcond"
+            self.flag(0x800, 0)(raw, info)
+        self.assertEqual(self.second_of_three(rename), [
+            "(not read: UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 1: invalid start byte)"])
+
+    def test_an_input_whose_read_raises_another_error_gets_a_line_and_the_next_are_read(self):
+        """An error of any type while the script opens or reads an input: RuntimeError stands for a type that no test
+        above names, so this test fails if the script catches only the types of those tests. A few lines of python that
+        run before the script make zipfile's read of the input "second" raise it. It gets a line that says that it is not
+        read, with the error, and the first and the third get their rows."""
+        before = ("import zipfile\n"
+                  "zipfile_read = zipfile.ZipExtFile.read\n"
+                  "def refuse(member, n=-1):\n"
+                  "    if member.name == 'second':\n"
+                  "        raise RuntimeError('the read of second fails')\n"
+                  "    return zipfile_read(member, n)\n"
+                  "zipfile.ZipExtFile.read = refuse\n")
+        self.assertEqual(self.second_of_three(lambda raw, info: None, before),
+                         ["(not read: RuntimeError: the read of second fails)"])
+
+    def test_a_corpus_whose_central_directory_holds_a_name_marked_utf_8_that_is_not_says_why_it_is_not_read(self):
+        """The same name b"s\\xffcond" with bit 0x800 set where a zip tool sets it, in the local file header and in the
+        central directory entry. Then ZipFile() itself raises UnicodeDecodeError while it reads the central directory,
+        before the loop, and unzip -l still lists every input. The hexadecimal file must still be written and say that
+        the inputs are not read, with the error: else the review reads a listing of the seed corpus with no
+        hexadecimal file and no reason."""
+        with tempfile.TemporaryDirectory() as directory:
+            corpus, hex_file = pathlib.Path(directory) / "x_seed_corpus.zip", pathlib.Path(directory) / "x.hex.txt"
+            with zipfile.ZipFile(corpus, "w") as archive:
+                for name, data in self.INPUTS.items():
+                    archive.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
+            raw = bytearray(corpus.read_bytes())
+            with zipfile.ZipFile(corpus) as archive:
+                info = archive.getinfo("second")
+            for at in (info.header_offset + 30, self.entry(raw, info) + 46):
+                raw[at:at + 6] = b"s\xffcond"
+            self.flag(0x800, 0x800)(raw, info)
+            corpus.write_bytes(bytes(raw))
+            run = subprocess.run([sys.executable, "-P", "-", str(corpus), str(hex_file)], input=self.script(),
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(hex_file.read_text(), "(not read: UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff "
+                             "in position 1: invalid start byte)\n", run.stderr)
+
+    def test_a_corpus_that_zipfile_refuses_with_another_error_says_why_it_is_not_read(self):
+        """An error of any type while ZipFile() reads the central directory: here RuntimeError, from a few lines of
+        python that run before the script and make ZipFile() raise it. The hexadecimal file holds the one line that
+        says why, and the script exits 0."""
+        before = ("import zipfile\n"
+                  "def refuse(archive, *args, **kwargs):\n"
+                  "    raise RuntimeError('the central directory cannot be read')\n"
+                  "zipfile.ZipFile.__init__ = refuse\n")
+        with tempfile.TemporaryDirectory() as directory:
+            corpus, hex_file = pathlib.Path(directory) / "x_seed_corpus.zip", pathlib.Path(directory) / "x.hex.txt"
+            with zipfile.ZipFile(corpus, "w") as archive:
+                for name, data in self.INPUTS.items():
+                    archive.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
+            run = subprocess.run([sys.executable, "-P", "-", str(corpus), str(hex_file)], input=before + self.script(),
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(hex_file.read_text(), "(not read: RuntimeError: the central directory cannot be read)\n")
+
 
 class ReviewJob(unittest.TestCase):
     """review.yml's review job: its own small steps, and the scripts it runs (review-gather, review-prompt), run with
@@ -2545,6 +2761,7 @@ class ReviewJob(unittest.TestCase):
                      "gone.txt"]
             run = self.gather(root, (
                 f'case "$*" in\n'
+                f'  *"pulls/8 --jq .changed_files"*) echo {len(files)} ;;\n'
                 f'  "pr view"*) echo "{{}}" ;;\n'
                 f'  *"/files"*) printf "%s\\n" {" ".join(shlex.quote(f) for f in files)} ;;\n'
                 '  "pr diff"*) echo diff ;;\n'
@@ -2622,12 +2839,15 @@ class ReviewJob(unittest.TestCase):
         self.assertEqual(output["comment"], "Thanks.\n")
 
     def test_a_change_without_a_held_field_holds_nothing(self):
-        # Nothing reads a change's verdicts: no output carries them.
-        run, comment, verdicts, held, output, _ = self.result(
-            {"comment": "Thanks.\n", "verdicts": {str(n): "pass" for n in range(1, 6)}}, kind="change")
+        # A change's verdicts and choices reach the check run review through the output change alone, one line of
+        # JSON; a list of choices the review did not give is kept as a text that review-check cannot read.
+        verdicts = {str(n): "pass" for n in range(1, 6)}
+        run, comment, got, held, output, _ = self.result({"comment": "Thanks.\n", "verdicts": verdicts}, kind="change")
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual((output, held, self.summary, self.issue_draft, verdicts),
-                         ({"comment": "Thanks.\n"}, "<!-- held finding -->\n\n", None, None, None))
+        self.assertEqual((output, held, self.summary, self.issue_draft, got),
+                         ({"comment": "Thanks.\n", "change": json.dumps({"verdicts": verdicts, "choices": "not read"},
+                                                                        separators=(",", ":"))},
+                          "<!-- held finding -->\n\n", None, None, None))
 
     @staticmethod
     def outputs(text):
@@ -2769,7 +2989,8 @@ class ReviewJob(unittest.TestCase):
         self.assertTrue(out["prompt"].startswith("Read review-change.md at the root of this checkout"))
         self.assertIn("pull request #8,", out["prompt"])
         schema = self.schema(out["arguments"])
-        self.assertEqual(schema["required"], ["comment", "verdicts"])
+        self.assertEqual(schema["required"], ["comment", "verdicts", "choices"])
+        self.assertEqual(schema["properties"]["choices"]["items"]["required"], ["check", "choice", "reserved", "basis"])
         self.assertEqual(schema["properties"]["verdicts"]["required"], ["1", "2", "3", "4", "5"])
         self.assertNotIn("held", schema["properties"])
         self.assertNotIn("--resume", out["arguments"])
@@ -2787,7 +3008,15 @@ class ReviewJob(unittest.TestCase):
         schema = self.schema(out["arguments"])
         self.assertEqual((schema["required"], schema["properties"]["verdicts"]["required"]),
                          (["comment", "held", "verdicts", "reasons"], check_ids("review.md")))
+        self.assertNotIn("change", schema["properties"])
         self.assertNotIn("--resume", out["arguments"])
+        # An enrollment that changes files outside projects/<name>/ also gives review-change.md's verdicts and choices.
+        code, out = self.prompt(KIND="enrollment", PR="8", NAME="zlib", OUTSIDE="2")
+        self.assertEqual(code, 0)
+        self.assertIn("also changes 2 files outside projects/zlib/", out["prompt"])
+        schema = self.schema(out["arguments"])
+        self.assertEqual((schema["required"][-1], schema["properties"]["change"]["required"]),
+                         ("change", ["verdicts", "choices"]))
         for code, out in (self.prompt(KIND="issue", ISSUE="45"), self.prompt(KIND="change", PR="8")):
             self.assertTrue(out["prompt"].endswith(" Give the result as the structured output."))
 
@@ -2852,9 +3081,10 @@ class ReviewJob(unittest.TestCase):
              "reasons": {"F7": "Fix X.\nIn fuzz/x.c."}})
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(comment, "Thanks.\n\n1. Fix X.\n")
-        # The verdicts and the reasons, each one line of JSON, for the comment job.
+        # The verdicts and the reasons, each one line of JSON, for the comment job; and no change, since an enrollment
+        # that changes only its project's files gives none.
         self.assertEqual(output, {"comment": "Thanks.\n\n1. Fix X.\n", "verdicts": '{"F2":"pass","F7":"fail"}',
-                                  "reasons": '{"F7":"Fix X.\\nIn fuzz/x.c."}'})
+                                  "reasons": '{"F7":"Fix X.\\nIn fuzz/x.c."}', "change": "null"})
         self.assertEqual(last, f"session=09227178-7bbf-4e5f-86db-8736e530ef01 head={'1' * 40}\n")
 
     def test_a_held_finding_stays_out_of_the_draft_and_its_session_is_not_kept(self):
@@ -2865,7 +3095,8 @@ class ReviewJob(unittest.TestCase):
         self.assertNotIn("SECRETBUG", comment + verdicts + json.dumps(output) + run.stdout + run.stderr)
         self.assertEqual(held, "<!-- held finding -->\n" + ReviewHeld.HELD + "\n")
         self.assertEqual(output, {"comment": "Thanks.\n\nA finding was sent for private review.\n",
-                                  "verdicts": '{"F2":"pass","F7":"pass"}', "reasons": "{}", "held": "yes"})
+                                  "verdicts": '{"F2":"pass","F7":"pass"}', "reasons": "{}", "change": "null",
+                                  "held": "yes"})
         self.assertIsNone(last)
 
     def test_each_output_the_comment_job_reads_fits_one_environment_variable(self):
@@ -2934,7 +3165,7 @@ class ReviewJob(unittest.TestCase):
         self.assertEqual((comment, verdicts), ("Second.\n", '{"F2":"pass"}'))
         self.assertEqual(last, f"session=09227178-7bbf-4e5f-86db-8736e530ef02 head={'1' * 40}\n")
         # The outputs are the review's alone: no step writes a count of the attempts.
-        self.assertEqual(set(output), {"comment", "verdicts", "reasons"})
+        self.assertEqual(set(output), {"comment", "verdicts", "reasons", "change"})
 
     # The cost collector's URL: bootstrap/'s stack output spendCollectorTailnetUrl in agent-infra, read with `pulumi
     # stack output --stack prod` after the apply of 2026-10-31 that made the Service svc:spend (INFRA-832 S1a): http://
@@ -3208,6 +3439,49 @@ class SessionCache(unittest.TestCase):
         landed = [str(pathlib.PurePosixPath(take["with"]["path"]) / path.relative_to(root)) for path in kept]
         self.assertEqual(landed, save["with"]["path"].split("\n"))
 
+    def test_the_session_job_saves_a_kept_session_whatever_the_review_jobs_result(self):
+        """The session job runs when the review job kept a session (its output session), whether the review job then
+        succeeded or failed, and not when it kept none: a step that fails after the upload loses no session."""
+        for kind in ("enrollment", "change"):
+            for result in ("success", "failure"):
+                for session, runs in (("4242", True), ("", False)):
+                    with self.subTest(kind=kind, review=result, session=session):
+                        review = {"comment": "Thanks.", "held_object": "", "session": session, "kind": kind}
+                        got, _ = run_graph(dict(ITEMS[kind], trust="writer"), results={"review": result},
+                                           outputs={"review": review})
+                        self.assertEqual(got["review"], result)
+                        self.assertEqual(got["session"] != "skipped", runs, got)
+
+    # The inputs of the pinned actions/cache/save and actions/cache/restore (v6.1.0) that have a default, and that
+    # default (their action.yml). GitHub evaluates an input's expressions before the action reads it, and the action
+    # reads it with its white space trimmed; an input set to its default changes nothing.
+    CACHE_DEFAULTS = {"enableCrossOsArchive": "false", "fail-on-cache-miss": "false", "lookup-only": "false"}
+
+    def test_the_save_and_each_restore_take_the_same_paths_and_no_other_input_but_their_keys(self):
+        """actions/cache finds an entry only under the version that its inputs make (the paths, and
+        enableCrossOsArchive with the compression). A restore's lookup-only: true restores nothing, and its
+        fail-on-cache-miss: true fails the gather job before any session was saved. So, with each input set to its
+        default left out, the save takes its paths and its key alone, as the deleted test held, and each restore takes
+        the same paths, its key and its restore-keys alone. An input added to or dropped from any of the three fails
+        here, also one added to all three; so does the save's upload-chunk-size, which changes only how it uploads.
+        An input whose expression reads a context is kept: this test cannot tell its value."""
+        def default(name, value):
+            text = as_text(value)
+            return "${{" not in re.sub(r"\$\{\{\s*(true|false)\s*\}\}", "", text) and \
+                interpolated(text, {}).strip().lower() == self.CACHE_DEFAULTS.get(name)
+
+        def inputs(given):
+            return {k: v for k, v in given.items() if not default(k, v)}
+
+        saved = inputs(step("session", "Keep it for the next push's review")["with"])
+        self.assertEqual(sorted(saved), ["key", "path"])
+        for name in ("Restore the last review's session and the head it reviewed",
+                     "Restore the last change review's session"):
+            with self.subTest(restore=name):
+                restored = inputs(step("gather", name)["with"])
+                self.assertEqual(sorted(restored), ["key", "path", "restore-keys"])
+                self.assertEqual(restored["path"], saved["path"])
+
     def test_the_collector_collects_the_session_job(self):
         """When the review job kept a session, the check review jobs asks for the session job: it fails when that job
         failed, and passes when it passed."""
@@ -3399,7 +3673,8 @@ else:
             root = pathlib.Path(directory)
             (root / "bin").mkdir()
             repo = "repos/theorem-labs/oss-verify"
-            state = {"ahead": list(ahead), f"{repo}/issues/34/comments": list(comments)}
+            state = {"ahead": list(ahead), f"{repo}/issues/34/comments": list(comments),
+                     f"{repo}/pulls/34": {"changed_files": 0}}
             (root / "state.json").write_text(json.dumps(state))
             (root / "bin" / "gh").write_text(
                 self.GATHER_GH.replace("@@PYTHON@@", sys.executable).replace("@@ROOT@@", repr(str(root))))
@@ -3490,6 +3765,15 @@ else:
         self.assertEqual((output, since, whole), ("", None, "the whole diff against the base\n"))
 
 
+def main_only_on_pull_request(path, job, holds):
+    """What (m) of .github/scripts/workflow-credentials says of `job` of the pull_request workflow `path` that can get a
+    credential with `holds` and declares no environment."""
+    where = f"{path}: the job {job} can get a credential ({holds})"
+    return [f"{where} and declares no environment, so a run of any branch gets it: it must declare one of comment, "
+            "enroll-review, required-checks, review-screen, whose one deployment branch is main",
+            f"{where} and its workflow starts on pull_request, where it would run beside a pull request's code"]
+
+
 @functools.cache
 def workflow_credentials():
     """.github/scripts/workflow-credentials of this tree, as a module: the check that tests.yaml's job suite runs."""
@@ -3523,15 +3807,16 @@ class Owners(unittest.TestCase):
         *((pattern, True) for pattern in ("**/AGENTS.md", "**/CLAUDE.md", "**/SKILL.md", "skills/")),
         # What runs with a credential, and what changes what a workflow runs (the top of CODEOWNERS). /.github/ owns
         # every workflow and each file added there later; the lines with no owner right after it take back only files
-        # that owned workflows run in jobs with read permissions alone. src/ has no owner, by Sami's choice
-        # (dispatch://OSSV-276/ask/6c92b099-08f4-4177-aa5a-6a3fc6292878); .github/scripts/steering.py keeps it a
-        # steering file, and tests/test_token_jobs.py keeps it out of every job that holds a token.
+        # that owned workflows run in jobs with read permissions alone. src/ has no owner, on purpose;
+        # .github/scripts/steering.py keeps it a steering file, and tests/test_token_jobs.py keeps it out of every job
+        # that holds a token. app/sentences.yaml, the texts of OSS Verify's GitHub Apps, has the same owners as
+        # review.md.
         ("/.github/", True), ("/.github/actionlint.yaml", False), ("/.github/scripts/frame-pointers/", False),
         *((pattern, True) for pattern in (
             "/infra/", "/seeds/", "/docs/seeded-projects.tsv", ".claude/", "CLAUDE*.md", "AGENTS*.md", "/.mcp.json",
             "/*.py", "/pytest.ini", "/.pytest.ini", "/pyproject.toml", "/uv.lock", "/.python-version", "/setup.cfg",
-            "/tox.ini", "/review.md", "/review-change.md", "/review-issue.md", "/.claude/skills/write-to-maintainer/",
-            "/.github/CODEOWNERS")))
+            "/tox.ini", "/review.md", "/app/sentences.yaml", "/review-change.md", "/review-issue.md",
+            "/.claude/skills/write-to-maintainer/", "/.github/CODEOWNERS")))
     # The files that a job of a workflow with a credential names but that have no owner, each with why that is safe:
     # none today. unowned_reads reports an entry that no such workflow names.
     NOT_OWNED = {}
@@ -3771,8 +4056,12 @@ class Owners(unittest.TestCase):
         # The workflows with a credential today: the check reads them, so it can fail.
         self.assertEqual(sorted(reads), [f".github/workflows/{name}" for name in (
             "codeql-actions.yml", "codeql-c-cpp.yml", "codeql-python.yml", "codeql.yml",
-            "enroll-dispatch.yml", "held-runs.yml", "review.yml", "toolchain-images-publish.yaml")])
+            "enroll-dispatch.yml", "held-runs.yml", "required-checks.yml", "review.yml",
+            "toolchain-images-publish.yaml")])
         self.assertIn(".github/scripts/review-gather", reads[".github/workflows/review.yml"])
+        # The poster's post job reads the script that its read job ran, through its outputs: both owned.
+        self.assertIn(".github/scripts/required-check", reads[".github/workflows/required-checks.yml"])
+        self.assertIn(".github/scripts/artifact.py", reads[".github/workflows/required-checks.yml"])
         self.assertIn(".github/scripts/review-neutralize", reads[".github/workflows/review.yml"])
         self.assertIn(".github/workflows/codeql.yml", reads[".github/workflows/codeql-python.yml"])
         self.assertIn(".github/codeql/codeql-config.yml", reads[".github/workflows/codeql-python.yml"])
@@ -3931,9 +4220,10 @@ class WorkflowCredentials(unittest.TestCase):
     UNOWN_TOOLCHAIN = (CODEOWNERS, LAST_UNOWNED, LAST_UNOWNED + "/.github/workflows/toolchain-images.yaml\n")
     # triage.yaml's one step.
     STEP = "    steps:\n      - run: echo"
-    # What a read of a secret in triage.yaml, with no owner, fails: the owners' check, then (r).
+    # What a read of a secret in triage.yaml, with no owner, fails: the owners' check, then (r), then (m).
     SECRET_READ = [".github/workflows/triage.yaml: the job triage holds a read of a secret, but .github/CODEOWNERS "
-                   "gives .github/workflows/triage.yaml no owner", "triage.yaml: it reads a secret"]
+                   "gives .github/workflows/triage.yaml no owner", "triage.yaml: it reads a secret",
+                   *main_only_on_pull_request(".github/workflows/triage.yaml", "triage", "a read of a secret")]
     # What a file that GitHub and PyYAML could read differently fails.
     DIFFERENTLY = ", which GitHub and this check could read differently"
 
@@ -4000,7 +4290,8 @@ class WorkflowCredentials(unittest.TestCase):
             [UNOWN_TRIAGE, (TRIAGE, JOB, "    timeout-minutes: 2\n    permissions: {id-token: write}\n")],
             [".github/workflows/triage.yaml: the job triage holds id-token: write, but .github/CODEOWNERS gives "
              ".github/workflows/triage.yaml no owner", "triage.yaml, the job triage: it has id-token: write",
-             "triage.yaml, the job triage: id-token: write, but its if is not github.event_name == 'push'"]),
+             "triage.yaml, the job triage: id-token: write, but its if is not github.event_name == 'push'",
+             *main_only_on_pull_request(".github/workflows/triage.yaml", "triage", "id-token: write")]),
         "triage.yaml with no owner gets packages: write on push": (
             [UNOWN_TRIAGE, (TRIAGE, IF, PUSH_IF),
              (TRIAGE, JOB, "    timeout-minutes: 2\n    permissions: {packages: write}\n")],
@@ -4059,7 +4350,7 @@ class WorkflowCredentials(unittest.TestCase):
             [UNOWN_TOOLCHAIN, (".github/workflows/toolchain-images.yaml", "\ncache-mode: none\n", "\n")],
             [f".github/workflows/toolchain-images.yaml: the job {job} holds write access to main's Actions cache "
              "(cache-mode: not given), but .github/CODEOWNERS gives .github/workflows/toolchain-images.yaml no owner"
-             for job in ("make", "compare-digests")]),
+             for job in ("rows", "make", "prebuilt", "compare-digests")]),
     }
 
     # How the check ends a package-code problem.
@@ -4271,6 +4562,355 @@ class WorkflowCredentials(unittest.TestCase):
                 code, lines = self.run_on(root)
                 self.assertEqual((code, lines), (1, [f"::error::{workflows} holds no workflow file (*.yml, *.yaml): "
                                                      "nothing was checked."]))
+
+
+# (m) of .github/scripts/workflow-credentials, R10 of dispatch://INFRA-5359/spec: every job that can get a credential
+# declares an environment whose one deployment branch is main, none starts on pull_request, and none checks out a pull
+# request's code. These are pytest's tests (R13), beside the class above.
+CREDENTIAL_FIXTURES = ROOT / "tests" / "fixtures" / "review-check"
+# The jobs that can get a credential on main at 7639d04, each with its environment, read 2026-11-26.
+CREDENTIALED_JOBS = {
+    (".github/workflows/review.yml", "screen", "review-screen"),
+    (".github/workflows/review.yml", "review", "enroll-review"),
+    (".github/workflows/review.yml", "hold", "comment"),
+    (".github/workflows/review.yml", "comment", "comment"),
+    (".github/workflows/review.yml", "triage", "comment"),
+    (".github/workflows/enroll-dispatch.yml", "dispatch", "comment"),
+    (".github/workflows/required-checks.yml", "post", "required-checks"),
+}
+MAIN_ONLY = "comment, enroll-review, required-checks, review-screen"
+NO_ENVIRONMENT = (" and declares no environment, so a run of any branch gets it: it must declare one of "
+                  f"{MAIN_ONLY}, whose one deployment branch is main")
+# What (m) says of a run that can put other code than its run's own commit in the workspace.
+TRIPWIRE = ("a step runs gh pr checkout or git fetch, checkout, switch, worktree, pull or reset, or names "
+            "refs/pull/, which can put other code than its run's own commit in its workspace")
+# A workflow file that the controls add: it starts on push, and its one job, deploy, is what each control changes.
+ADDED = ".github/workflows/added.yml"
+
+
+def added_workflow(job, top="", on="push"):
+    """The text of ADDED: on `on`, with `top` before its jobs, and the job deploy whose keys after runs-on are `job`."""
+    return f"on: {on}\npermissions: {{}}\ncache-mode: none\n{top}jobs:\n  deploy:\n    runs-on: ubuntu-24.04\n{job}"
+
+
+def run_credentials(root):
+    """The script run on the checkout `root` as tests.yaml's job suite runs it: (its exit status, the lines it
+    printed)."""
+    run = subprocess.run([sys.executable, "-I", str(ROOT / ".github" / "scripts" / "workflow-credentials"), str(root)],
+                         capture_output=True, text=True, timeout=120)
+    return run.returncode, run.stdout.splitlines() + run.stderr.splitlines()
+
+
+@pytest.fixture(scope="module")
+def credentials_baseline(tmp_path_factory):
+    """A copy of each file that git tracks under .github/, the only files the script reads, which it passes: the
+    unchanged tree of every control below, made and checked once."""
+    root = tmp_path_factory.mktemp("credentials-baseline")
+    tracked = subprocess.run(["git", "ls-files", "-z", "--", ".github"], cwd=ROOT, capture_output=True, text=True,
+                             check=True)
+    names = [name for name in tracked.stdout.split("\0") if name]
+    assert ".github/CODEOWNERS" in names, "git enumerated no tracked file under .github/ for the copy"
+    for name in names:
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / name, root / name)
+    code, lines = run_credentials(root)
+    assert code == 0, lines
+    return root
+
+
+def credentials_control(baseline, tmp_path, changes):
+    """Run the script on a copy of `baseline` with `changes`, each (path, old, new): the one `old` of the file replaced
+    by `new`, with old None a new file, and with new None the file deleted. Return (its exit status, the lines it
+    printed)."""
+    root = tmp_path / "tree"
+    shutil.copytree(baseline, root)
+    for name, old, new in changes:
+        path = root / name
+        if new is None:
+            assert path.exists(), name
+            path.unlink()
+            continue
+        if old is None:
+            assert not path.exists(), name
+            path.write_text(new)
+            continue
+        text = path.read_text()
+        assert text.count(old) == 1, (name, old)
+        path.write_text(text.replace(old, new, 1))
+    return run_credentials(root)
+
+
+def test_each_credentialed_job_is_listed_with_its_environment():
+    script = workflow_credentials()
+    problems, found = script.main_only(ROOT, script.workflow_files(ROOT))
+    assert problems == []
+    assert len(found) == len(CREDENTIALED_JOBS)
+    assert {(path, name, environment) for path, name, _, environment in found} == CREDENTIALED_JOBS
+    assert {holds for _, _, holds, _ in found} == {"id-token: write"}
+
+
+def test_each_main_only_environment_has_main_as_its_one_branch():
+    """The list in the script is the environments whose deployment-branch policies GitHub gave as main alone, saved by
+    gh api repos/theorem-labs/oss-verify/environments/<name>/deployment-branch-policies on 2026-11-26."""
+    saved = sorted(path.stem for path in (CREDENTIAL_FIXTURES / "environments").glob("*.json"))
+    assert saved == sorted(workflow_credentials().MAIN_ONLY_ENVIRONMENTS)
+    for name in saved:
+        answer = json.loads((CREDENTIAL_FIXTURES / "environments" / f"{name}.json").read_text())
+        assert answer["total_count"] == 1, name
+        assert [(policy["type"], policy["name"]) for policy in answer["branch_policies"]] == [("branch", "main")], name
+
+
+@pytest.mark.parametrize("changes, said", [
+    pytest.param([(ADDED, None, added_workflow("    permissions: {id-token: write}\n    steps:\n      - run: echo\n"))],
+                 [f"{ADDED}: the job deploy can get a credential (id-token: write){NO_ENVIRONMENT}"], id="a new job"),
+    pytest.param([(ADDED, None, added_workflow("    permissions: write-all\n    steps:\n      - run: echo\n"))],
+                 [f"{ADDED}: the job deploy can get a credential (id-token: write){NO_ENVIRONMENT}"], id="write-all"),
+    pytest.param([(".github/workflows/required-checks.yml",
+                   "    environment:\n      name: required-checks\n      deployment: false\n", "")],
+                 [".github/workflows/required-checks.yml: the job post can get a credential (id-token: write)"
+                  f"{NO_ENVIRONMENT}"], id="required-checks.yml's post loses its environment"),
+    pytest.param([(ADDED, None, "on: push\npermissions: {}\njobs:\n  call:\n    permissions: {id-token: write}\n"
+                                "    uses: ./.github/workflows/called.yml\n"),
+                  (".github/workflows/called.yml", None,
+                   "on: workflow_call\ncache-mode: none\njobs:\n  inner:\n    runs-on: ubuntu-24.04\n"
+                   "    steps:\n      - run: echo\n")],
+                 [".github/workflows/called.yml: the job inner, which the job call of .github/workflows/added.yml "
+                  f"calls, can get a credential (id-token: write){NO_ENVIRONMENT}"],
+                 id="a called job takes the calling job's identity token"),
+])
+def test_id_token_without_an_environment_fails(credentials_baseline, tmp_path, changes, said):
+    assert credentials_control(credentials_baseline, tmp_path, changes) == (1, [f"::error::{line}" for line in said])
+
+
+@pytest.mark.parametrize("read", [
+    "      - env: {T: '${{ secrets.TOKEN }}'}\n        run: echo\n",
+    "      - env: {T: \"${{ secrets['TOKEN'] }}\"}\n        run: echo\n",
+    "      - env: {T: '${{ SeCrEtS.TOKEN }}'}\n        run: echo\n",
+    "      - env: {T: '${{ toJSON(SECRETS) }}'}\n        run: echo\n",
+    "      - if: secrets.TOKEN != ''\n        run: echo\n",
+], ids=["dotted", "bracket", "any case", "whole", "an if with no ${{ }}"])
+def test_secrets_context_without_an_environment_fails(credentials_baseline, tmp_path, read):
+    got = credentials_control(credentials_baseline, tmp_path,
+                              [(ADDED, None, added_workflow(f"    permissions: {{}}\n    steps:\n{read}"))])
+    assert got == (1, [f"::error::{ADDED}: the job deploy can get a credential (a read of a secret){NO_ENVIRONMENT}"])
+
+
+def test_a_workflows_env_that_reads_a_secret_reaches_its_jobs(credentials_baseline, tmp_path):
+    got = credentials_control(credentials_baseline, tmp_path, [(ADDED, None, added_workflow(
+        "    permissions: {}\n    steps:\n      - run: echo\n", top="env: {T: '${{ secrets.TOKEN }}'}\n"))])
+    assert got == (1, [f"::error::{ADDED}: the job deploy can get a credential (a read of a secret){NO_ENVIRONMENT}"])
+
+
+@pytest.mark.parametrize("environment", ["production", "${{ inputs.environment }}"])
+def test_an_environment_not_on_the_main_only_list_fails(credentials_baseline, tmp_path, environment):
+    got = credentials_control(credentials_baseline, tmp_path, [(
+        ".github/workflows/required-checks.yml", "      name: required-checks\n", f"      name: {environment}\n")])
+    assert got == (1, [f"::error::.github/workflows/required-checks.yml: the job post can get a credential (id-token: "
+                       f"write) in the environment {environment}, which is not one of the main-only environments "
+                       f"{MAIN_ONLY}"])
+
+
+def test_a_credential_on_pull_request_fails(credentials_baseline, tmp_path):
+    # (r) refuses the environment and the identity token of a pull_request workflow's job too; (m) names the event.
+    got = credentials_control(credentials_baseline, tmp_path, [(
+        ".github/workflows/triage.yaml", "    timeout-minutes: 2\n    permissions: {}\n",
+        "    timeout-minutes: 2\n    environment: comment\n    permissions: {id-token: write}\n")])
+    assert got == (1, [f"::error::{line}" for line in (
+        "triage.yaml, the job triage: it has an environment",
+        "triage.yaml, the job triage: it has id-token: write",
+        "triage.yaml, the job triage: id-token: write, but its if is not github.event_name == 'push'",
+        ".github/workflows/triage.yaml: the job triage can get a credential (id-token: write) and its workflow starts "
+        "on pull_request, where it would run beside a pull request's code")])
+
+
+def test_a_credential_on_pull_request_review_fails(credentials_baseline, tmp_path):
+    # pull_request_review runs the pull request's copy of the workflow too; rule (r) reads pull_request alone.
+    got = credentials_control(credentials_baseline, tmp_path, [(
+        ".github/workflows/review-approvals.yml", "    timeout-minutes: 2\n",
+        "    timeout-minutes: 2\n    environment: comment\n    permissions: {id-token: write}\n")])
+    # (m) refuses the credential, and (n) the two keys that are not in the notification's shape.
+    assert got == (1, ["::error::.github/workflows/review-approvals.yml: the job decided can get a credential "
+                       "(id-token: write) and its workflow starts on pull_request_review, where it would run beside a "
+                       "pull request's code",
+                       "::error::.github/workflows/review-approvals.yml, the job decided holds the key 'environment', "
+                       "which it must not: of a key this check does not read, a defaults, a container, a concurrency "
+                       "or an env could keep its run from ending success, which review.yml acts on. It holds if and "
+                       "runs-on and steps and timeout-minutes alone",
+                       "::error::.github/workflows/review-approvals.yml, the job decided holds the key 'permissions', "
+                       "which it must not: of a key this check does not read, a defaults, a container, a concurrency "
+                       "or an env could keep its run from ending success, which review.yml acts on. It holds if and "
+                       "runs-on and steps and timeout-minutes alone"])
+
+
+@pytest.mark.parametrize("step, said", [
+    ("      - uses: actions/checkout@v6\n        with: {ref: '${{ github.event.workflow_run.head_sha }}'}\n",
+     "checks out ref ${{ github.event.workflow_run.head_sha }}: a job that can get one checks out only its run's own "
+     "commit"),
+    ("      - uses: Actions/Checkout@v6\n"
+     "        with: {repository: '${{ github.event.workflow_run.head_repository.full_name }}'}\n",
+     "checks out repository ${{ github.event.workflow_run.head_repository.full_name }}: a job that can get one checks "
+     "out only its run's own commit"),
+    *((run, TRIPWIRE) for run in (
+        "      - run: gh pr checkout 12\n", "      - run: echo +refs/pull/12/head\n",
+        "      - run: git fetch origin \"$HEAD_SHA\"\n", "      - run: |\n          cd x\n          git checkout FETCH_HEAD\n",
+        "      - run: git switch --detach abc\n", "      - run: git worktree add w abc\n", "      - run: git pull\n",
+        "      - run: git reset --hard abc\n")),
+], ids=["a ref", "a repository", "gh pr checkout", "refs/pull/", "git fetch", "git checkout", "git switch",
+        "git worktree", "git pull", "git reset"])
+def test_running_a_pull_requests_checkout_with_a_credential_fails(credentials_baseline, tmp_path, step, said):
+    job = "    environment: {name: comment, deployment: false}\n    permissions: {id-token: write}\n    steps:\n" + step
+    got = credentials_control(credentials_baseline, tmp_path,
+                              [(ADDED, None, added_workflow(job, on="{workflow_run: {workflows: [Build]}}"))])
+    assert got == (1, [f"::error::{ADDED}: the job deploy can get a credential (id-token: write) and {said}"])
+
+
+def test_a_job_with_a_main_only_environment_and_its_own_checkout_passes(credentials_baseline, tmp_path):
+    # The other side of the controls above: the same job, with its run's own checkout, passes.
+    job = ("    environment: {name: comment, deployment: false}\n    permissions: {id-token: write}\n    steps:\n"
+           "      - uses: actions/checkout@v6\n        with: {persist-credentials: false}\n")
+    code, lines = credentials_control(credentials_baseline, tmp_path,
+                                      [(ADDED, None, added_workflow(job, on="{workflow_run: {workflows: [Build]}}"))])
+    assert code == 0, lines
+    assert f"{ADDED} deploy in comment" in lines[0]
+
+
+# (n) of .github/scripts/workflow-credentials: the workflow whose completion has review.yml post the check run review
+# again with the approvals read then. Without it a check run that a person's approval passed would stay success after
+# that approval was taken back (dispatch://INFRA-5359/ask/605104e3-b85c-4c22-9a54-b254ba0e3c10). A pull_request_review
+# run takes its file from refs/pull/<n>/merge, which holds main's tip, and main's ruleset requires a branch to hold
+# that tip before it merges, so only the pull request itself can take main's copy away.
+NOTIFICATION = ".github/workflows/review-approvals.yml"
+# Its one job's condition and its one step, as main writes them: what each control below changes.
+IF = ("    if: >-\n      github.event.action == 'dismissed'\n"
+      "      || github.event.review.state == 'approved' || github.event.review.state == 'changes_requested'\n")
+STEP = ('      - run: echo "A review of this pull request decided; review.yml posts its check run review again '
+        'when this run completes."\n')
+IF_WORDS = workflow_credentials().NOTIFICATION_IF
+# What a control of the notification makes of one key, as the script parses it: the file on main with that one
+# change, read back.
+def notification_key(old, new, key):
+    script = workflow_credentials()
+    text = (ROOT / NOTIFICATION).read_text()
+    assert text.count(old) == 1, old
+    return script.parse(text.replace(old, new), NOTIFICATION)[key]
+
+
+# The whole on of the file on main, and what every control of it is told.
+ON = "{'pull_request_review': {'types': ['submitted', 'dismissed']}}"
+# The event block of the file on main, and the two jobs mappings that a control makes of it.
+EVENT = "  pull_request_review:\n    types: [submitted, dismissed]\n"
+EXTRA = "jobs:\n  extra: x\n"
+SECOND_JOB = (f"jobs:\n  second:\n{IF}    runs-on: ubuntu-latest\n    timeout-minutes: 2\n"
+              '    steps:\n      - run: echo "two"\n')
+# What every control of the jobs mapping is told.
+# The whole job block of the file on main, which one control replaces with a job that is no mapping.
+JOB_TEXT = (ROOT / NOTIFICATION).read_text()[(ROOT / NOTIFICATION).read_text().index("  decided:\n"):]
+JOBS_TAIL = ("review.yml acts on a run of it that ended success, and GitHub starts no run at all of a file "
+             "whose jobs, or whose job id, it refuses")
+TAIL = ("it answers for a review submitted or dismissed and for nothing else, and review.yml reads a run of it "
+        "on no other event")
+
+
+def test_the_notification_of_a_review_is_there_and_its_run_ends_success():
+    script = workflow_credentials()
+    assert script.notification(ROOT, script.workflow_files(ROOT)) == []
+    workflow = script.load(ROOT, NOTIFICATION)
+    assert workflow["permissions"] == {}
+    assert sorted(script.triggers(workflow)["pull_request_review"]["types"]) == ["dismissed", "submitted"]
+    [(name, job)] = script.jobs(workflow).items()
+    assert (name, job.get("permissions"), job["if"].split()) == ("decided", None, script.NOTIFICATION_IF.split())
+    assert job["timeout-minutes"] == 2 and "needs" not in job and "uses" not in job
+    assert [set(step) for step in job["steps"]] == [{"run"}]
+
+
+@pytest.mark.parametrize("changes, said", [
+    pytest.param([(NOTIFICATION, None, None)],
+                 f"{NOTIFICATION} is not there, but review.yml acts on its completion, a review of a pull request "
+                 "submitted or dismissed, by posting the check run review again with the approvals read then: without "
+                 "it a check run that a person's approval passed would stay success after that approval was taken back",
+                 id="the file is deleted"),
+    pytest.param([(NOTIFICATION, "    types: [submitted, dismissed]\n", "    types: [submitted]\n")],
+                 f"{NOTIFICATION} starts on "
+                 f"{notification_key('    types: [submitted, dismissed]\n', '    types: [submitted]\n', 'on')!r}, "
+                 f"not on {ON}: {TAIL}",
+                 id="it no longer fires on a dismissal"),
+    pytest.param([(NOTIFICATION, "permissions: {}\n", "permissions: {contents: read}\n")],
+                 f"{NOTIFICATION} gives 'permissions' the value {{'contents': 'read'}}, not {{}}",
+                 id="it gains a permission"),
+    pytest.param([(NOTIFICATION, "    timeout-minutes: 2\n",
+                   "    timeout-minutes: 2\n    permissions: {checks: write}\n")],
+                 f"{NOTIFICATION}, the job decided holds the key 'permissions', which it must not: of a key this check "
+                 "does not read, a defaults, a container, a concurrency or an env could keep its run from ending "
+                 "success, which review.yml acts on. It holds if and runs-on and steps and timeout-minutes alone",
+                 id="its job gains a permission"),
+    pytest.param([(NOTIFICATION, "  pull_request_review:\n    types: [submitted, dismissed]\n", "  push:\n")],
+                 f"{NOTIFICATION} starts on "
+                 f"{notification_key(EVENT, '  push:\n', 'on')!r}, not on {ON}: {TAIL}",
+                 id="it no longer starts on a review"),
+    pytest.param([(NOTIFICATION, IF, "    if: false\n")],
+                 f"{NOTIFICATION}, the job decided runs on the condition False, not on {IF_WORDS!r}: a job that "
+                 "skips a dismissed review, or that skips at all, ends its run skipped, and review.yml acts on a run "
+                 "that ended success alone", id="its job can skip"),
+    pytest.param([(NOTIFICATION, IF, IF.replace("github.event.action == 'dismissed'\n", "false\n"))],
+                 f"{NOTIFICATION}, the job decided runs on the condition \"false || github.event.review.state == "
+                 "'approved' || github.event.review.state == 'changes_requested'\", not on "
+                 f"{IF_WORDS!r}: a job that skips a dismissed review, or that skips at all, ends its run skipped, and "
+                 "review.yml acts on a run that ended success alone", id="it stops firing on a dismissal"),
+    pytest.param([(NOTIFICATION, STEP, '      - run: exit 1\n')],
+                 f"{NOTIFICATION}, the job decided, step 1: it holds only run and name, and its run echoes one line "
+                 "of plain words: a step that can fail, that can skip, or that a pull request can steer, ends the "
+                 "run otherwise than success", id="its step can fail"),
+    pytest.param([(NOTIFICATION, STEP, STEP + "      - if: false\n        run: echo \"two\"\n")],
+                 f"{NOTIFICATION}, the job decided, step 2: it holds only run and name, and its run echoes one line "
+                 "of plain words: a step that can fail, that can skip, or that a pull request can steer, ends the "
+                 "run otherwise than success", id="a step that can skip"),
+    pytest.param([(NOTIFICATION, "    timeout-minutes: 2\n", "    timeout-minutes: 360\n")],
+                 f"{NOTIFICATION}, the job decided has the timeout 360, not a whole number of 1 to 10 minutes: a job "
+                 "that hangs holds back the notification of a dismissal", id="its job can hang"),
+    pytest.param([(NOTIFICATION, "jobs:\n", SECOND_JOB)],
+                 f"{NOTIFICATION} declares the jobs "
+                 f"{notification_key('jobs:\n', SECOND_JOB, 'jobs')!r}, but it declares the one job decided, as a "
+                 f"mapping: {JOBS_TAIL}", id="a second job"),
+    pytest.param([(NOTIFICATION, "permissions: {}\n", "permissions: {}\ndefaults: {run: {working-directory: x}}\n")],
+                 f"{NOTIFICATION} holds the key 'defaults', which it must not: of a key this check does not read, a "
+                 "defaults, a container, a concurrency or an env could keep its run from ending success, which "
+                 "review.yml acts on. It holds cache-mode and jobs and name and on and permissions alone",
+                 id="a defaults the steps cannot run in"),
+    pytest.param([(NOTIFICATION, "    runs-on: ubuntu-latest\n",
+                   "    runs-on: ubuntu-latest\n    container: {image: nowhere:1}\n")],
+                 f"{NOTIFICATION}, the job decided holds the key 'container', which it must not: of a key this check "
+                 "does not read, a defaults, a container, a concurrency or an env could keep its run from ending "
+                 "success, which review.yml acts on. It holds if and runs-on and steps and timeout-minutes alone",
+                 id="a container that cannot start"),
+    pytest.param([(NOTIFICATION, "    runs-on: ubuntu-latest\n", "    runs-on: [self-hosted, nowhere]\n")],
+                 f"{NOTIFICATION}, the job decided gives 'runs-on' the value ['self-hosted', 'nowhere'], not "
+                 "'ubuntu-latest'", id="a runner that never comes"),
+    pytest.param([(NOTIFICATION, 'name: "Review approvals"\n', 'name: "Something else"\n')],
+                 f"{NOTIFICATION} gives 'name' the value 'Something else', not 'Review approvals'",
+                 id="another name than the one review.yml waits for"),
+    pytest.param([(NOTIFICATION, "jobs:\n", EXTRA)],
+                 f"{NOTIFICATION} declares the jobs {notification_key('jobs:\n', EXTRA, 'jobs')!r}, but it declares "
+                 f"the one job decided, as a mapping: {JOBS_TAIL}", id="a second entry of jobs that is no mapping"),
+    pytest.param([(NOTIFICATION, "  decided:\n", "  2decided:\n")],
+                 f"{NOTIFICATION} declares the jobs "
+                 f"{notification_key('  decided:\n', '  2decided:\n', 'jobs')!r}, but it declares the one job "
+                 f"decided, as a mapping: {JOBS_TAIL}", id="a job id GitHub refuses"),
+    pytest.param([(NOTIFICATION, JOB_TEXT, "  decided: x\n")],
+                 f"{NOTIFICATION} declares the jobs {{'decided': 'x'}}, but it declares the one job "
+                 f"decided, as a mapping: {JOBS_TAIL}", id="the job is no mapping"),
+    pytest.param([(NOTIFICATION, "  pull_request_review:\n", "  push:\n  pull_request_review:\n")],
+                 f"{NOTIFICATION} starts on "
+                 f"{notification_key('  pull_request_review:\n', '  push:\n  pull_request_review:\n', 'on')!r}, not "
+                 f"on {ON}: {TAIL}", id="a second event"),
+    pytest.param([(NOTIFICATION, "    types: [submitted, dismissed]\n",
+                   "    types: [submitted, dismissed]\n    branches: [main]\n")],
+                 f"{NOTIFICATION} starts on "
+                 f"{notification_key('    types: [submitted, dismissed]\n', '    types: [submitted, dismissed]\n'
+                                     '    branches: [main]\n', 'on')!r}, not on {ON}: {TAIL}",
+                 id="another key under the event"),
+])
+def test_losing_the_notification_of_a_review_fails(credentials_baseline, tmp_path, changes, said):
+    assert credentials_control(credentials_baseline, tmp_path, changes) == (1, [f"::error::{said}"])
 
 
 if __name__ == "__main__":
