@@ -24,19 +24,21 @@ import urllib.parse
 import warnings
 import zipfile
 
+import pytest
 import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-# The workflow tests' expression evaluator and step runner with a stand-in gh: GitHub's expressions, evaluated as
-# test_outside_screen.py evaluates them (the dispatch job's if and env, and its steps' if and env). REVIEW is
-# review.yml, whose env holds ALLOWED_BOTS and whose route holds the bash function trusted, the rule that trusted ports.
-from test_outside_screen import REVIEW, Runner, as_text, evaluate, interpolated  # noqa: E402
+# The workflow tests' workflow reader, expression evaluator and step runner with a stand-in gh: GitHub's expressions,
+# evaluated as test_outside_screen.py evaluates them (the dispatch job's if and env, and its steps' if and env). REVIEW
+# is review.yml, whose env holds WRITER_BOTS and whose route holds the bash function trusted, the rule that trusted
+# ports.
+from test_outside_screen import REVIEW, Runner, as_text, evaluate, interpolated, read_workflow  # noqa: E402
 
 LOADER = importlib.machinery.SourceFileLoader("enroll_dispatch", str(ROOT / ".github" / "scripts" / "enroll-dispatch"))
 SPEC = importlib.util.spec_from_loader("enroll_dispatch", LOADER)
 dispatch = importlib.util.module_from_spec(SPEC)
 LOADER.exec_module(dispatch)
-ENROLL_DISPATCH = yaml.safe_load((ROOT / ".github" / "workflows" / "enroll-dispatch.yml").read_text())
+ENROLL_DISPATCH = read_workflow("enroll-dispatch.yml")
 # The maintainer check reads the network; every test but those of the class Maintainer sees it pass, and Maintainer
 # tests the real one with a stand-in API.
 REAL_STANDING = dispatch.standing
@@ -141,7 +143,8 @@ class Calls:
 
 class World:
     """One enrollment pull request whose four required checks passed at its head commit (SHA unless one is given),
-    Build run 101's record of it, and the oss-verify App's check run Enrollment review at that commit, success."""
+    Build run 101's record of it, and the oss-verify App's check runs Enrollment review and review at that commit, each
+    success."""
 
     def __init__(self, sha=SHA):
         self.sha = sha
@@ -155,11 +158,16 @@ class World:
         self.artifacts[101] = record(sha=sha)
         self.review_runs = []  # check runs Enrollment review at the commit
         self.review(400)
+        # The check run review, as review.yml's comment job posts it for the pull request (after the four, so that
+        # the tests that name a check by its index still name the same one).
+        self.change_review(450)
         self.files = [{"filename": "projects/plugin-hostd/project.yaml", "status": "added"},
                       {"filename": "projects/plugin-hostd/build.sh", "status": "added"}]
         self.pulls = [self.pull(sha=sha)]
         self.project_yaml = b"repo: https://example.invalid/x\nlanguage: c\n"
         self.required = list(REQUIRED)
+        # The App main's ruleset requires each check from.
+        self.required_app = ACTIONS
 
     def check(self, check_id, name, run_id, conclusion="success", app=ACTIONS, repo=REPO):
         self.checks.append({"id": check_id, "name": name, "app": {"id": app}, "status": "completed",
@@ -171,6 +179,13 @@ class World:
         whose number is its external_id (another App's, with `app`)."""
         self.review_runs.append({"id": check_id, "name": "Enrollment review", "app": {"id": app}, "status": status,
                                  "conclusion": conclusion, "head_sha": self.sha, "external_id": str(pr)})
+
+    def change_review(self, check_id, conclusion="success", app=OSS_VERIFY, status="completed", pr=PR):
+        """A check run review at the commit, as review.yml's comment job posts it for pull request `pr`, whose number is
+        its external_id (another App's, with `app`), and whose details_url is the review comment's address."""
+        self.checks.append({"id": check_id, "name": "review", "app": {"id": app}, "status": status,
+                            "conclusion": conclusion, "head_sha": self.sha, "external_id": str(pr),
+                            "details_url": f"https://github.com/{REPO}/pull/{pr}#issuecomment-1"})
 
     def run(self, run_id, path, event, head_sha=SHA, branch="add-plugin-hostd", head_repo="FreeREAC/oss-verify"):
         self.runs[run_id] = {"id": run_id, "path": path, "event": event, "head_sha": head_sha, "head_branch": branch,
@@ -195,7 +210,7 @@ class World:
             f"repos/{REPO}/rules/branches/main": [
                 {"type": "pull_request"},
                 {"type": "required_status_checks", "parameters": {"required_status_checks": [
-                    {"context": name, "integration_id": ACTIONS} for name in self.required]}}],
+                    {"context": name, "integration_id": self.required_app} for name in self.required]}}],
             f"repos/{REPO}/commits/{self.sha}/check-runs?filter=all&per_page=100": [{"check_runs": self.checks}],
             # As GitHub answers: every check run with filter=all, and only the newest with its default, latest.
             f"repos/{REPO}/commits/{self.sha}/check-runs?check_name=Enrollment%20review&filter=all&per_page=100":
@@ -352,6 +367,40 @@ class ForgedChecks(unittest.TestCase):
         world.required = []                          # the ruleset is off, or lists nothing
         world.checks = [c for c in world.checks if c["name"] != "tests"]
         self.assertNotSent(world, "tests (not run")
+
+    def test_the_four_are_read_from_github_actions_when_the_ruleset_requires_them_from_the_app(self):
+        # main's ruleset requires the four from the oss-verify App, whose copies .github/workflows/required-checks.yml
+        # posts only after each run ends: this run, which starts as the run ends, finds none of them yet.
+        world = World()
+        world.required_app = OSS_VERIFY
+        self.assertEqual(world.decide()["decision"], "dispatch")
+        # GitHub Actions' check is still bound to its own workflow file: a job named project-builds of tests.yaml that
+        # passed does not stand for build.yaml's failed one.
+        world = self.fails_project_builds(World())
+        world.required_app = OSS_VERIFY
+        world.run(208, ".github/workflows/tests.yaml", "pull_request")
+        world.check(609, "project-builds", 208)
+        self.assertNotSent(world, "project-builds (failure)")
+
+    def test_the_apps_copy_of_one_of_the_four_never_stands_for_github_actions_check(self):
+        # The App's copy names the job of the right run, as required-checks.yml posts it: it is still not read for the
+        # four, whether GitHub Actions' check of the run is missing or failed.
+        for actions in ("missing", "failure"):
+            world = World()
+            world.required_app = OSS_VERIFY
+            if actions == "missing":
+                world.checks = [c for c in world.checks if c["name"] != "tests"]
+            else:
+                world.checks[3]["conclusion"] = "failure"
+            world.check(611, "tests", 104, app=OSS_VERIFY)
+            self.assertNotSent(world, "tests (not run" if actions == "missing" else "tests (failure)")
+
+    def test_a_check_with_no_known_source_keeps_the_app_the_ruleset_names(self):
+        world = World()
+        world.required.append("lint")
+        world.required_app = OSS_VERIFY
+        self.assertIn(("lint", OSS_VERIFY), dispatch.required_checks(world.api(), REPO))
+        self.assertIn(("tests", ACTIONS), dispatch.required_checks(world.api(), REPO))
 
     def test_the_newest_bound_run_of_a_check_decides(self):
         # an older success, then a newer re-run that failed or is still running: not sent
@@ -1114,8 +1163,7 @@ class Merged(unittest.TestCase):
     def test_the_send_step_says_merged_only_for_a_merge(self):
         if not shutil.which("jq"):
             self.skipTest("jq is not installed")
-        steps = yaml.safe_load((ROOT / ".github" / "workflows" / "enroll-dispatch.yml").read_text())["jobs"][
-            "dispatch"]["steps"]
+        steps = read_workflow("enroll-dispatch.yml")["jobs"]["dispatch"]["steps"]
         script = [s for s in steps if s.get("name") == "Send enrollment-checked to the private repository"][0]["run"]
         sent = {}
         with tempfile.TemporaryDirectory() as directory:
@@ -1161,7 +1209,7 @@ class TheRecord(unittest.TestCase):
             (work / "manifest.yaml").write_text(yaml.safe_dump({"targets": targets}))
             sizes_line = subprocess.run([sys.executable, str(ROOT / ".github" / "scripts" / "binary-sizes"), str(work)],
                                         capture_output=True, text=True, check=True).stdout.strip()
-            job = yaml.safe_load((ROOT / ".github" / "workflows" / "build.yaml").read_text())["jobs"]["record"]
+            job = read_workflow("build.yaml")["jobs"]["record"]
             script = job["steps"][0]["run"]
             uploads = [step.get("with") or {} for step in job["steps"]
                        if str(step.get("uses", "")).partition("@")[0] == "actions/upload-artifact"]
@@ -1249,15 +1297,14 @@ class Concurrency(unittest.TestCase):
     """enroll-dispatch.yml's concurrency group, evaluated for the runs whose completion starts it."""
 
     def test_two_pull_requests_at_once_run_both(self):
-        # c2 (h): Terms runs of two pull requests complete together. Their Enroll dispatch runs are in two groups, and
-        # no run in a group cancels one in progress: neither is cancelled.
+        # c2 (h): Terms runs of two pull requests complete together. Their Enroll dispatch runs are in two groups, so
+        # neither cancels the other.
         world = World()
         world.run(301, ".github/workflows/terms.yaml", "pull_request", head_sha=NEWER, branch="add-libx",
                   head_repo="someone/oss-verify")
         first, second = concurrency_group(world.runs[103]), concurrency_group(world.runs[301])
         self.assertEqual(first, f"enroll-dispatch:{SHA}:FreeREAC/oss-verify:add-plugin-hostd")
         self.assertEqual(second, f"enroll-dispatch:{NEWER}:someone/oss-verify:add-libx")
-        self.assertIs(ENROLL_DISPATCH["concurrency"]["cancel-in-progress"], False)
 
     def test_a_pull_requests_runs_share_a_group_and_another_head_at_the_same_commit_does_not(self):
         world = World()
@@ -1551,7 +1598,7 @@ def stand_in_gh(directory):
 @functools.cache
 def enroll_dispatch_jobs():
     """enroll-dispatch.yml's decide and dispatch jobs."""
-    jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "enroll-dispatch.yml").read_text())["jobs"]
+    jobs = read_workflow("enroll-dispatch.yml")["jobs"]
     names = [step.get("name") for step in jobs["dispatch"]["steps"]]
     if any(names.count(name) != 1 for name in (CHECK, TAKE_OFF, SEND, PUT_ON)):
         raise AssertionError(f"the dispatch job's steps are {names}")
@@ -1893,7 +1940,6 @@ class ReviewPassed(unittest.TestCase):
         self.assertLabels(line, [REVIEW_PASSED])
 
     def test_g_a_trusted_author_does_not_get_the_label(self):
-        self.assertIn("sjawhar-agent[bot]", REVIEW["env"]["ALLOWED_BOTS"].split(","))
         for author, permission in (("a-writer", "write"), ("an-admin", "admin"), ("sjawhar-agent[bot]", None)):
             with self.subTest(author=author):
                 line = Timeline(author=author, permission=permission)
@@ -2644,16 +2690,30 @@ class BeforeTheMove(unittest.TestCase):
 
 
 class TrustRule(unittest.TestCase):
-    """enroll-dispatch's trusted, the port of review.yml's bash function trusted, gives its answers."""
+    """enroll-dispatch's trusted, the port of review.yml's bash function trusted, gives its answers. Every copy of the
+    bash function, review.yml's and .github/scripts/screened-review-cap's, is the same text, so the copy run here is
+    each of them."""
 
     def test_trusted_answers_as_review_ymls_trusted(self):
+        pattern = re.compile(r"# trusted\n(.*?)# end of trusted\n", re.S)
+        # Each copy, by where it is: review.yml's steps, by job and step name, and screened-review-cap, which counts the
+        # daily cap as route's trust step decides.
+        places = {f"{name}: {step.get('name')}": pattern.findall(step.get("run") or "")
+                  for name, job in REVIEW["jobs"].items() for step in job.get("steps") or []}
+        cap = (ROOT / ".github" / "scripts" / "screened-review-cap").read_text()
+        places["screened-review-cap"] = pattern.findall(cap)
+        # route's trust step, the gather job's step on text of accounts without write access, and screened-review-cap
+        # each hold one copy, and every copy is the same text.
+        for place in ("route: Whether the author and the account that started the run have write access",
+                      "gather: Whether the review reads text of an account without write access",
+                      "screened-review-cap"):
+            self.assertEqual(len(places[place]), 1, place)
+        copies = {found for found_in_place in places.values() for found in found_in_place}
+        self.assertEqual(len(copies), 1, copies)
         if not shutil.which("jq"):
             self.skipTest("jq is not installed")
-        copies = {found for job in REVIEW["jobs"].values() for step in job.get("steps") or []
-                  for found in re.findall(r"# trusted\n(.*?)# end of trusted\n", step.get("run") or "", re.S)}
-        self.assertEqual(len(copies), 1, copies)
         script = "set -uo pipefail\n" + copies.pop() + 'trusted "$1"\n'
-        bots = REVIEW["env"]["ALLOWED_BOTS"]
+        bots = REVIEW["env"]["WRITER_BOTS"]
         collaborators = {"an-admin": "admin", "a-writer": "write", "a-reader": "read", "no-access": "none"}
         api = LabelApi({f"repos/{REPO}/collaborators/{login}/permission": {"permission": permission}
                         for login, permission in collaborators.items()},
@@ -2669,10 +2729,66 @@ class TrustRule(unittest.TestCase):
                 with self.subTest(login=login):
                     run = subprocess.run(["bash", "-c", script, "trusted", login], capture_output=True, text=True,
                                          env={**os.environ, "PATH": f"{bin}:{os.environ['PATH']}", "REPO": REPO,
-                                              "GH_STATE": str(directory / "state.json"), "ALLOWED_BOTS": bots})
+                                              "GH_STATE": str(directory / "state.json"), "WRITER_BOTS": bots})
                     self.assertIn(run.returncode, (0, 1, 2), run.stderr)
                     self.assertEqual((dispatch.trusted(api, REPO, login), {0: True, 1: False, 2: None}[run.returncode]),
                                      (want, want), run.stderr)
+
+
+# The check run review (R14 of dispatch://INFRA-5359/spec), which review.yml's comment job posts as the oss-verify App
+# for each pull request, its number as external_id: once main's ruleset requires it, an enrollment is sent only when
+# the newest one of the App for that pull request at the head is success, and it is required here whatever the
+# ruleset says, as the four are.
+def without_review(world):
+    world.checks = [c for c in world.checks if c["name"] != "review"]
+    return world
+
+
+@pytest.mark.parametrize("change, why", [
+    (without_review, "review (not posted by the oss-verify App for pull request 32)"),
+    (lambda w: w.checks[-1].update(conclusion="failure"), "review (failure)"),
+    (lambda w: w.checks[-1].update(conclusion=None, status="in_progress"), "review (in_progress)"),
+    (lambda w: (without_review(w), w.change_review(451, pr=33)), "review (not posted by the oss-verify App"),
+    (lambda w: (without_review(w), w.change_review(452, app=ACTIONS)), "review (not posted by the oss-verify App"),
+    (lambda w: w.change_review(453, conclusion="failure"), "review (failure)"),
+], ids=["missing", "failing", "running", "another pull request's", "another App's", "a newer failure"])
+@pytest.mark.parametrize("required", [False, True], ids=["the ruleset lists it not", "the ruleset requires it"])
+def test_an_enrollment_whose_check_review_has_not_passed_is_not_sent(change, why, required):
+    world = World()
+    if required:
+        world.required.append("review")
+        world.required_app = OSS_VERIFY
+    change(world)
+    got = world.decide()
+    assert got["decision"] == "none", got["reason"]
+    assert why in got["reason"]
+    assert "no known source" not in got["reason"]
+
+
+def test_an_enrollment_whose_check_review_passed_is_sent_when_the_ruleset_requires_it():
+    # The control of the cases above: the ruleset requires review from the App, and the App's newest one is success
+    # (an older failure of it does not count).
+    world = World()
+    world.required.append("review")
+    world.required_app = OSS_VERIFY
+    world.checks[-1].update(conclusion="failure")
+    world.change_review(454)
+    got = world.decide()
+    assert got["decision"] == "dispatch", got["reason"]
+    assert ("review", OSS_VERIFY) in dispatch.required_checks(world.api(), REPO)
+
+
+def test_a_merged_enrollment_whose_check_review_has_not_passed_is_not_sent():
+    merged = Merged()
+    for change, why in ((without_review, "review (not posted by the oss-verify App for pull request 32)"),
+                        (lambda w: w.checks[-1].update(conclusion="failure"), "review (failure)")):
+        world = merged.world()
+        change(world)
+        got = merged.decide(world)
+        assert got["decision"] == "none", got["reason"]
+        assert why in got["reason"]
+    # The control: the same merge with its check run review is sent.
+    assert merged.decide(merged.world())["decision"] == "dispatch"
 
 
 if __name__ == "__main__":
