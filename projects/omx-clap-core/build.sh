@@ -21,7 +21,7 @@ mkdir -p "$WORK/obj"
 objs=()
 for src in src/lv2_locate.c src/preset_file.c; do
   obj="$WORK/obj/$(basename "$src" .c).o"
-  $CC $CFLAGS -std=gnu99 -D_GNU_SOURCE -Isrc -I"$SRC/omx-contract/include" -include fuzz/alloc.h -c "$src" -o "$obj"
+  $CC $CFLAGS -std=gnu99 -D_GNU_SOURCE -Isrc -I"$SRC/omx-contract/include" -I"$SRC/plugin-hostd-protocol/include" -include fuzz/alloc.h -c "$src" -o "$obj"
   objs+=("$obj")
 done
 $AR rcs "$WORK/libomx-clap-readers.a" "${objs[@]}"
@@ -31,6 +31,6 @@ $CC $CFLAGS -std=gnu99 -D_GNU_SOURCE -Isrc -Ifuzz -c fuzz/alloc.c -o "$WORK/allo
 
 # The fuzz targets.
 for h in preset state manifest; do
-  $CC $CFLAGS -std=gnu99 -D_GNU_SOURCE -Isrc -Ifuzz -I"$SRC/omx-contract/include" -c "fuzz/fuzz_$h.c" -o "$WORK/fuzz_$h.o"
+  $CC $CFLAGS -std=gnu99 -D_GNU_SOURCE -Isrc -Ifuzz -I"$SRC/omx-contract/include" -I"$SRC/plugin-hostd-protocol/include" -c "fuzz/fuzz_$h.c" -o "$WORK/fuzz_$h.o"
   $CC $CFLAGS "$WORK/fuzz_$h.o" "$WORK/alloc.o" -o "$OUT/fuzz_$h" $LIB_FUZZING_ENGINE "$WORK/libomx-clap-readers.a" -lm
 done
