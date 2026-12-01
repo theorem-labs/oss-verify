@@ -2463,7 +2463,7 @@ class SinceLastReview(unittest.TestCase):
             gh.write_text("#!/bin/bash\n"
                           f'case "$*" in *"--jq .status"*) echo "{status}" ;;\n'
                           f'  *"repos/o/r/pulls/7 --jq .base.ref"*) {f"echo {base}" if base else "exit 1"} ;;\n'
-                          + "".join(f'  *"repos/o/r/compare/main...{commit} --jq .merge_base_commit.sha"*) '
+                          + "".join(f'  *"repos/o/r/compare/main...{commit}?per_page=1 --jq .merge_base_commit.sha"*) '
                                     f'{f"echo {sha}" if sha else "exit 1"} ;;\n' for commit, sha in merge_bases.items())
                           + '  *) printf "diff --git a/projects/p/f b/projects/p/f\\n+x\\ndiff --git a/o b/o\\n+y\\n" ;;\n'
                           "esac\n")
@@ -3839,7 +3839,7 @@ else:
         self.assertEqual(output, f"session={self.SESSION}\nlast={self.LAST}\n")
         self.assertEqual(since, f"diff from {self.LAST} to {self.HEAD}\n(exit status 0)\n")
         self.assertIn(f"the change review resumes the session {self.SESSION}", run.stdout)
-        paths = [next(x for x in c if x.startswith("repos/")) for c in calls if c[:1] == ["api"]]
+        paths = [next(x for x in c if x.startswith("repos/")).split("?")[0] for c in calls if c[:1] == ["api"]]
         for commit in (self.LAST, self.HEAD):
             self.assertIn(f"repos/theorem-labs/oss-verify/compare/main...{commit}", paths)
 
@@ -3858,6 +3858,10 @@ else:
                 self.assertIn(f"with {self.LAST} and with {self.HEAD} could not be read: the review is fresh",
                               run.stdout)
                 self.assertFalse([c for c in calls if "Accept: application/vnd.github.diff" in c])
+                if base is None:
+                    # No base branch: no merge base is read, and the log says that the base was not read.
+                    self.assertIn("the merge base of the base branch (not read)", run.stdout)
+                    self.assertFalse([c for c in calls if ".merge_base_commit.sha" in c])
 
 
 def main_only_on_pull_request(path, job, holds):

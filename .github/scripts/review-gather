@@ -83,10 +83,12 @@ reviewed_head() {
 # 1 too: the review is then fresh, and never resumes on a diff that can hold the base's changes.
 own_commits() {
   local base before="" after=""
-  base=$(gh api "repos/$REPO/pulls/$PR" --jq .base.ref 2> /dev/null) || base=""
+  base=$(gh api "repos/$REPO/pulls/$PR" --jq '.base.ref // empty' 2> /dev/null) || base=""
   if [[ $base =~ ^[A-Za-z0-9._/-]+$ && $base != *..* ]]; then
-    before=$(gh api "repos/$REPO/compare/$base...$1" --jq .merge_base_commit.sha 2> /dev/null) || before=""
-    after=$(gh api "repos/$REPO/compare/$base...$HEAD_SHA" --jq .merge_base_commit.sha 2> /dev/null) || after=""
+    # merge_base_commit is on every page of a compare: one commit of its list is enough (as take-project reads it).
+    before=$(gh api "repos/$REPO/compare/$base...$1?per_page=1" --jq .merge_base_commit.sha 2> /dev/null) || before=""
+    after=$(gh api "repos/$REPO/compare/$base...$HEAD_SHA?per_page=1" --jq .merge_base_commit.sha 2> /dev/null) \
+      || after=""
   fi
   if ! [[ $before =~ ^[0-9a-f]{40}$ && $after =~ ^[0-9a-f]{40}$ ]]; then
     echo "the merge base of the base branch ${base:-(not read)} with $1 and with $HEAD_SHA could not be read"
