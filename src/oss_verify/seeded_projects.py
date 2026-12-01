@@ -426,8 +426,9 @@ def target_blocks(build, steps):
     blocks, other, release_targets = [], [], set()
     for line in lines:
         words = line.split()
-        # The shell calls a function only at the first word of a command, and it can give it other words than those of
-        # the line when a word holds a character of SHELL. A ; or a ( can start another command on the line.
+        # The table reads a call only as the first word of a line. The shell calls a function at the first word of a
+        # command that is not an assignment or a redirection, and it can give it other words than those of the line
+        # when a word holds a character of SHELL. A ; or a ( can start another command on the line.
         calls = [word for word in WORD.findall(line) if word in CALLS]
         if calls and not words[0].startswith("#") and (calls != words[:1] or any(map(SHELL.search, words))):
             return None
