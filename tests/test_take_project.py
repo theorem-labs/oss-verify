@@ -7,9 +7,11 @@ request and the pull request's commit fetched with git. They cover what the pull
 show: a pull request from a fork, one that is not an enrollment, one that changes more files than one page lists, and
 one whose head moves while the script reads it.
 """
+import itertools
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 
@@ -42,6 +44,14 @@ else
   cat "$STUB_GH/pull.json"
 fi
 """
+# git, first on PATH: it logs the arguments of each call to $STUB_GIT_LOG, each ended by NUL and the call by \1, and
+# runs the real git, $STUB_GIT_REAL.
+STUB_GIT = r"""#!/usr/bin/env bash
+{ printf '%s\0' "$@"; printf '\1'; } >> "$STUB_GIT_LOG"
+exec "$STUB_GIT_REAL" "$@"
+"""
+# The checkouts in which take-project runs (PullRequest).
+CHECKOUTS = ("main", "first parent")
 
 pytestmark = pytest.mark.skipif(shutil.which("jq") is None, reason="take-project needs jq, as on GitHub's runners")
 
@@ -66,24 +76,77 @@ class PullRequest:
     for a parent that changed in review, or another pull request that landed first, and `renamed` a (source,
     destination) that main moves with git mv in the same commit. Either way the API's list is what
     GitHub's is, the three-dot diff from the merge base, with a renamed file under both names, and the API's merge
-    base is git's. The checkout is main alone at depth 1, as actions/checkout makes it, so the pull request's commit
-    and the merge base are there only once take-project fetches them."""
+    base is git's.
 
-    def __init__(self, tmp_path, files, removed=(), parent=None, landed=None, renamed=None, on_main=None):
+    `checkout` is the checkout in which take-project runs:
+      - main: main alone at depth 1, as actions/checkout makes a checkout of one commit. The pull request's commit and
+        the merge base are there only once take-project fetches them.
+      - first parent: the checkout of build.yaml's project-builds job and of validate.yaml. refs/pull/7/merge is
+        GitHub's merge of the pull request's commit into main: main is its first parent, and the pull request's commit
+        its second. actions/checkout fetches it at depth 2 and checks it out, and then the job's step with id: parent
+        checks out its first parent, main. The pull request's commit is there already, as the merge's second parent.
+
+    The repositories are built once per pytest process (each xdist worker is one) for each set of arguments, and each
+    test takes its own copy of them in its tmp_path: building them is about 15 git processes, the larger part of a
+    test's time, and many tests take the same pull request. Main's first commit, which depends only on `on_main`, is
+    built once too, and each pull request's origin starts as a copy of it."""
+
+    # The pull requests built so far, by their arguments: each a PullRequest in its own directory.
+    built = {}
+    # Main's first commit, by `on_main`: the directory of a repository that holds it, and its commit.
+    mains = {}
+    # The directory they are built in; the fixture pull_requests_built_once sets it.
+    root = None
+    # The names of their directories. Never the count of `built`: a build that fails stores nothing, and the next
+    # build would take its name and fail on the directory it left.
+    names = itertools.count()
+
+    def __init__(self, tmp_path, files, removed=(), parent=None, landed=None, renamed=None, on_main=None,
+                 checkout="main"):
+        key = json.dumps([files, list(removed), parent, landed, renamed, on_main, checkout])
+        if key not in self.built:
+            built = object.__new__(PullRequest)
+            built.build(self.root / str(next(self.names)), files, removed, parent, landed, renamed, on_main, checkout)
+            self.built[key] = built
+        built = self.built[key]
         self.tmp = tmp_path
         self.env = isolated_git_env(tmp_path)
-        self.origin = origin = tmp_path / "origin"
-        git("init", "-q", "-b", "main", str(origin), env=self.env)
-        (origin / "projects" / "other").mkdir(parents=True)
-        (origin / "projects" / "other" / "project.yaml").write_text(PROJECT)
-        # More files in main's first commit, before the branch leaves it.
-        for path, text in (on_main or {}).items():
-            (origin / path).parent.mkdir(parents=True, exist_ok=True)
-            (origin / path).write_text(text)
-        git("add", "-A", cwd=origin, env=self.env)
-        git("commit", "-q", "-m", "main", cwd=origin, env=self.env)
-        # Another commit the pull request's head can move to.
-        self.other = git("rev-parse", "main", cwd=origin, env=self.env)
+        self.origin, self.checkout = tmp_path / "origin", tmp_path / "checkout"
+        shutil.copytree(built.origin, self.origin, symlinks=True)
+        shutil.copytree(built.checkout, self.checkout, symlinks=True)
+        # The checkout fetches from this test's origin, not from the one it was copied from. git writes the setting,
+        # as it escapes a path that holds a quote or a backslash.
+        git("config", "remote.origin.url", f"file://{self.origin}", cwd=self.checkout, env=self.env)
+        self.other, self.sha, self.merge_base, self.paths = built.other, built.sha, built.merge_base, list(built.paths)
+
+    def first_commit(self, on_main):
+        """A repository whose main is main's first commit: projects/other/ and the files `on_main`."""
+        key = json.dumps(on_main)
+        if key not in self.mains:
+            directory = self.root / f"main-{next(self.names)}"
+            directory.mkdir()
+            env = isolated_git_env(directory)
+            origin = directory / "origin"
+            git("init", "-q", "-b", "main", str(origin), env=env)
+            (origin / "projects" / "other").mkdir(parents=True)
+            (origin / "projects" / "other" / "project.yaml").write_text(PROJECT)
+            # More files in main's first commit, before the branch leaves it.
+            for path, text in (on_main or {}).items():
+                (origin / path).parent.mkdir(parents=True, exist_ok=True)
+                (origin / path).write_text(text)
+            git("add", "-A", cwd=origin, env=env)
+            git("commit", "-q", "-m", "main", cwd=origin, env=env)
+            self.mains[key] = origin, git("rev-parse", "main", cwd=origin, env=env)
+        return self.mains[key]
+
+    def build(self, directory, files, removed, parent, landed, renamed, on_main, checkout):
+        directory.mkdir()
+        self.tmp = directory
+        self.env = isolated_git_env(directory)
+        self.origin = origin = directory / "origin"
+        # self.other: another commit the pull request's head can move to.
+        first, self.other = self.first_commit(on_main)
+        shutil.copytree(first, origin, symlinks=True)
         git("checkout", "-q", "-b", "pull", cwd=origin, env=self.env)
         if parent:
             self.commit(parent, "parent")
@@ -98,11 +161,27 @@ class PullRequest:
         if parent or landed or renamed:
             self.commit((parent if landed is None else landed) or {}, "landed on main after the branch left it")
         self.merge_base = git("merge-base", "main", "pull", cwd=origin, env=self.env)
-        self.checkout = tmp_path / "checkout"
-        git("clone", "-q", "--single-branch", "--branch", "main", "--depth", "1", f"file://{origin}",
-            str(self.checkout), env=self.env)
-        assert subprocess.run(["git", "cat-file", "-e", self.sha], cwd=self.checkout, env=self.env,
-                              capture_output=True).returncode != 0, "the checkout already has the pull request's commit"
+        self.checkout = directory / "checkout"
+        if checkout == "main":
+            git("clone", "-q", "--single-branch", "--branch", "main", "--depth", "1", f"file://{origin}",
+                str(self.checkout), env=self.env)
+            assert subprocess.run(["git", "cat-file", "-e", self.sha], cwd=self.checkout, env=self.env,
+                                  capture_output=True).returncode != 0, \
+                "the checkout already has the pull request's commit"
+        else:
+            assert checkout == "first parent", checkout
+            main = git("rev-parse", "main", cwd=origin, env=self.env)
+            tree = git("merge-tree", "--write-tree", "main", self.sha, cwd=origin, env=self.env)
+            merge = git("commit-tree", tree, "-p", main, "-p", self.sha, "-m", f"Merge {self.sha} into {main}",
+                        cwd=origin, env=self.env)
+            git("update-ref", "refs/pull/7/merge", merge, cwd=origin, env=self.env)
+            git("init", "-q", str(self.checkout), env=self.env)
+            git("remote", "add", "origin", f"file://{origin}", cwd=self.checkout, env=self.env)
+            git("fetch", "-q", "--no-tags", "--depth=2", "origin", "+refs/pull/7/merge:refs/remotes/pull/7/merge",
+                cwd=self.checkout, env=self.env)
+            git("checkout", "-q", "--detach", "refs/remotes/pull/7/merge", cwd=self.checkout, env=self.env)
+            git("checkout", "-q", "--detach", "HEAD^1", cwd=self.checkout, env=self.env)
+            assert git("rev-parse", "HEAD", cwd=self.checkout, env=self.env) == main, "the checkout is not main"
         if removed or parent or landed or renamed:
             self.paths = git("diff", "--no-renames", "--name-only", "main...pull", cwd=origin, env=self.env).split("\n")
         else:
@@ -122,14 +201,15 @@ class PullRequest:
         started by hand; default: the commit), `api` the head the API gives (default: the commit), and `base` the
         branch the pull request targets; main is the default branch. `api_after` and `base_after` are the head and
         base it gives once the files are listed (default: no change), and `fails_after` makes its later answers fail.
-        Return (exit code, output, outputs, summary)."""
+        Return (exit code, output, outputs, summary). git_calls() then gives the run's calls of git."""
         answers = self.tmp / "gh"
         stubs = self.tmp / "stubs"
         for directory in (answers, stubs):
             shutil.rmtree(directory, ignore_errors=True)
             directory.mkdir()
-        (stubs / "gh").write_text(STUB_GH)
-        (stubs / "gh").chmod(0o755)
+        for name, text in (("gh", STUB_GH), ("git", STUB_GIT)):
+            (stubs / name).write_text(text)
+            (stubs / name).chmod(0o755)
         listed = self.paths if listed is None else listed
         head = {"full_name": head_repository} if head_repository else None
         changed = len(listed) if changed is None else changed
@@ -153,13 +233,31 @@ class PullRequest:
         outputs, summary = self.tmp / "output", self.tmp / "summary"
         outputs.write_text("")
         summary.write_text("")
+        self.git_log = self.tmp / "git-calls"
+        self.git_log.write_text("")
         env = {**self.env, "PATH": f"{stubs}{os.pathsep}{self.env['PATH']}", "STUB_GH": str(answers),
+               "STUB_GIT_LOG": str(self.git_log), "STUB_GIT_REAL": shutil.which("git", path=self.env["PATH"]),
                "GH_TOKEN": "stub-token", "REPO": REPO, "PR": "7", "HEAD_SHA": self.sha if event is None else event,
                "RUNNER_TEMP": str(temp), "GITHUB_OUTPUT": str(outputs), "GITHUB_STEP_SUMMARY": str(summary)}
         done = subprocess.run([str(SCRIPT), "validate"], cwd=self.checkout, env=env, capture_output=True, text=True,
                               check=False)
         values = dict(line.split("=", 1) for line in outputs.read_text().splitlines())
         return done.returncode, done.stdout + done.stderr, values, summary.read_text()
+
+    def git_calls(self):
+        """The arguments of each call of git in the last run."""
+        return [call.split("\0")[:-1] for call in self.git_log.read_text().split("\1")[:-1]]
+
+
+# Session, not module: a worker of pytest-xdist can run this module's tests between other modules' tests, and each
+# return to the module would otherwise build every pull request again.
+@pytest.fixture(scope="session", autouse=True)
+def pull_requests_built_once(tmp_path_factory):
+    """The directory in which PullRequest builds each pull request once."""
+    PullRequest.root = tmp_path_factory.mktemp("pull-requests")
+    yield
+    PullRequest.built.clear()
+    PullRequest.mains.clear()
 
 
 ENROLLMENT = {"projects/demo/project.yaml": PROJECT, "projects/demo/Dockerfile": "FROM x\n",
@@ -182,6 +280,20 @@ WITH_ANOTHER_FILE = {
     "status": {**ENROLLMENT, "STATUS.md": "# Status\n"},
     "seeded": {**ENROLLMENT, "docs/seeded-projects.tsv": "demo\n"},
 }
+# docs/seeded-projects.tsv on main, in the form that src/oss_verify/seeded_projects.py writes: curl is seeded, and
+# sqlpage is not. Main has a port of each.
+SEEDED_TABLE = ("# Written by src/oss_verify/seeded_projects.py; do not edit.\n"
+                "project\tseedable\tbuild\tbuild notes\treason or notes\n"
+                "curl\tyes\treproduces\tall binaries match the release's\tfuzz_a: the release modified this harness\n"
+                "sqlpage\tno\t-\t-\tthe release did not build it\n")
+SEEDED_MAIN = {"docs/seeded-projects.tsv": SEEDED_TABLE, "projects/curl/project.yaml": PROJECT,
+               "projects/curl/build.sh": "#!/bin/bash\n", "projects/sqlpage/project.yaml": PROJECT,
+               "projects/sqlpage/build.sh": "#!/bin/bash\n"}
+NO_TABLE = {path: text for path, text in SEEDED_MAIN.items() if path != "docs/seeded-projects.tsv"}
+# A change to the build.sh of a port.
+CHANGED_BUILD = "#!/bin/bash\nmake\n"
+SEEDED_REFUSED = ("A maintainer of this repository carries such a change on a branch of this repository, where the "
+                  "tests check runs the test of the table.")
 # Branches whose three-dot list names a project that merging does not change, built from real commits. Each is
 # (files, removed, parent, landed) for PullRequest, and the one project merging changes.
 GIT = {"projects/git/project.yaml": PROJECT, "projects/git/Dockerfile": "FROM x\n",
@@ -213,15 +325,18 @@ LISTED_BUT_NOT_MERGED = {
 }
 
 
+@pytest.mark.parametrize("checkout", CHECKOUTS)
 @pytest.mark.parametrize("head", [REPO, "someone/oss-verify"])
-def test_an_enrollment_is_taken(tmp_path, head):
-    pull = PullRequest(tmp_path, ENROLLMENT)
+def test_an_enrollment_is_taken(tmp_path, head, checkout):
+    pull = PullRequest(tmp_path, ENROLLMENT, checkout=checkout)
     code, log, values, _ = pull.run(head)
     assert code == 0, log
     assert values["name"] == "demo"
     assert values["same_repository"] == ("true" if head == REPO else "false")
     for path, text in ENROLLMENT.items():
         assert (pull.checkout / path).read_text() == text
+    # take-project fetched the pull request's commit once: the git stand-in logs each call.
+    assert len([call for call in pull.git_calls() if "fetch" in call]) == 1, pull.git_calls()
     # The token authorized the fetch alone: no git configuration keeps it.
     found = subprocess.run(["git", "config", "--show-origin", "--get-regexp", "extraheader"], cwd=pull.checkout,
                            env=pull.env, capture_output=True, text=True, check=False)
@@ -251,11 +366,12 @@ def test_a_fork_that_changes_two_projects_and_nothing_else_fails(tmp_path, head)
     assert not (pull.checkout / "projects" / "demo").exists()
 
 
+@pytest.mark.parametrize("checkout", CHECKOUTS)
 @pytest.mark.parametrize("head", ["someone/oss-verify", ""])
 @pytest.mark.parametrize("change", OUTSIDE_PROJECTS)
-def test_a_fork_that_changes_no_file_under_projects_is_not_an_enrollment(tmp_path, head, change):
+def test_a_fork_that_changes_no_file_under_projects_is_not_an_enrollment(tmp_path, head, change, checkout):
     # tests.yaml runs this repository's tests on it, and review.yml gives it a change review.
-    pull = PullRequest(tmp_path, NOT_A_PROJECT[change])
+    pull = PullRequest(tmp_path, NOT_A_PROJECT[change], checkout=checkout)
     code, log, values, summary = pull.run(head)
     assert code == 0, log
     assert values.get("name", "") == ""
@@ -266,9 +382,12 @@ def test_a_fork_that_changes_no_file_under_projects_is_not_an_enrollment(tmp_pat
     assert expected in summary
     # Its paths are not refused as outside a project.
     assert "outside projects/<name>/" not in log
-    # Nothing of the fork is fetched.
-    assert subprocess.run(["git", "cat-file", "-e", pull.sha], cwd=pull.checkout, env=pull.env,
-                          capture_output=True).returncode != 0
+    # Nothing of the fork is fetched: take-project runs no git fetch. In the checkout of main alone, the fork's commit
+    # is not there either. In the first parent's checkout, actions/checkout put it there as the merge's second parent.
+    assert [call for call in pull.git_calls() if "fetch" in call] == [], pull.git_calls()
+    if checkout == "main":
+        assert subprocess.run(["git", "cat-file", "-e", pull.sha], cwd=pull.checkout, env=pull.env,
+                              capture_output=True).returncode != 0
 
 
 @pytest.mark.parametrize("head", ["someone/oss-verify", ""])
@@ -329,6 +448,44 @@ def test_a_fork_that_changes_one_project_and_other_files_fails(tmp_path, head, c
     assert f"outside projects/<name>/: {next(path for path in files if path not in ENROLLMENT)}" in log
 
 
+@pytest.mark.parametrize("head", ["someone/oss-verify", ""])
+@pytest.mark.parametrize("removed", [(), ("projects/curl",)], ids=["changes the port", "removes the port"])
+def test_a_fork_that_changes_the_port_of_a_seeded_project_fails(tmp_path, head, removed):
+    # docs/seeded-projects.tsv depends on the port of curl. A fork can change no file outside projects/curl/, and the
+    # tests check runs no test on it, so a maintainer carries the change on a branch of this repository.
+    pull = PullRequest(tmp_path, {} if removed else {"projects/curl/build.sh": CHANGED_BUILD}, removed=removed,
+                       on_main=SEEDED_MAIN)
+    code, log, values, summary = pull.run(head)
+    assert code == 1, log
+    assert values.get("name", "") == ""
+    assert ("::error::projects/curl/ is the port of a project that we seeded: docs/seeded-projects.tsv marks it "
+            "seeded.") in log
+    assert SEEDED_REFUSED in log
+    assert "nothing to validate" not in log + summary
+    assert (pull.checkout / "projects" / "curl" / "build.sh").read_text() == "#!/bin/bash\n"
+
+
+@pytest.mark.parametrize("head", ["someone/oss-verify", ""])
+@pytest.mark.parametrize("name, on_main", [("sqlpage", SEEDED_MAIN), ("curl", NO_TABLE)],
+                         ids=["a project that the table does not mark seeded", "a project with no table on main"])
+def test_a_fork_that_changes_the_port_of_a_project_that_is_not_seeded_is_taken(tmp_path, head, name, on_main):
+    pull = PullRequest(tmp_path, {f"projects/{name}/build.sh": CHANGED_BUILD}, on_main=on_main)
+    code, log, values, _ = pull.run(head)
+    assert code == 0, log
+    assert values["name"] == name
+    assert (pull.checkout / "projects" / name / "build.sh").read_text() == CHANGED_BUILD
+
+
+def test_a_branch_of_this_repository_that_changes_the_port_of_a_seeded_project_takes_it(tmp_path):
+    # The tests check runs Committed on the branch, so the branch carries the change to the port.
+    pull = PullRequest(tmp_path, {"projects/curl/build.sh": CHANGED_BUILD}, on_main=SEEDED_MAIN)
+    code, log, values, _ = pull.run(REPO)
+    assert code == 0, log
+    assert values["name"] == "curl"
+    assert SEEDED_REFUSED not in log
+    assert (pull.checkout / "projects" / "curl" / "build.sh").read_text() == CHANGED_BUILD
+
+
 @pytest.mark.parametrize("head", [REPO, "someone/oss-verify"])
 @pytest.mark.parametrize("files", [{**ENROLLMENT, "projects/demo/sub/notes.txt": "notes\n"},
                                    {"projects/demo/sub/notes.txt": "notes\n"}], ids=["with the project", "alone"])
@@ -345,11 +502,15 @@ def test_a_file_in_a_subdirectory_of_the_project_fails(tmp_path, head, files):
         assert "outside projects/<name>/: projects/demo/sub/notes.txt" in log
 
 
-@pytest.mark.parametrize("case", list(LISTED_BUT_NOT_MERGED))
-def test_a_branch_of_this_repository_whose_merge_changes_one_project_takes_it(tmp_path, case):
+# Every case in the checkout of main alone, and two in the first parent's: a stacked branch whose parent landed, and a
+# branch that removes one project and adds another.
+@pytest.mark.parametrize("case, checkout", [(case, "main") for case in LISTED_BUT_NOT_MERGED]
+                         + [(case, "first parent") for case in ("stacked on a squash-merged parent",
+                                                                "a removed project and a new one")])
+def test_a_branch_of_this_repository_whose_merge_changes_one_project_takes_it(tmp_path, case, checkout):
     # GitHub lists the three-dot diff, which names two projects; merging changes one, and that one is taken.
     files, removed, parent, landed, name = LISTED_BUT_NOT_MERGED[case]
-    pull = PullRequest(tmp_path, files, removed=removed, parent=parent, landed=landed)
+    pull = PullRequest(tmp_path, files, removed=removed, parent=parent, landed=landed, checkout=checkout)
     assert len({path.split("/")[1] for path in pull.paths}) == 2, pull.paths
     code, log, values, summary = pull.run(REPO)
     assert code == 0, log
@@ -359,6 +520,21 @@ def test_a_branch_of_this_repository_whose_merge_changes_one_project_takes_it(tm
             assert (pull.checkout / path).read_text() == text
     assert "This pull request lists 1 project that merging removes or leaves as on the base branch: not counted." in summary
     assert "Not an enrollment" not in log + summary
+
+
+@pytest.mark.parametrize("files, removed", [
+    (ENROLLMENT, ()), ({**ENROLLMENT, "tools/notes.txt": "a maintainer's change\n"}, ()),
+    (ENROLLMENT, ("projects/other",))],
+    ids=["the project alone", "with a file outside projects/", "removing another project"])
+def test_outside_counts_each_path_the_merge_changes_but_the_taken_projects_files(tmp_path, files, removed):
+    """review.yml judges these files by review-change.md: another project's files, a removed one's too, are outside
+    the taken project, though the build counts no project but the one it takes."""
+    pull = PullRequest(tmp_path, files, removed=removed)
+    code, log, values, _ = pull.run(REPO)
+    assert code == 0, log
+    want = [path for path in pull.paths if not re.fullmatch(r"projects/demo/[^/]+", path)]
+    assert (values["name"], values["outside"]) == ("demo", str(len(want))), pull.paths
+    assert values["outside"] != "0" or not want
 
 
 @pytest.mark.parametrize("head", ["someone/oss-verify", ""])
@@ -519,8 +695,7 @@ def test_a_pull_request_into_another_branch_fails(tmp_path, head, change):
 
 
 def test_a_pull_request_whose_base_changes_to_main_is_taken(tmp_path):
-    # After a change of base, the next run (a push, or closing and reopening) against main takes the project as for any
-    # enrollment.
+    # After a change of base, the next run (a push) against main takes the project as for any enrollment.
     pull = PullRequest(tmp_path, ENROLLMENT)
     code, log, _, _ = pull.run("someone/oss-verify", base="licence/driver-mit-or-apache")
     assert code == 1, log
