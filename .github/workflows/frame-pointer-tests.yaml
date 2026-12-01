@@ -1,0 +1,133 @@
+# Copyright 2026 Theorem Labs, PBC
+# SPDX-License-Identifier: Apache-2.0
+name: "Frame-pointer tests"
+# frame-pointer-tests runs the classes FramePointersC and FramePointersRust of tests/test_builder.py (-k FramePointers).
+# Its one job, docker-tests, makes the C and C++ frame-pointer image and the Rust one from their base rows of
+# infra/toolchains.tsv, as make of toolchain-images.yaml does (crane mutate, in a registry on the runner). These tests
+# build tests/fixtures/example and tests/fixtures/rust-example on the base images and on the new images. They fail
+# unless each build on a new image has the flags. They fail if a build on a base image has them, with
+# OFT_FRAME_POINTERS not set or set to the empty value. They fail unless compile fails on a base image with
+# OFT_FRAME_POINTERS=0. docker-tests also fails if a test is skipped.
+#
+# toolchain-images.yaml (Toolchain images) calls this file (workflow_call) as its job docker-tests, beside make. The job
+# keeps the digest of each image that it tested in the artifact fp-tested-digest. toolchain-images.yaml's job
+# compare-digests fails unless each is the digest that make made in that run (make's artifact fp-digest-<base row>).
+# Publish (toolchain-images-publish.yaml) acts only when that whole run passed, these jobs too. The file has no
+# trigger of its own: for any other change, the job docker of tests.yaml runs these tests, on the images that it makes
+# from the same base rows with the same crane mutate, with every other Docker test.
+#
+# The job runs code of the pull request: the builder (infra/base-builder), the tests and the fixtures. It has
+# contents: read and no secret, and no job of this file has a write permission. When Toolchain images calls it, GitHub
+# gives it no secret unless the caller passes one, which docker-tests of toolchain-images.yaml does not, and a token
+# with the caller job's permissions (contents: read) or fewer
+# (https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations).
+#
+# The tests run in one pytest process, not one for each core (pytest-xdist). Each of the two classes builds its own two
+# project images, so they can run on two workers, as the job docker of tests.yaml runs them with the other Docker tests.
+
+on:
+  workflow_call:
+
+permissions: {}
+
+# No job reads or writes the Actions cache: a run on push to main could otherwise save in main's cache, which review.yml
+# restores for a review. The job says it too, as toolchain-images.yaml calls it.
+cache-mode: none
+
+env:
+  # The same values as toolchain-images.yaml's (tests/test_trigger_move.py compares them with publish's): a caller's env
+  # does not reach a called workflow.
+  # go-containerregistry's crane, pinned by version and by the SHA-256 of its release archive.
+  CRANE_VERSION: v0.22.1
+  CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+  CRANE_ARCHIVE: go-containerregistry_Linux_x86_64.tar.gz
+
+concurrency:
+  # As in toolchain-images.yaml: a pull request's newer run cancels its older one, and a later push to main never
+  # cancels a push run, whose changes no later run would test (the paths filter compares a push with the commit before
+  # it). github.workflow is the caller's name, Toolchain images, so the group of the called job differs from the
+  # caller's own group: neither cancels the other.
+  group: ${{ github.event_name == 'push' && format('frame-pointer-tests-{0}-push-{1}', github.workflow, github.sha) || format('frame-pointer-tests-{0}-{1}-{2}', github.workflow, github.event_name, github.event.pull_request.number) }}
+  cancel-in-progress: true
+
+jobs:
+  docker-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    cache-mode: none
+    permissions:
+      contents: read
+    services:
+      registry:
+        # docker.io/library/registry:2, pinned by the digest of its image index, as in toolchain-images.yaml.
+        image: registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+        ports:
+          - 5000:5000
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)
+        with:
+          persist-credentials: false
+
+      - name: install crane
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/$CRANE_ARCHIVE" \
+            "https://github.com/google/go-containerregistry/releases/download/$CRANE_VERSION/$CRANE_ARCHIVE"
+          echo "$CRANE_SHA256  $RUNNER_TEMP/$CRANE_ARCHIVE" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/$CRANE_ARCHIVE" -C "$RUNNER_TEMP/bin" crane
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: make the C and C++ image and the Rust image
+        id: made
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/fp-tested-digest"
+          for row in oss-fuzz-theorems-2026.10 oss-fuzz-theorems-2026.10-rust; do
+            base=$(awk -F'\t' -v row="$row" '$1 == row { print $2 }' infra/toolchains.tsv)
+            [[ "$base" =~ ^ghcr\.io/theorem-labs/oss-fuzz-theorems-toolchain(-[a-z]+)?@sha256:[0-9a-f]{64}$ ]] ||
+              { echo "::error::infra/toolchains.tsv has no row $row with a toolchain digest: '$base'"; exit 1; }
+            name=${base%@*}
+            ref=$(crane mutate "$base" --env OFT_FRAME_POINTERS=1 -t "localhost:5000/${name#ghcr.io/}:frame-pointers")
+            [[ "$ref" =~ @sha256:[0-9a-f]{64}$ ]] || { echo "::error::crane gave no digest: '$ref'"; exit 1; }
+            echo "$row: made $ref"
+            # The digest that the tests test, for compare-digests of toolchain-images.yaml.
+            echo "${ref#*@}" > "$RUNNER_TEMP/fp-tested-digest/$row.digest"
+            # The tests skip unless the base image is here, and build a builder FROM each of the two images.
+            docker pull --quiet "$base" > /dev/null
+            docker pull --quiet "$ref" > /dev/null
+            case $row in
+              *-rust) echo "rust=$ref" >> "$GITHUB_OUTPUT" ;;
+              *) echo "c=$ref" >> "$GITHUB_OUTPUT" ;;
+            esac
+          done
+
+      - name: Install PyYAML and pytest
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml python3-pytest
+
+      - name: The FramePointers tests of tests/test_builder.py, on the base images and on the frame-pointer images
+        env:
+          OV_DOCKER_TESTS: "1"
+          OV_FP_TOOLCHAIN_C: ${{ steps.made.outputs.c }}
+          OV_FP_TOOLCHAIN_RUST: ${{ steps.made.outputs.rust }}
+        run: |
+          set -o pipefail
+          python3 -P -m pytest -rs -p no:cacheprovider -c pyproject.toml tests/test_builder.py -k FramePointers \
+            | tee "$RUNNER_TEMP/pytest"
+          # Each test must run and pass: a test that skips (no Docker, no base image, no frame-pointer image named) is
+          # a failure here.
+          if ! grep -qE '[0-9]+ passed' "$RUNNER_TEMP/pytest" || grep -q '^SKIPPED' "$RUNNER_TEMP/pytest"; then
+            echo "::error::A FramePointers test did not run."
+            exit 1
+          fi
+
+      # The digests of the images that the tests passed on, after they passed: compare-digests of toolchain-images.yaml
+      # fails unless each is the digest that make made in this run.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (sha-pinned)
+        with:
+          name: fp-tested-digest
+          path: ${{ runner.temp }}/fp-tested-digest
+          if-no-files-found: error
+          retention-days: 30
+          # A rerun of the job replaces the artifact of its run.
+          overwrite: true
