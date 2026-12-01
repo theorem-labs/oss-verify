@@ -182,10 +182,12 @@ class Rows(unittest.TestCase):
                 ),
             },
         )
+        facts = {}
         self.assertEqual(
-            triage.oss_fuzz_row(gh, "owner/example"),
+            triage.oss_fuzz_row(gh, "owner/example", facts),
             (triage.OK, "in OSS-Fuzz as `example`"),
         )
+        self.assertEqual(facts, {"oss_fuzz": True})
 
     def test_proofs_index(self):
         self.assertEqual(triage.proofs_index_row(FakeGitHub(), "cjson")[0], triage.INFO)
