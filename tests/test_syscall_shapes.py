@@ -1538,6 +1538,31 @@ def test_an_unknown_syscall_number(model, image):
     assert "Unknown syscall 287" in why and "ENOSYS" not in why
 
 
+def no_arm(number):
+    """check_trace's reason for an `Unknown syscall` line whose number has no arm."""
+    return (f"syscall number {number} has no arm in spec_table (Sys/SyscallTable.v), and the model answers every other "
+            "number unmodeled (Specs.v syscall_spec)")
+
+
+@needs_model
+def test_an_unknown_syscall_line_with_a_negative_number(model, image):
+    # qemu v10.0.11 writes `Unknown syscall %d` of an int cut from register a7 (linux-user/strace.c:4598,
+    # linux-user/syscall.c:14263, linux-user/riscv/cpu_loop.c:55-57): a7 = 0xffffffff prints -1, and 0x80000000
+    # prints -2147483648. At ded353ab the minus sign kept the line from being read, and these runs passed.
+    for number in (-1, -2147483648):
+        result = check(model, image, f"1 Unknown syscall {number}\n" + EXIT)
+        assert one_why(result, f"syscall {number}") == no_arm(number)
+        assert result["calls"] == 2 and result["names"] == ["exit_group", f"syscall {number}"], result
+
+
+@needs_model
+def test_an_unknown_syscall_line_with_a_positive_number_and_no_arm(model, image):
+    # A number without a sign is read as it was at ded353ab, with the same reason.
+    result = check(model, image, "1 Unknown syscall 999\n" + EXIT)
+    assert one_why(result, "syscall 999") == no_arm(999)
+    assert result["calls"] == 2 and result["names"] == ["exit_group", "syscall 999"], result
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # The report
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1630,6 +1655,14 @@ def test_an_unknown_syscall_line_with_a_number_longer_than_qemu_prints(model, im
     for text, why in ((f"{'7' * digits} Unknown syscall 500\n", "task id of more than 19 digits"),
                       (f"1 Unknown syscall {'0' * (digits - 2)}64\n", "syscall number of more than 19 digits")):
         assert why in one_why(check(model, image, text + EXIT), "Unknown syscall")
+
+
+@needs_model
+@pytest.mark.parametrize("digits", LONG_RUNS)
+def test_a_negative_unknown_syscall_number_longer_than_qemu_prints(model, image, digits):
+    # The digits after a minus sign keep NUMBER's length rule: the run is refused, never read as -6 or -64.
+    text = f"1 Unknown syscall -{'0' * (digits - 2)}64\n"
+    assert "syscall number of more than 19 digits" in one_why(check(model, image, text + EXIT), "Unknown syscall")
 
 
 @needs_model

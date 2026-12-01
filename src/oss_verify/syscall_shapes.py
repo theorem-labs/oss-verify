@@ -393,7 +393,8 @@ class Model:
 # ---------------------------------------------------------------------------------------------------------------------
 # A task id, a syscall number or an errno, as the patterns below read it. qemu prints each with %d: the task's pid_t,
 # the int syscall number and the int errno (linux-user/strace.c:4578, 4598 and 780 at v10.0.11), so with at most 10
-# digits. NUMBER's group is a run of at most 19 digits, read to its last digit. A longer run matches too, with the
+# digits, and the syscall number with a minus sign when it is negative (UNKNOWN_RECORD reads the sign, NUMBER the
+# digits). NUMBER's group is a run of at most 19 digits, read to its last digit. A longer run matches too, with the
 # group None, so each pattern matches the same text whatever the length of a run, and check_trace refuses the line
 # (LONG_TID, LONG_SYSNO, LONG_ERRNO) instead of reading it as no record, or as the number its first 19 digits spell.
 # int() never reads such a run: it refuses one of more than 4,300 digits.
@@ -405,8 +406,12 @@ NUMBER = r"(?:(\d{1,19})(?!\d)|\d{20,})"
 RECORD = re.compile(r"(?<![0-9])" + NUMBER + r"\s+([a-z_0-9]+)\(")
 # qemu's line for a syscall number it has no name for (linux-user/strace.c print_syscall). It can follow an open
 # record on the same line, so it is searched for anywhere on the line, and check_trace skips a match that lies inside
-# a quoted string (_in_quotes).
-UNKNOWN_RECORD = re.compile(r"(?:^|(?<=[\s)]))" + NUMBER + " Unknown syscall " + NUMBER)
+# a quoted string (_in_quotes). The syscall number can be negative, so its minus sign is a group of its own: qemu
+# v10.0.11 writes the line with `Unknown syscall %d` (linux-user/strace.c:4598) from do_syscall's `int num`
+# (linux-user/syscall.c:14263), which on riscv is register a7 (linux-user/riscv/cpu_loop.c:55-57) cut to an int, so
+# a7 = 0xffffffff prints -1. No arm has a negative number (_spec_table reads only digits), so check_trace reports it
+# as it reports any number with no arm.
+UNKNOWN_RECORD = re.compile(r"(?:^|(?<=[\s)]))" + NUMBER + " Unknown syscall (-?)" + NUMBER)
 # The return value and the errno, read from the text after the call's own `)`, never from the whole line.
 RET_TAIL = re.compile(r"\s*=\s*(-?(?:0x[0-9a-fA-F]+|\d+))")
 ERRNO_TAIL = re.compile(r"\s*=\s*-1\s+errno=" + NUMBER)
@@ -4916,9 +4921,9 @@ def check_trace(model, text, *, stance, require_exit=True, binary=None, lengths=
             calls += 1
             if None in unknown.groups():
                 names.add("Unknown syscall")
-                report("Unknown syscall", LONG_SYSNO if unknown.group(2) is None else LONG_TID)
+                report("Unknown syscall", LONG_SYSNO if unknown.group(3) is None else LONG_TID)
                 continue
-            number = int(unknown.group(2))
+            number = int(unknown.group(2) + unknown.group(3))       # the sign, "" or "-", then the digits
             name = model.arms.get(number)
             call = name or f"syscall {number}"
             names.add(call)
