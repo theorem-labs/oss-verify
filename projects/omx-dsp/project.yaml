@@ -1,7 +1,8 @@
 # omx-dsp: the DSP library of OpenMixer, linked statically by the engine and the omx plugins. The fuzz targets drive what
 # reaches it from outside: a host's port words and a block's samples through every instance face, the scalar laws, the
 # EQ, the sample-rate converter and the delay lines, and a stream of MIDI messages through the note map.
-# Pinned to 68acc2cd673b, the head of Open-Mixer/omx-dsp's main branch.
+# Pinned to 68acc2cd673b, the commit of Open-Mixer/omx-dsp's release tag v0.34.10, the version our production repository
+# serves.
 repo: https://github.com/Open-Mixer/omx-dsp#68acc2cd673bd49ba1177f5b666f1b83c7d37dd2
 primary_contact: linuxnow@gmail.com
 homepage: https://github.com/Open-Mixer/omx-dsp
