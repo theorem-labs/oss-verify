@@ -2471,30 +2471,43 @@ class ReviewHold(unittest.TestCase):
 
 
 class SinceLastReview(unittest.TestCase):
-    """review-gather writes the diff since the last review's commit only when the head descends from it, and only
-    then has the review resume that review's session."""
+    """review-gather writes the diff since the last review's commit only when the head descends from it with commits of
+    the branch's own alone, and only then has the review resume that review's session."""
 
     SESSION = "09227178-7bbf-4e5f-86db-8736e530ef01"
+    # Where the branch left main, its base, and the head of main that a merge of main into the branch brings in.
+    FORK, MAIN = "3" * 40, "9" * 40
 
-    def gathered(self, status, last=None):
+    def gathered(self, status, last=None, base="main", merge_bases=None):
+        """The block of the enrollment, with the compare's `status`; `base` the pull request's base branch (None: its
+        read fails), and `merge_bases` the merge base of main with each head, by the head (None: its read fails; FORK
+        for both by default)."""
         gather = (ROOT / ".github" / "scripts" / "review-gather").read_text()
         keep = re.search(r"^keep\(\) \{.*\}$", gather, re.M).group(0)
+        own_commits = re.search(r"^own_commits\(\) \{$.*?^\}$", gather, re.M | re.S).group(0)
         block = gather[gather.index("last=$(sed"):gather.index('ls -la "$out"')]
+        if merge_bases is None:
+            merge_bases = {"2" * 40: self.FORK, "1" * 40: self.FORK}
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             for sub in ("bin", "out"):
                 (root / sub).mkdir()
             (root / "last-review").write_text(f"session={self.SESSION} head={'2' * 40}\n" if last is None else last)
-            # gh: the compare's status for --jq .status, else a diff of the project and of another file.
+            # gh: the compare's status for --jq .status, the base branch and the merge bases, each as given, else a
+            # diff of the project and of another file.
             gh = root / "bin" / "gh"
             gh.write_text("#!/bin/bash\n"
                           f'case "$*" in *"--jq .status"*) echo "{status}" ;;\n'
-                          '  *) printf "diff --git a/projects/p/f b/projects/p/f\\n+x\\ndiff --git a/o b/o\\n+y\\n" ;;\n'
+                          f'  *"repos/o/r/pulls/7 --jq .base.ref"*) {f"echo {base}" if base else "exit 1"} ;;\n'
+                          + "".join(f'  *"repos/o/r/compare/main...{commit}?per_page=1 --jq .merge_base_commit.sha"*) '
+                                    f'{f"echo {sha}" if sha else "exit 1"} ;;\n' for commit, sha in merge_bases.items())
+                          + '  *) printf "diff --git a/projects/p/f b/projects/p/f\\n+x\\ndiff --git a/o b/o\\n+y\\n" ;;\n'
                           "esac\n")
             gh.chmod(0o755)
-            run = subprocess.run(["bash", "-c", f"set -euo pipefail\nout={root / 'out'}\ndir=projects/p\n{keep}\n{block}"],
+            run = subprocess.run(["bash", "-c", f"set -euo pipefail\nout={root / 'out'}\ndir=projects/p\n{keep}\n"
+                                                f"{own_commits}\n{block}"],
                                  env={**os.environ, "PATH": f"{root / 'bin'}:{os.environ['PATH']}", "REPO": "o/r",
-                                      "HEAD_SHA": "1" * 40, "LAST_REVIEW": str(root / "last-review"),
+                                      "PR": "7", "HEAD_SHA": "1" * 40, "LAST_REVIEW": str(root / "last-review"),
                                       "GITHUB_OUTPUT": str(root / "output")},
                                  capture_output=True, text=True)
             diff = root / "out" / "since-last-review.diff"
@@ -2527,6 +2540,30 @@ class SinceLastReview(unittest.TestCase):
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertIsNone(diff)
                 self.assertEqual((output, run.stdout), ("", ""))
+
+    def test_a_merge_of_the_base_into_the_branch_gets_no_diff_and_a_fresh_review(self):
+        # A merge of main into the branch brings in main's commits, and their changes to projects/<name>/ would be in
+        # the diff as the pull request's (#302 merged main twice, and so brought in #298's and #307's changes to
+        # projects/zlib/): the merge base of main with the head moved from FORK to MAIN, so the review is fresh.
+        run, diff, output = self.gathered("ahead", merge_bases={"2" * 40: self.FORK, "1" * 40: self.MAIN})
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIsNone(diff)
+        self.assertEqual(output, "")
+        self.assertIn(f"the commits from {'2' * 40} to {'1' * 40} bring in commits of the base branch main, as a merge"
+                      f" of it into the branch does (its merge base with the branch moved from {self.FORK} to"
+                      f" {self.MAIN}): the review is fresh", run.stdout)
+        self.assertNotIn("resumes", run.stdout)
+
+    def test_a_merge_base_that_cannot_be_read_gets_no_diff_and_a_fresh_review(self):
+        # The base branch, or main's merge base with either head, cannot be read: the review is fresh.
+        for base, merge_bases in (("main", {"2" * 40: None, "1" * 40: self.FORK}),
+                                  ("main", {"2" * 40: self.FORK, "1" * 40: None}), (None, None)):
+            with self.subTest(base=base, merge_bases=merge_bases):
+                run, diff, output = self.gathered("ahead", base=base, merge_bases=merge_bases)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIsNone(diff)
+                self.assertEqual(output, "")
+                self.assertIn(f"with {'2' * 40} and with {'1' * 40} could not be read: the review is fresh", run.stdout)
 
 
 class SeedHex(unittest.TestCase):
@@ -3665,14 +3702,18 @@ class StoreSignInGate(unittest.TestCase):
 @unittest.skipUnless(shutil.which("jq"), "needs jq, which the gh stand-in runs the script's filters with")
 class ChangeReviewSession(unittest.TestCase):
     """A change review resumes its last session for context: review-gather takes the head that review reviewed from
-    the head line of its review comment, and the session's id from the cache only when the cache names that head."""
+    the head line of its review comment, and the session's id from the cache only when the cache names that head. It
+    resumes only when the commits since that head are the branch's own, and none brings in a commit of the base."""
 
     # A change review of pull request 34 at HEAD.
     HEAD, LAST, OLDER, CACHED = "e" * 40, "b" * 40, "a" * 40, "d" * 40
+    # Where the branch left main, its base, and the head of main that a merge of main into the branch brings in.
+    FORK, MAIN = "c" * 40, "9" * 40
     SESSION = "09227178-7bbf-4e5f-86db-8736e530ef01"
     # A stand-in for gh: `gh pr view` and `gh pr diff`, and `gh api` answered from state.json by its path without the
     # query, with the script's own --jq filter applied by the real jq; a compare gives its status (ahead when the base
-    # is in state["ahead"]), or with the diff media type the diff. It records every call.
+    # is in state["ahead"]) and, from main, its merge base with the head (state["merge_bases"]'s, else FORK), or with
+    # the diff media type the diff. A read of a path in state["fail"] fails. It records every call.
     GATHER_GH = r'''#!@@PYTHON@@
 import json, pathlib, subprocess, sys
 root = pathlib.Path(@@ROOT@@)
@@ -3685,11 +3726,15 @@ if a[:2] == ["pr", "diff"]:
     sys.exit(print("the whole diff against the base"))
 state = json.loads((root / "state.json").read_text())
 path = next(x for x in a if x.startswith("repos/")).split("?")[0]
+if path in state["fail"]:
+    sys.exit("gh: Server Error (HTTP 502)")
 if "/compare/" in path:
     base, head = path.split("/compare/")[1].split("...")
     if "Accept: application/vnd.github.diff" in a:
         sys.exit(print(f"diff from {base} to {head}"))
     answer = {"status": "ahead" if base in state["ahead"] else "diverged"}
+    if base == "main":
+        answer["merge_base_commit"] = {"sha": state["merge_bases"].get(head, state["fork"])}
 else:
     # The pull request's comments are state.json's; its files and review comments: none.
     answer = state.get(path, [])
@@ -3701,16 +3746,19 @@ else:
     print(json.dumps(answer))
 '''
 
-    def gather_change(self, comments, last_review, ahead=()):
+    def gather_change(self, comments, last_review, ahead=(), merge_bases=None, fail=(), base="main"):
         """review-gather for the change review of pull request 34 of theorem-labs/oss-verify: `comments` the comments
-        of the pull request as the issues API lists them; `last_review` the file of the cache (None: none). Return the
-        run, its output, since-last-review.diff, pr.diff and gh's calls."""
+        of the pull request as the issues API lists them; `last_review` the file of the cache (None: none);
+        `merge_bases` the merge base of main with a commit, by the commit (FORK for any other); `fail` the paths under
+        the repository whose read fails; `base` the pull request's base branch (None: the pull request names none).
+        Return the run, its output, since-last-review.diff, pr.diff and gh's calls."""
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             (root / "bin").mkdir()
             repo = "repos/theorem-labs/oss-verify"
-            state = {"ahead": list(ahead), f"{repo}/issues/34/comments": list(comments),
-                     f"{repo}/pulls/34": {"changed_files": 0}}
+            state = {"ahead": list(ahead), "merge_bases": dict(merge_bases or {}), "fork": self.FORK,
+                     "fail": [f"{repo}/{path}" for path in fail], f"{repo}/issues/34/comments": list(comments),
+                     f"{repo}/pulls/34": {"changed_files": 0, **({"base": {"ref": base}} if base else {})}}
             (root / "state.json").write_text(json.dumps(state))
             (root / "bin" / "gh").write_text(
                 self.GATHER_GH.replace("@@PYTHON@@", sys.executable).replace("@@ROOT@@", repr(str(root))))
@@ -3799,6 +3847,57 @@ else:
         self.assertEqual(whole, "the whole diff against the base\n")
         _, output, since, whole, _ = self.gather_change([], None)
         self.assertEqual((output, since, whole), ("", None, "the whole diff against the base\n"))
+
+    def test_a_merge_of_the_base_into_the_branch_gives_a_fresh_review_on_the_whole_diff(self):
+        # GitHub's update of the branch merges main into it: the commits from the reviewed head to the new head bring in
+        # main's commits, and the diff from the reviewed head holds every change they made (2.4 MB for #281). The merge
+        # base of main with the head moved from FORK to MAIN, so the review is fresh: it reads the whole diff against
+        # the base, as a first review does, and the diff from the reviewed head is never read.
+        run, output, since, whole, calls = self.gather_change(
+            [self.comment(self.LAST)], f"session={self.SESSION} head={self.LAST}\n", ahead=(self.LAST,),
+            merge_bases={self.HEAD: self.MAIN})
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual((output, since), ("", None))
+        self.assertEqual(whole, "the whole diff against the base\n")
+        self.assertIn(f"the commits from {self.LAST} to {self.HEAD} bring in commits of the base branch main, as a merge"
+                      f" of it into the branch does (its merge base with the branch moved from {self.FORK} to"
+                      f" {self.MAIN}): the review is fresh, on the whole diff against the base", run.stdout)
+        self.assertNotIn("resumes", run.stdout)
+        self.assertFalse([c for c in calls if "Accept: application/vnd.github.diff" in c])
+
+    def test_new_commits_of_the_branch_alone_resume_the_session(self):
+        # Main moved on since the last review, and the branch took only commits of its own: the merge base of main,
+        # the pull request's base, with each head is still FORK, and the session resumes on the diff since the head
+        # the last review reviewed.
+        run, output, since, _, calls = self.gather_change(
+            [self.comment(self.LAST)], f"session={self.SESSION} head={self.LAST}\n", ahead=(self.LAST,))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(output, f"session={self.SESSION}\nlast={self.LAST}\n")
+        self.assertEqual(since, f"diff from {self.LAST} to {self.HEAD}\n(exit status 0)\n")
+        self.assertIn(f"the change review resumes the session {self.SESSION}", run.stdout)
+        paths = [next(x for x in c if x.startswith("repos/")).split("?")[0] for c in calls if c[:1] == ["api"]]
+        for commit in (self.LAST, self.HEAD):
+            self.assertIn(f"repos/theorem-labs/oss-verify/compare/main...{commit}", paths)
+
+    def test_a_merge_base_that_cannot_be_read_gives_a_fresh_review(self):
+        # A read of main's merge base with either head that fails, or a pull request that names no base branch, gives
+        # a fresh review on the whole diff: never a resume on a diff that can hold the base's changes.
+        for fail, base in (([f"compare/main...{self.LAST}"], "main"), ([f"compare/main...{self.HEAD}"], "main"),
+                           ((), None)):
+            with self.subTest(fail=fail, base=base):
+                run, output, since, whole, calls = self.gather_change(
+                    [self.comment(self.LAST)], f"session={self.SESSION} head={self.LAST}\n", ahead=(self.LAST,),
+                    fail=fail, base=base)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual((output, since), ("", None))
+                self.assertEqual(whole, "the whole diff against the base\n")
+                self.assertIn(f"with {self.LAST} and with {self.HEAD} could not be read: the review is fresh",
+                              run.stdout)
+                self.assertFalse([c for c in calls if "Accept: application/vnd.github.diff" in c])
+                if base is None:
+                    # No base branch: no merge base is read, and the log says that the base was not read.
+                    self.assertIn("the merge base of the base branch (not read)", run.stdout)
+                    self.assertFalse([c for c in calls if ".merge_base_commit.sha" in c])
 
 
 def main_only_on_pull_request(path, job, holds):
