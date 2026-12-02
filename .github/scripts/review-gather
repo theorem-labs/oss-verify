@@ -22,8 +22,9 @@
 # a re-run of its failed jobs fetches again. With no COMMIT (the build did not get as far as resolving it, or its
 # results were not read), source.txt says that there is no source. LAST_REVIEW is the file the review job
 # keeps beside the last review's session in the Actions cache, and the gather job restores, one line
-# `session=<id> head=<commit>`: when the head descends from that commit, this writes the diff since it and, to
-# GITHUB_OUTPUT, `session` and `last`, so that the review resumes that session for the diff alone.
+# `session=<id> head=<commit>`: when the head descends from that commit, with commits of the branch's own alone
+# (own_commits below), this writes the diff since it and, to GITHUB_OUTPUT, `session` and `last`, so that the review
+# resumes that session for the diff alone.
 # For an enrollment it also writes to GITHUB_OUTPUT `criticality_score`, the repository's criticality score as a JSON
 # number, and `oss_fuzz`, true or false for whether the repository is in OSS-Fuzz, as .github/scripts/triage.py --facts
 # gives them: each is null when triage.py does not know it. They go in no file of the directory. OUTSIDE is
@@ -39,7 +40,7 @@
 # .github/scripts/review-body writes. It never comes from the runs API, or from LAST_REVIEW, which sits in a cache
 # that review.yml's session job writes in main's scope with what the review job kept, after its model read the text
 # of the pull request, an outside one too. LAST_REVIEW gives the session's id, which is resumed only when the head
-# LAST_REVIEW names is that head.
+# LAST_REVIEW names is that head, and when the commits since that head are the branch's own (own_commits below).
 # KIND=issue, the draft reply to an issue (review-issue.md): only the issue's title, body, author and comments, in
 # issue.json, and nothing else.
 # The runner reads none of its output as a workflow command: the gathered text is the pull request's or the issue's.
@@ -72,6 +73,31 @@ reviewed_head() {
   IFS=$'\x1f' read -r _ _ head <<< "$newest"
   if [[ ${head:-} =~ ^[0-9a-f]{40}$ ]]; then echo "$head"; fi
   return 0
+}
+# Whether the commits from $1 to HEAD_SHA, which descends from it, are the branch's own: status 0 when none of them
+# brings in a commit of the pull request's base branch. Else status 1, and why, as one clause on standard output. A
+# merge of the base into the branch (GitHub's "Update branch") brings in the base's commits, and the diff from $1 then
+# holds every change they made, which the pull request did not make, and can be far too long for the screen. Such a
+# commit moves the merge base of the base branch with the head, and no other commit does, so this compares the merge
+# base of the base branch, as the pull request names it now, with $1 and with HEAD_SHA. A read that fails gives status
+# 1 too: the review is then fresh, and never resumes on a diff that can hold the base's changes.
+own_commits() {
+  local base before="" after=""
+  base=$(gh api "repos/$REPO/pulls/$PR" --jq '.base.ref // empty' 2> /dev/null) || base=""
+  if [[ $base =~ ^[A-Za-z0-9._/-]+$ && $base != *..* ]]; then
+    # merge_base_commit is on every page of a compare: one commit of its list is enough (as take-project reads it).
+    before=$(gh api "repos/$REPO/compare/$base...$1?per_page=1" --jq .merge_base_commit.sha 2> /dev/null) || before=""
+    after=$(gh api "repos/$REPO/compare/$base...$HEAD_SHA?per_page=1" --jq .merge_base_commit.sha 2> /dev/null) \
+      || after=""
+  fi
+  if ! [[ $before =~ ^[0-9a-f]{40}$ && $after =~ ^[0-9a-f]{40}$ ]]; then
+    echo "the merge base of the base branch ${base:-(not read)} with $1 and with $HEAD_SHA could not be read"
+    return 1
+  elif [ "$before" != "$after" ]; then
+    echo "the commits from $1 to $HEAD_SHA bring in commits of the base branch $base, as a merge of it into the" \
+      "branch does (its merge base with the branch moved from $before to $after)"
+    return 1
+  fi
 }
 case ${KIND:-} in
   issue)
@@ -166,10 +192,14 @@ if [ "$KIND" = change ]; then
     echo "review-gather: the session in the cache was kept for $kept, not $reviewed: the review is fresh"
   elif [[ -n $reviewed && -n ${session:-} && ${HEAD_SHA:-} =~ ^[0-9a-f]{40}$ ]]; then
     status=$(gh api "repos/$REPO/compare/$reviewed...$HEAD_SHA" --jq .status 2> /dev/null) || status=""
-    if [ "$status" = ahead ]; then
+    # The diff from the reviewed head holds the pull request's own changes only when the new commits are its own.
+    why=""
+    if [ "$status" = ahead ] && why=$(own_commits "$reviewed"); then
       keep since-last-review.diff gh api -H 'Accept: application/vnd.github.diff' "repos/$REPO/compare/$reviewed...$HEAD_SHA"
     fi
-    if [ "$(tail -n 1 "$out/since-last-review.diff" 2> /dev/null)" = "(exit status 0)" ]; then
+    if [ -n "$why" ]; then
+      echo "review-gather: $why: the review is fresh, on the whole diff against the base, as a first review"
+    elif [ "$(tail -n 1 "$out/since-last-review.diff" 2> /dev/null)" = "(exit status 0)" ]; then
       echo "review-gather: the change review resumes the session $session, with the diff from $reviewed, the head its" \
         "last review reviewed (its review comment), to $HEAD_SHA"
       { echo "session=$session"; echo "last=$reviewed"; } >> "${GITHUB_OUTPUT:-/dev/null}"
@@ -375,7 +405,9 @@ fi
 # The changes to projects/<name>/ since the commit of the last review (LAST_REVIEW), whose session the review then
 # resumes: HEAD_SHA is the head commit the build took. GitHub's compare diffs from the merge base, which is the last
 # review's commit only when the head descends from it (status "ahead"). After a force-push, or on the same head (an
-# edit of the pull request), there is no diff, and the review is fresh.
+# edit of the pull request), there is no diff, and the review is fresh. After a merge of the base branch into the
+# branch, the diff holds the base's changes to projects/<name>/ too, which the pull request did not make (own_commits),
+# and the review is fresh.
 last=$(sed -n 's/^session=\([0-9a-f-]\{36\}\) head=\([0-9a-f]\{40\}\)$/\1 \2/p' "${LAST_REVIEW:-/nonexistent}" 2> /dev/null \
   | head -n 1)
 session=${last% *} since=${last#* }
@@ -385,10 +417,13 @@ since_diff() {
 }
 if [[ -n $last && ${HEAD_SHA:-} =~ ^[0-9a-f]{40}$ ]]; then
   status=$(gh api "repos/$REPO/compare/$since...$HEAD_SHA" --jq .status 2> /dev/null) || status=""
-  if [ "$status" = ahead ]; then
+  why=""
+  if [ "$status" = ahead ] && why=$(own_commits "$since"); then
     keep since-last-review.diff since_diff
   fi
-  if [ "$(tail -n 1 "$out/since-last-review.diff" 2> /dev/null)" = "(exit status 0)" ]; then
+  if [ -n "$why" ]; then
+    echo "review-gather: $why: the review is fresh"
+  elif [ "$(tail -n 1 "$out/since-last-review.diff" 2> /dev/null)" = "(exit status 0)" ]; then
     echo "review-gather: the review resumes the session $session, for the diff from $since to $HEAD_SHA"
     { echo "session=$session"; echo "last=$since"; } >> "${GITHUB_OUTPUT:-/dev/null}"
   else
