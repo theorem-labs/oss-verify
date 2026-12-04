@@ -689,6 +689,34 @@ def test_a_mixed_enrollment_whose_outside_files_cannot_be_listed_is_not_gathered
     assert (tmp_path / "again" / "outside.txt").read_text() == "NOTICE\ndocs/seeded-projects.tsv\n"
 
 
+def test_an_enrollment_whose_project_yaml_does_not_load_gets_no_repo(gh, tmp_path):
+    """review-gather reads repo through validate.load, as oss-verify validate reads project.yaml: a merge key (<<)
+    stops the load, so repository.txt gets no repo and says why."""
+    # A checkout with projects/libfoo/ and the rules of oss-verify validate alone. It has no triage.py, so the gather
+    # reads nothing from the network. Each connection to the repo is refused at once, and its host is not github.com.
+    checkout = tmp_path / "checkout"
+    (checkout / ".github" / "scripts").mkdir(parents=True)
+    (checkout / ".github" / "scripts" / "validate_rules").symlink_to(ROOT / ".github" / "scripts" / "validate_rules")
+    (checkout / "projects" / "libfoo").mkdir(parents=True)
+    url = "https://127.0.0.1:1/libfoo.git"
+    # The control is the same project.yaml with the keys written out.
+    for keys, out in [("<<: {language: c}", "merged"), ("language: c", "written")]:
+        (checkout / "projects" / "libfoo" / "project.yaml").write_text(
+            f"repo: {url}#v1.0\nprimary_contact: n/a\n{keys}\n")
+        run = subprocess.run([str(ROOT / ".github" / "scripts" / "review-gather"), str(tmp_path / out)],
+                             cwd=checkout, capture_output=True, text=True, timeout=120,
+                             env=gh.env(KIND="enrollment", PR="8", NAME="libfoo"))
+        assert run.returncode == 0, run.stdout + run.stderr
+        lines = (tmp_path / out / "repository.txt").read_text().splitlines()
+        if out == "merged":
+            assert "repo: not read: project.yaml does not load (validate.txt says why)" in lines, lines
+            assert "repo: " in lines, lines
+            assert "a merge key (<<) is not allowed" in (tmp_path / out / "validate.txt").read_text()
+        else:
+            assert f"repo: {url}" in lines, lines
+            assert not [line for line in lines if line.startswith("repo: not read")], lines
+
+
 PROJECT_STEP = "Take projects/<name>/ from the pull request, as the build did"
 
 
