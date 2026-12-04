@@ -25,14 +25,14 @@ name: "Toolchain images"
 #
 # The prebuilt images are the prebuilt rows of infra/toolchains.tsv. A row <base>-frame-pointers-prebuilt names the
 # image made from the frame-pointer image of the row <base>, and each other row <base>-prebuilt names the image made
-# from the image of the row <base>. With no prebuilt row, no prebuilt image is made. A new prebuilt row names its
-# start image (the image that prebuilt starts from, which ghcr.io holds), or the image that prebuilt makes when ghcr.io
-# holds that image too (the state "current", below). A build with the start image compiles its own
-# runtime, and publish-prebuilt then publishes the image made from it. Then a pull request moves the row to the digest
-# that publish-prebuilt published. A later change of the builder changes the image made here: the row then names an
-# older image, which stays valid while publish-prebuilt's tag <row>-<commit> names it for a commit of the history of the
-# run, and builds whose key changed compile their own runtime until a pull request moves the row to the new digest,
-# after publish-prebuilt published it.
+# from the image of the row <base>. With no prebuilt row, no prebuilt image is made. A new prebuilt row names its start
+# image (the image that prebuilt starts from, which ghcr.io holds), or the image that prebuilt makes when ghcr.io holds
+# that image too (the state "current", below). A build with the start image compiles its own runtime, and
+# publish-prebuilt then publishes the image made from it. Then a pull request moves a row that names its start image to
+# the digest that publish-prebuilt published. A later change of the builder changes the image made here: the row then
+# names an older image, which stays valid while publish-prebuilt's tag <row>-<commit> names it for a commit of the
+# history of the run, and builds whose key changed compile their own runtime until a pull request moves the row to the
+# new digest, after publish-prebuilt published it.
 #
 # The jobs:
 #   rows          First. It checks out infra/toolchains.tsv alone, and runs awk and jq on it. Its output prebuilt is

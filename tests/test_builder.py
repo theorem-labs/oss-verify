@@ -826,8 +826,8 @@ class AllocationFailureOnCjson(unittest.TestCase):
 
 # The frame-pointer images of .github/workflows/toolchain-images.yaml that FramePointersC and FramePointersRust build
 # on, by the language of the fixture: the row of infra/toolchains.tsv that the image is made from, and the variable that
-# names the image. The rows are taken by name, never as the newest for a language, so that these tests read the same
-# images after infra/toolchains.tsv has the frame-pointer rows too.
+# names the image. The rows are taken by name, never as the newest for a language, since the newest rows for C and Rust
+# are their frame-pointer rows.
 FRAME_POINTER_IMAGES = {"c": (RELEASE_C_ROW, "OV_FP_TOOLCHAIN_C"),
                         "rust": ("oss-fuzz-theorems-2026.10-rust", "OV_FP_TOOLCHAIN_RUST")}
 # What toolchain.sh adds to the C flags, and rust/recipes.sh to rustc's, on a frame-pointer image.

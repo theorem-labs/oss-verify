@@ -72,13 +72,13 @@ name: "Tests"
 #   docker  The Docker tests: every test of DOCKER_TESTS, on the newest toolchain images of infra/toolchains.tsv, on the
 #           frame-pointer images that it makes as toolchain-images.yaml does from two base rows, which are not the
 #           newest rows, on the images of those base rows (the base row of the shard c, oss-fuzz-theorems-2026.10, also
-#           gives AllocationFailureOnCjson the release's C image), and with
-#           qemu-riscv64-static. A matrix of shards, each on a runner of its own: each shard runs the classes or files
-#           that its entry names, on the images that its entry names, those its classes need. Every test of
-#           DOCKER_TESTS is in exactly one shard, and each class of a shard finds there the images it needs
-#           (tests/test_routed_workflows.py checks both). Its first step after the checkout is suite's step for a fork's
-#           change to projects/, with the same text, so it runs no code of a fork's enrollment either. It does not run
-#           for a pull request into another branch than the default one, for which suite fails.
+#           gives AllocationFailureOnCjson the release's C image), and with qemu-riscv64-static. A matrix of shards,
+#           each on a runner of its own: each shard runs the classes or files that its entry names, on the images that
+#           its entry names, those its classes need. Every test of DOCKER_TESTS is in exactly one shard, and each class
+#           of a shard finds there the images it needs (tests/test_routed_workflows.py checks both). Its first step
+#           after the checkout is suite's step for a fork's change to projects/, with the same text, so it runs no code
+#           of a fork's enrollment either. It does not run for a pull request into another branch than the default one,
+#           for which suite fails.
 #   tests   The required check tests: it passes only if suite and every shard of docker passed. It always runs, after
 #           both, and runs nothing of the checkout. GitHub counts a skipped job as a pass where a check is required, so
 #           neither suite nor docker reports the check.
@@ -478,10 +478,11 @@ jobs:
       # frame-pointer images of its frame_pointers rows, for FramePointersC and FramePointersRust
       # (tests/test_builder.py's FRAME_POINTER_IMAGES): for each row, the row's image with OFT_FRAME_POINTERS=1, made as
       # make of toolchain-images.yaml makes it (crane mutate, into the registry on this runner), and the base image,
-      # which those tests build on too. The pulls run at once, and crane copies each row's layers from ghcr.io into the
-      # registry while they run: every image here holds the C toolchain's 1.1 GB layer, which Docker fetches and unpacks
-      # once. Docker pulls a made image only after the toolchain images, so that it has their layers and fetches none of
-      # them again from the registry.
+      # which those tests build on too. The base image of the row oss-fuzz-theorems-2026.10 is also the image that
+      # AllocationFailureOnCjson builds on. The pulls run at once, and crane copies each row's layers from ghcr.io into
+      # the registry while they run: every image here holds the C toolchain's 1.1 GB layer, which Docker fetches and
+      # unpacks once. Docker pulls a made image only after the toolchain images, so that it has their layers and fetches
+      # none of them again from the registry.
       - name: Pull the toolchain images, and make the frame-pointer images
         id: images
         if: steps.fork.outputs.enrollment != 'true'
