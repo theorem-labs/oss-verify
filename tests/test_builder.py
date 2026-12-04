@@ -747,11 +747,25 @@ done
 """
 
 
-@unittest.skipUnless(os.environ.get("OV_DOCKER_TESTS") == "1" and docker_ready(),
-                     "set OV_DOCKER_TESTS=1, with Docker and the toolchain image, to build the fixture")
+# The row of the release's C and C++ image, which tests that compare bytes with the release build on.
+RELEASE_C_ROW = "oss-fuzz-theorems-2026.10"
+
+
+def row_image(name):
+    """The image of the row of infra/toolchains.tsv named `name`."""
+    images = [image for row, image, _, _ in check_build.toolchains() if row == name]
+    if len(images) != 1:
+        raise check_build.Failed(f"infra/toolchains.tsv has {len(images)} rows named {name}, not 1")
+    return images[0]
+
+
+@unittest.skipUnless(os.environ.get("OV_DOCKER_TESTS") == "1" and docker_ready(row_image(RELEASE_C_ROW)),
+                     f"set OV_DOCKER_TESTS=1, with Docker and the toolchain image of the row {RELEASE_C_ROW}, to build "
+                     "the fixture")
 class AllocationFailureOnCjson(unittest.TestCase):
     """fixtures/cjson: cJSON's own fuzz target, as projects/cjson builds it, and its allocation-failure variants.
-    Building cJSON needs the network."""
+    Building cJSON needs the network. It builds on the release's C image, taken by its row name, since it compares bytes
+    with the release."""
 
     @classmethod
     def setUpClass(cls):
@@ -761,7 +775,7 @@ class AllocationFailureOnCjson(unittest.TestCase):
         cls.work = pathlib.Path(cls.scratch.name)
         job = check_build.Job(name="cjson", directory=CJSON, repo="https://github.com/DaveGamble/cJSON", ref="",
                               dockerfile="", builds=BUILDS, fuzz_targets=None)
-        builder = check_build.build_builder()
+        builder = check_build.build_builder(row_image(RELEASE_C_ROW))
         check_build.build_project(job, CJSON_COMMIT, builder, CJSON_TAG, cls.work)
         raw = {build: cls.work / "raw" / build for build in BUILDS}
         compile_builds(CJSON_TAG, raw, check_build.work_label(cls.work))
@@ -814,19 +828,11 @@ class AllocationFailureOnCjson(unittest.TestCase):
 # on, by the language of the fixture: the row of infra/toolchains.tsv that the image is made from, and the variable that
 # names the image. The rows are taken by name, never as the newest for a language, so that these tests read the same
 # images after infra/toolchains.tsv has the frame-pointer rows too.
-FRAME_POINTER_IMAGES = {"c": ("oss-fuzz-theorems-2026.10", "OV_FP_TOOLCHAIN_C"),
+FRAME_POINTER_IMAGES = {"c": (RELEASE_C_ROW, "OV_FP_TOOLCHAIN_C"),
                         "rust": ("oss-fuzz-theorems-2026.10-rust", "OV_FP_TOOLCHAIN_RUST")}
 # What toolchain.sh adds to the C flags, and rust/recipes.sh to rustc's, on a frame-pointer image.
 FP_C_FLAG = "-fno-omit-frame-pointer"
 FP_RUST_FLAG = "-Cforce-frame-pointers=yes"
-
-
-def row_image(name):
-    """The image of the row of infra/toolchains.tsv named `name`."""
-    images = [image for row, image, _, _ in check_build.toolchains() if row == name]
-    if len(images) != 1:
-        raise check_build.Failed(f"infra/toolchains.tsv has {len(images)} rows named {name}, not 1")
-    return images[0]
 
 
 def frame_pointer_images_here(language):
