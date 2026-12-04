@@ -572,10 +572,10 @@ class TestWhereTheTokenIsNot:
         assert environment[check_build.GIT_TOKEN_ENV] == TOKEN
         assert [argument for argument in argv if argument.startswith("--build-arg")] == ["--build-arg"] * 3
 
-    def test_the_build_of_a_public_library_passes_no_secret_and_no_environment(self, tmp_path):
+    def test_the_build_of_a_public_library_passes_no_secret_and_no_token(self, tmp_path):
         argv, environment = self.build(tmp_path, private=False, mount=False)
         assert "--secret" not in argv
-        assert environment is None
+        assert check_build.GIT_TOKEN_ENV not in environment
 
     def build(self, directory, *, private, mount):
         """Run build_project in `directory` with docker stubbed out, and return the argv and environment it would
@@ -593,6 +593,9 @@ class TestWhereTheTokenIsNot:
 
         with pytest.MonkeyPatch.context() as patch, contextlib.redirect_stdout(io.StringIO()):
             patch.setattr(check_build, "run", stub)
+            # A token in the caller's own environment reaches docker, as before; removed, so that what the build adds
+            # is what the tests see.
+            patch.delenv(check_build.GIT_TOKEN_ENV, raising=False)
             check_build.build_project(job, "a" * 40, "builder", "tag", directory, token=TOKEN if private else None)
         return seen["argv"], seen["env"]
 
