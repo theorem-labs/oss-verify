@@ -1,0 +1,6 @@
+# plugin-hostd-protocol's dependencies, each at the commit of its release tag that our production repository serves:
+# omx-dsp v0.34.10, of which the curve verbs use the header-only omx_curve.h, and omx-contract v0.25.0, whose header
+# omx-dsp includes. Headers only: nothing of either is compiled here.
+# kind	path	arguments: see lay-out-sources
+git	omx-dsp	https://github.com/Open-Mixer/omx-dsp	68acc2cd673bd49ba1177f5b666f1b83c7d37dd2
+git	omx-contract	https://github.com/Open-Mixer/omx-contract	44c9c93fa7a350e48c9092164df7b0d2825749e0
