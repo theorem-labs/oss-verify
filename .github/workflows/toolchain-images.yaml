@@ -25,8 +25,9 @@ name: "Toolchain images"
 #
 # The prebuilt images are the prebuilt rows of infra/toolchains.tsv. A row <base>-frame-pointers-prebuilt names the
 # image made from the frame-pointer image of the row <base>, and each other row <base>-prebuilt names the image made
-# from the image of the row <base>. With no prebuilt row, no prebuilt image is made. A prebuilt row begins with its
-# start image: the image that prebuilt starts from, which ghcr.io holds. A build with that image compiles its own
+# from the image of the row <base>. With no prebuilt row, no prebuilt image is made. A new prebuilt row names its
+# start image (the image that prebuilt starts from, which ghcr.io holds), or the image that prebuilt makes when ghcr.io
+# holds that image too (the state "current", below). A build with the start image compiles its own
 # runtime, and publish-prebuilt then publishes the image made from it. Then a pull request moves the row to the digest
 # that publish-prebuilt published. A later change of the builder changes the image made here: the row then names an
 # older image, which stays valid while publish-prebuilt's tag <row>-<commit> names it for a commit of the history of the
@@ -530,8 +531,8 @@ jobs:
       # branch of this repository can write such a tag too (toolchain-images-publish.yaml's header), so the proof is as
       # strong as the control of who may push a branch.
       # The base case: before the tag <row>-<commit>, publish-prebuilt wrote the tag python-prebuilt-<commit>, or
-      # python-frame-pointers-prebuilt-<commit> for a frame-pointer row, so those tags count too. Today's row,
-      # oss-fuzz-theorems-2026.10-python-prebuilt, was set in #320 under the old rule, which required it to name the
+      # python-frame-pointers-prebuilt-<commit> for a frame-pointer row, so those tags count too. The row
+      # oss-fuzz-theorems-2026.10-python-prebuilt was set in #320 under the old rule, which required it to name the
       # image made in each of its two runs (a090154 on the pull request, 80c44a1 on main) and held by ghcr.io. Its image
       # has the tag python-prebuilt-d47df407de05e9f0069260d33f1064b497a694a0, of the commit of #318 on main.
       # A row that is unchanged against github.event.before is a true earlier state only because main cannot be

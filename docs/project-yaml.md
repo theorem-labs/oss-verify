@@ -107,7 +107,7 @@ Change the UndefinedBehaviorSanitizer checks of the `ubsan` and `asan-ubsan` bui
 
 **The format of this field is provisional.** It can change before the next toolchain version applies it.
 
-> **WARNING:** Today's toolchain vintage does not apply this field. Its builds keep the fixed UBSan flags of the release ([build-contract.md](build-contract.md#the-builds)), so that its binaries are the release's. With this vintage, `oss-verify check` refuses a project that sets the field. The field applies with the next toolchain version.
+> **WARNING:** Today's toolchain vintage does not apply this field. Its builds keep the fixed UBSan flags of the release ([build-contract.md](build-contract.md#the-builds)), so that a build on the release's toolchain image makes the release's binaries. With this vintage, `oss-verify check` refuses a project that sets the field. The field applies with the next toolchain version.
 
 If you leave out the field, the builds make the checks that OSS-Fuzz makes fatal, which are those of its `-fno-sanitize-recover` list, with `strict-flex-arrays`, and for a `c++` project also libc++'s hardening. For a `c++` project, these are the checks:
 
@@ -230,7 +230,7 @@ A core maintainer can adopt a seeded project. `enrollment` refuses a pull reques
 4. Remove the two comment lines.
 5. Do the steps in the [README](../README.md#enroll-a-project) from step 3.
 
-The build files of a seeded project come from the build recipe of that release. They make that release's binaries again, byte for byte. A patch that the build files apply since the check of their seed port, or no longer apply, can change some of these binaries ([build-contract.md](build-contract.md#builds-ported-from-oss-fuzz-theorems)). The build notes in [seeded-projects.tsv](seeded-projects.tsv) name each such patch, and tell which binaries differ from the release's, or may differ. When the build notes of a project say that some binaries may differ and do not name them, each binary of that project may differ. Keep the build files, or write your own. If a seeded project has no build files, [seeded-projects.tsv](seeded-projects.tsv) tells why. Add a `Dockerfile` and a `build.sh` before you open the pull request.
+The build files of a seeded project come from the build recipe of that release. On that release's toolchain image, they make that release's binaries again, byte for byte. A patch that the build files apply since the check of their seed port, or no longer apply, can change some of these binaries ([build-contract.md](build-contract.md#builds-ported-from-oss-fuzz-theorems)). The build notes in [seeded-projects.tsv](seeded-projects.tsv) name each such patch, and tell which binaries differ from the release's, or may differ. When the build notes of a project say that some binaries may differ and do not name them, each binary of that project may differ. Keep the build files, or write your own. If a seeded project has no build files, [seeded-projects.tsv](seeded-projects.tsv) tells why. Add a `Dockerfile` and a `build.sh` before you open the pull request.
 
 ## The files in the project directory
 

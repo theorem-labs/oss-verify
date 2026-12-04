@@ -70,7 +70,9 @@ name: "Tests"
 #           tests (DOCKER_TESTS, below), oss-verify validate on every project, actionlint and shellcheck over the
 #           workflows, and the package's wheel, built, installed and run.
 #   docker  The Docker tests: every test of DOCKER_TESTS, on the newest toolchain images of infra/toolchains.tsv, on the
-#           frame-pointer images that it makes from two of them as toolchain-images.yaml does, and with
+#           frame-pointer images that it makes as toolchain-images.yaml does from two base rows, which are not the
+#           newest rows, on the images of those base rows (the base row of the shard c, oss-fuzz-theorems-2026.10, also
+#           gives AllocationFailureOnCjson the release's C image), and with
 #           qemu-riscv64-static. A matrix of shards, each on a runner of its own: each shard runs the classes or files
 #           that its entry names, on the images that its entry names, those its classes need. Every test of
 #           DOCKER_TESTS is in exactly one shard, and each class of a shard finds there the images it needs
