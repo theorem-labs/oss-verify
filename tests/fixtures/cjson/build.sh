@@ -8,10 +8,10 @@
 # Ported from OSS-Fuzz's projects/cjson/build.sh, which runs cJSON's fuzzing/ossfuzz.sh.
 
 # Build the copy of the checkout that the Dockerfile made, at the path where the oss-fuzz-theorems 2026.10 release built
-# its cjson binaries, so that, at the release's cJSON commit, all four builds reproduce the SHA-256s it published. An
-# AddressSanitizer build records the path of each source file it instruments, so the path is part of the bytes: built
-# in place at $SRC/cjson, the plain and UBSan binaries are the same, and the two ASan binaries differ in that path
-# (/src/cjson/cJSON.c).
+# its cjson binaries, so that, at the release's cJSON commit and on that release's toolchain image, all four builds
+# reproduce the SHA-256s it published. An AddressSanitizer build records the path of each source file it instruments, so
+# the path is part of the bytes: built in place at $SRC/cjson, the plain and UBSan binaries are the same, and the two
+# ASan binaries differ in that path (/src/cjson/cJSON.c).
 build=$SRC/cjson-cjson_read_fuzzer
 mkdir -p "$build/cmk"
 
