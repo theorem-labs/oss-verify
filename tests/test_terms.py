@@ -4,8 +4,9 @@
 
 The check needs the box that accepts the OSS Verify terms in an enrollment's description, and no box for a pull request
 that changes no file under projects/, which enrolls nothing. A branch of this repository that adopts a seeded project
-names the adopter's pull request from their fork, which ticks the box and names the project: their record that they
-accept the terms. The step runs .github/scripts/terms-accepted, which reads the addresses that get findings as
+passes when a maintainer of the project's repository approves its head commit, or names the adopter's pull request from
+their fork, which ticks the box and names the project: their record that they accept the terms. The step runs
+.github/scripts/terms-accepted, which reads the addresses that get findings as
 oss-verify validate reads them: with load and finding_addresses of validate_rules.validate, the copy of
 oss_verify.validate beside it. The step runs in a temporary directory, as in the checkout of the base, where
 .github/scripts is a link to this repository's, and which has no src/: the program loads no code from it.
@@ -13,6 +14,7 @@ oss_verify.validate beside it. The step runs in a temporary directory, as in the
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import time
@@ -67,19 +69,26 @@ pytestmark = pytest.mark.skipif(shutil.which("jq") is None, reason="the made-up 
 # pull.<n>.after.json for every read after the first, a push while the step reads), its files (files.<n>.json, with the
 # program's --jq filter applied as gh applies it), docs/seeded-projects.tsv at the base (table.tsv), and the text of a
 # file at a commit (contents/<commit>/<path>; errors/<commit>/<path> for an API error), each as text only for the raw
-# media type, as the API gives it. A file that the test did not write is a 404. Each call is appended to `calls`. A file
-# `fail` makes every call fail, as an API error.
+# media type, as the API gives it. Before those, any read whose path, without its query, the test wrote under answers/
+# (the `answers` of `terms`), with the --jq filter applied. A file that the test did not write is a 404. Each call is
+# appended to `calls`. A file `fail` makes every call fail, as an API error.
 STUB_GH = r"""#!/bin/bash
 echo "$*" >> "$STUB/calls"
 [ -e "$STUB/fail" ] && { echo "gh: Server Error (HTTP 502)" >&2; exit 1; }
 missing() { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
-filter=""; path=""; raw=""
+filter=""; path=""; raw=""; api=""
 for a; do
   [ "$prev" = --jq ] && filter=$a
   [ "$prev" = -H ] && [ "$a" = "Accept: application/vnd.github.raw" ] && raw=1
   case $a in repos/*) path=${a#repos/theorem-labs/oss-verify/} ;; esac
+  case $a in repos/*|search/*|orgs/*|graphql) [ -n "$api" ] || api=${a%%\?*} ;; esac
   prev=$a
 done
+key=$(printf %s "$api" | tr -c 'A-Za-z0-9._-' _)
+if [ -n "$api" ] && [ -f "$STUB/answers/$key" ]; then
+  if [ -n "$filter" ]; then jq -r "$filter" "$STUB/answers/$key"; else cat "$STUB/answers/$key"; fi
+  exit 0
+fi
 case "$path" in
   "contents/docs/seeded-projects.tsv?ref=$STUB_BASE")
     [ -e "$STUB/table.tsv" ] || missing
@@ -153,17 +162,18 @@ def write_texts(stub, files, head, base=None):
 
 def terms(tmp_path, files, body=UNTICKED, head_repository="someone/oss-verify", association="NONE",
           author="someone", changed=None, api_head=HEAD, after_head=None, fail=False, table=TABLE, others=None,
-          no_yaml=False, base_program=True, merge_program=None):
+          no_yaml=False, base_program=True, merge_program=None, answers=None, base_files=None):
     """Run the check's step on pull request 7 from `head_repository` whose description is `body` and that changes
     `files` (each as `entry` takes it, with its texts as `texts` gives them; changed_files: `changed`, by default their
     number). The API gives `api_head` as its head, and `after_head` on every later read, docs/seeded-projects.tsv of the
-    base as `table` (None: a 404), and each other pull request of `others`, {number: pull request}. The step runs in
-    `tmp_path`, as in the checkout of the base: .github/scripts there is a link to this repository's, and there is no
-    src. With `no_yaml`, the step's PYTHONPATH names a directory whose yaml.py raises ImportError, as on a runner
-    without PyYAML. With `base_program` False, the base is older than .github/scripts/terms-accepted: its
-    .github/scripts is an empty directory. With `merge_program`, merge/ is the checkout of the merge commit: its
-    .github/scripts/terms-accepted has the text `merge_program`, and its .github/scripts/validate_rules is a link to
-    this repository's. Return (exit code, output, calls)."""
+    base as `table` (None: a 404), each other pull request of `others`, {number: pull request}, the text of each file
+    of `base_files`, {path: text}, at the base, and the JSON value of each read of `answers`, {path without its query:
+    value}. The step runs in `tmp_path`, as in the checkout of the base: .github/scripts there is a link to this
+    repository's, and there is no src. With `no_yaml`, the step's PYTHONPATH names a directory whose yaml.py raises
+    ImportError, as on a runner without PyYAML. With `base_program` False, the base is older than
+    .github/scripts/terms-accepted: its .github/scripts is an empty directory. With `merge_program`, merge/ is the
+    checkout of the merge commit: its .github/scripts/terms-accepted has the text `merge_program`, and its
+    .github/scripts/validate_rules is a link to this repository's. Return (exit code, output, calls)."""
     stub = tmp_path / "stub"
     stub.mkdir()
     (stub / "gh").write_text(STUB_GH)
@@ -181,6 +191,12 @@ def terms(tmp_path, files, body=UNTICKED, head_repository="someone/oss-verify", 
     write_texts(stub, files, HEAD, BASE)
     for number, other in (others or {}).items():
         (stub / f"pull.{number}.json").write_text(json.dumps(other))
+    for path, text in (base_files or {}).items():
+        (stub / "contents" / BASE / path).parent.mkdir(parents=True, exist_ok=True)
+        (stub / "contents" / BASE / path).write_text(text)
+    (stub / "answers").mkdir()
+    for path, value in (answers or {}).items():
+        (stub / "answers" / re.sub(r"[^A-Za-z0-9._-]", "_", path)).write_text(json.dumps(value))
     if table is not None:
         (stub / "table.tsv").write_text(table)
     if fail:
@@ -330,6 +346,105 @@ def test_a_record_need_not_change_the_project(tmp_path):
     assert RECORDED in out
     assert [call for call in calls if "pulls/9" in call] == [f"api repos/{REPOSITORY}/pulls/9"]
     assert not [call for call in calls if f"ref={'d' * 40}" in call]
+
+
+# A maintainer's approval of the head (Tewaro's rule of OSSV-1138: "Theorem-labs maintainer opens: then this only needs
+# the maintainer to approve"). The branch's description names no record. The API gives curl/curl, the repository that
+# projects/curl/project.yaml names, and triage.py's maintainer check reads daniel's role there: MAINTAINER makes him a
+# member of the owning organisation with a commit in the last 12 months (OK), and NOT_A_MAINTAINER shows no role and no
+# commit (FAIL).
+NO_LINE = "Carries the adoption of curl. A maintainer of curl approves it here.\n"
+CURL = {"full_name": "curl/curl", "owner": {"login": "curl"}, "fork": False}
+MAINTAINER = {"search/issues": {"items": [{"author_association": "MEMBER"}]},
+              "repos/curl/curl/commits": [{"sha": "e" * 40}], "repos/curl/curl/contributors": [{"login": "daniel"}]}
+NOT_A_MAINTAINER = {"search/issues": {"items": []}, "repos/curl/curl/commits": [],
+                    "repos/curl/curl/contributors": [{"login": "curl"}],
+                    "graphql": {"data": {"repository": {"pullRequests": {"nodes": []}}}}}
+APPROVED = (f"daniel approved the head commit {HEAD} in review 101, and is shown to maintain curl/curl (member of the "
+            "owning organisation; 1 commits in the last 12 months; #1 contributor), the repository of curl: the "
+            "adoption of curl is recorded.")
+NO_APPROVAL = (f"No review by a person who did not open this pull request approves its head commit {HEAD}, as their "
+               "newest decision: no maintainer's approval counts.")
+
+
+def review(login="daniel", state="APPROVED", commit=HEAD, kind="User", number=101, at="2026-12-04T20:47:39Z"):
+    """A review of pull request 7, as the API gives it."""
+    return {"id": number, "state": state, "commit_id": commit, "submitted_at": at, "user": {"login": login, "type": kind}}
+
+
+def approved(tmp_path, reviews, standing=MAINTAINER, body=NO_LINE, **arguments):
+    """Run the step on the branch that adopts curl (`branch`), whose reviews are `reviews`, and on which triage.py's
+    maintainer check reads `standing`."""
+    answers = {f"repos/{REPOSITORY}/pulls/7/reviews": reviews, "repos/curl/curl": CURL, **standing}
+    return branch(tmp_path, body=body, answers=answers, **arguments)
+
+
+@pytest.mark.parametrize("reviews", [
+    [review()],
+    [review(), review("alice", state="CHANGES_REQUESTED", number=102, at="2026-12-04T21:00:00Z")],
+    [review(), review(state="COMMENTED", number=102, at="2026-12-04T21:00:00Z")],
+    [review(state="CHANGES_REQUESTED", number=100, at="2026-12-04T20:00:00Z"), review()],
+], ids=["one approval", "another reviewer asks for changes", "a later comment", "an approval after changes asked"])
+def test_a_branch_that_adopts_a_seeded_project_passes_when_a_maintainer_approves_its_head(tmp_path, reviews):
+    code, out, calls = approved(tmp_path, reviews)
+    assert code == 0, out
+    assert APPROVED in out
+    assert NO_RECORD not in out
+    # The maintainer check reads daniel's role on curl/curl, and no record is read.
+    assert "api search/issues?q=repo%3Acurl%2Fcurl+author%3Adaniel&per_page=1" in calls
+    assert not [call for call in calls if "pulls/9" in call]
+
+
+def test_a_maintainers_approval_counts_for_a_project_copied_from_its_seed(tmp_path):
+    # #336's shape: projects/curl/ is added, and seeds/curl/ stays. The base has no projects/curl/project.yaml, so its
+    # seeds/curl/project.yaml names the repository.
+    files = [{"filename": "projects/curl/project.yaml", "status": "added", "head": ADOPTED},
+             {"filename": "projects/curl/build.sh", "status": "added"}]
+    code, out, calls = approved(tmp_path, [review()], files=files, base_files={"seeds/curl/project.yaml": SEED})
+    assert code == 0, out
+    assert APPROVED in out
+    assert (f"api -H Accept: application/vnd.github.raw repos/{REPOSITORY}/contents/seeds/curl/project.yaml?ref={BASE}"
+            in calls)
+
+
+@pytest.mark.parametrize("reviews, standing, files, why", [
+    ([review(commit="b" * 40)], MAINTAINER, None, NO_APPROVAL),
+    ([review("curl-bot[bot]", kind="Bot")], MAINTAINER, None, NO_APPROVAL),
+    ([review("maintainer")], MAINTAINER, None, NO_APPROVAL),
+    ([review(), review(state="CHANGES_REQUESTED", number=102, at="2026-12-04T21:00:00Z")], MAINTAINER, None,
+     NO_APPROVAL),
+    ([review(), review(state="DISMISSED", number=102, at="2026-12-04T21:00:00Z")], MAINTAINER, None, NO_APPROVAL),
+    ([], MAINTAINER, None, NO_APPROVAL),
+    ([review()], NOT_A_MAINTAINER, None,
+     f"Review 101 by daniel approves the head commit {HEAD}, but daniel is not shown to maintain curl/curl: no "
+     "maintainer role visible; 0 commits in the last 12 months; not in the top 100 contributors."),
+    ([review()], {}, None,
+     f"Review 101 by daniel approves the head commit {HEAD}, but the role of daniel on curl/curl could not be read: "
+     "ApiError."),
+    ([review()], MAINTAINER, [{**adoption(), "head": adoption()["head"].replace("curl/curl", "daniel/curl")}],
+     "No maintainer's approval counts for curl: the repo of projects/curl/project.yaml names daniel/curl at the head, "
+     "and projects/curl/project.yaml of the base names curl/curl."),
+], ids=["an approval of an older commit", "a bot's approval", "the author's own approval",
+        "taken back by a later request for changes", "dismissed", "no review", "a reviewer who is not a maintainer",
+        "a role that cannot be read", "a head that names another repository"])
+def test_an_approval_that_does_not_count_needs_the_record(tmp_path, reviews, standing, files, why):
+    code, out, _ = approved(tmp_path, reviews, standing=standing, files=files)
+    assert code == 1, out
+    assert why in out
+    assert "the adoption of curl is recorded" not in out
+    assert NO_RECORD in out
+
+
+def test_a_maintainers_approval_counts_for_each_project_it_adopts(tmp_path):
+    # daniel maintains curl/curl, and GitHub finds no abseil-cpp/abseil-cpp: abseil-cpp has no maintainer's approval,
+    # so the branch needs the record.
+    files = [adoption(), adoption("abseil-cpp", "security@abseil.example")]
+    code, out, _ = approved(tmp_path, [review()], files=files)
+    assert code == 1, out
+    assert APPROVED in out
+    assert (f"Review 101 by daniel approves the head commit {HEAD}, but abseil-cpp/abseil-cpp is not found on GitHub, "
+            "or not public.") in out
+    assert "::error::This branch adopts abseil-cpp, curl, which docs/seeded-projects.tsv marks seeded." in out
 
 
 @pytest.mark.parametrize("base, head", [
