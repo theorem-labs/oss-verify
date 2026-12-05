@@ -26,7 +26,8 @@ template. Else it passes when the pull request changes no file under projects/, 
 such a pull request enrolls nothing (terms.yaml). Else it fails.
 
 From a branch of this repository. Only an account with write access can push a branch, so the branch needs no box of
-its own. But it needs the adopter's record of the terms when it adopts a seeded project. The program reads the
+its own. But it needs a record of the terms when it adopts a seeded project: a maintainer's approval of its head
+commit, or the adopter's pull request from their fork (below). The program reads the
 projects/<name>/project.yaml that the pull request changes and does not remove, under its new name only, of each
 project that docs/seeded-projects.tsv of the base marks yes in its second column. It loads the text of that file at
 the head and the text of the same path at the base, with load of validate_rules/validate.py, the reader of oss-verify
@@ -51,7 +52,26 @@ projects/, which enrollment refuses if it changes seeds/. So an address gets int
 projects/<name>/project.yaml, where this program reads it. A branch that moves seeds/<name>/ into projects/<name>/ and
 sets a contact adopts the project: at the base, projects/<name>/project.yaml is not there or has n/a.
 
-The record is the first line of the branch's description that is "Adoption: #<number>" or
+A maintainer's approval is the first record: "Theorem-labs maintainer opens: then this only needs the maintainer to
+approve" (Tewaro, dispatch://OSSV-1138/comment/0b2af51c-abe6-49a1-89c1-2679f8047a7d). The branch has it when, for each
+project that it adopts, a maintainer of that project approved the pull request at its head commit. The program reads
+every review of the pull request. Of each reviewer's reviews in a state of DECIDING_STATES of approval.py (APPROVED,
+CHANGES_REQUESTED, DISMISSED), the newest, by submitted_at and then id, counts, as approval.py reads them: a later
+request for changes, or the dismissal of the approval, takes the approval back, and a review that only comments does
+not. It counts when it is APPROVED, its commit_id is HEAD_SHA, and its reviewer is of type User (an App is of type Bot),
+has a login of the shape of approval.LOGIN with no [bot], and is not the pull request's author. The project's
+repository is the github.com repository that the repo of projects/<name>/project.yaml names at the head. The base
+must name the same one for it, by owner and name in any case (the commit after # may differ): in
+projects/<name>/project.yaml, else in seeds/<name>/project.yaml. So a branch cannot point the project at another
+repository whose maintainer approves. The reviewer must pass triage.py's maintainer check (maintainer_row, the row
+"Opened by an active maintainer" of the triage table) on that repository, as standing of .github/scripts/enroll-dispatch
+reads it for the author of an enrollment: only its OK passes, and a fork, a repository that GitHub does not find, or a
+read that fails, does not. maintainer_row reads through GhApi, the gh api of this program, with the same token. The
+program prints who approved, in which review. It imports approval.py only once it has read the reviews, and reads
+more than the reviews, and imports triage.py, only once a review approves the head. A review runs nothing: an edit of
+the description runs this check again (terms.yaml).
+
+Without that approval, the record is the first line of the branch's description that is "Adoption: #<number>" or
 "Adoption: https://github.com/<this repository>/pull/<number>", with spaces after it or none. It names the adopter's
 pull request. That pull request must come from a fork (a deleted fork has no head repository), must not be opened by a
 bot, must tick the box, and must name projects/<name> in its description for each project that the branch adopts, and
@@ -61,10 +81,11 @@ Both paths read the files of the pull request with changed_files: every page, of
 are read. A read that fails, a list over the API's 3000 files, or a head that moves, decides nothing. On a branch,
 that fails the check. From a fork, the box is then needed.
 
-Each value that the API gives (a description, a file name, the text of a file, a login) is data. The program only
-compares it and prints it. No shell reads it: each argument of gh is a word of its own. The text of a file goes to
+Each value that the API gives (a description, a file name, the text of a file, a login, a review) is data. The program
+only compares it and prints it. No shell reads it: each argument of gh is a word of its own. The text of a file goes to
 yaml.safe_load only, which makes only plain data and runs no code. A project name goes into an API path only when
-validate.NAME matches it, and the number of the record only when it is digits.
+validate.NAME matches it, the number of the record only when it is digits, the owner and the name of a repository only
+quoted, after triage.GITHUB_REPO matches them, and a reviewer's login only after approval.LOGIN matches it.
 """
 import json
 import os
@@ -73,6 +94,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from urllib.parse import quote, urlencode
 
 # The most files that the API lists for a pull request.
 LISTED = 3000
@@ -95,6 +117,9 @@ NUMBER = re.compile(r"[0-9]+")
 SPACES = re.compile(r"[ \t\n\r]*")
 # What a read of a file gives: the text, no file (HTTP 404), or another failure.
 READ, MISSING, FAILED = "read", "missing", "failed"
+# The fields of a review that a maintainer's approval needs (the top of this file).
+REVIEW_FIELDS = ".[] | {id, state, commit_id, submitted_at, user: {login: .user.login, type: .user.type}}"
+HTTP_STATUS = re.compile(rb"\(HTTP ([0-9]{3})\)")
 
 
 def error(message):
@@ -274,6 +299,160 @@ def enrolls(files):
                for file in files for name in (file["filename"], file.get("previous_filename")))
 
 
+def head_approvals(repository, pr, head, author):
+    """Each review of pull request `pr` that approves the commit `head` and is its reviewer's newest decision, by a User
+    who is not `author` (the top of this file): [(login, review id)], newest first. None when the reviews cannot be
+    read."""
+    run = gh("--paginate", f"repos/{repository}/pulls/{pr}/reviews?per_page=100", "--jq", REVIEW_FIELDS)
+    reviews = json_values(run.stdout) if run.returncode == 0 else None
+    if reviews is None:
+        return None
+    from approval import DECIDING_STATES, LOGIN, time_of
+    newest = {}   # each reviewer's newest review of DECIDING_STATES, by login in lower case
+    for review in reviews:
+        login, review_id = field(review, "user", "login"), field(review, "id")
+        if not isinstance(login, str) or type(review_id) is not int or field(review, "state") not in DECIDING_STATES:
+            continue
+        order = (time_of(review.get("submitted_at")) or "", review_id)
+        if login.lower() not in newest or order > newest[login.lower()][0]:
+            newest[login.lower()] = (order, review)
+    found = []
+    for _, review in sorted(newest.values(), key=lambda pair: pair[0], reverse=True):
+        login = review["user"]["login"]
+        if review.get("state") == "APPROVED" and review.get("commit_id") == head \
+                and field(review, "user", "type") == "User" and login.lower() != author.lower() \
+                and LOGIN.fullmatch(login) and not login.endswith("[bot]"):
+            found.append((login, review["id"]))
+    return found
+
+
+class GhApi:
+    """The reads of triage.GitHub that triage.maintainer_row makes (get, find and graphql), through gh api, as each
+    other read of this program. A read that fails raises triage.ApiError with its HTTP status, or 0."""
+
+    def __init__(self, triage):
+        self.triage = triage
+
+    def answer(self, path, *arguments):
+        run = gh(*arguments)
+        if run.returncode != 0:
+            status = HTTP_STATUS.search(run.stderr)
+            raise self.triage.ApiError("GitHub API", int(status[1]) if status else 0, path)
+        try:
+            return json.loads(run.stdout or b"{}")
+        except ValueError:
+            raise self.triage.ApiError("GitHub API", 0, path, "no JSON") from None
+
+    def get(self, path, **params):
+        query = urlencode({key: value for key, value in params.items() if value is not None})
+        url = f"{path}?{query}" if query else path
+        return self.answer(url, url)
+
+    def find(self, path, **params):
+        try:
+            return self.get(path, **params)
+        except self.triage.ApiError as error:
+            if error.status == 404:
+                return None
+            raise
+
+    def graphql(self, query, **variables):
+        fields = [word for key, value in variables.items()
+                  for word in ("-F" if isinstance(value, int) else "-f", f"{key}={value}")]
+        answer = self.answer("graphql", "graphql", "-f", f"query={query}", *fields)
+        if not isinstance(answer, dict) or not answer.get("data"):
+            raise self.triage.ApiError("GitHub API", 0, "graphql", "query refused")
+        return answer["data"]
+
+
+def repository_named(validate, triage, directory):
+    """The github.com repository (owner, name), in lower case, that the repo of directory/project.yaml names, or
+    None."""
+    try:
+        config = validate.load(directory)
+    except ValueError:
+        return None
+    repo = config.get("repo") if isinstance(config, dict) else None
+    match = triage.GITHUB_REPO.fullmatch(repo) if isinstance(repo, str) else None
+    return (match[1].lower(), match[2].lower()) if match else None
+
+
+def upstream(validate, triage, repository, name, head, base, directory):
+    """The repository (owner, name) of the project `name` (the top of this file), and '', or None and why not."""
+    path = f"projects/{name}/project.yaml"
+    if fetch(repository, head, path, directory) != READ:
+        return None, f"{path} of this pull request could not be read"
+    at_head = repository_named(validate, triage, directory)
+    if at_head is None:
+        return None, f"the repo of {path} of this pull request is not a github.com repository"
+    where, read = path, fetch(repository, base, path, directory)
+    if read == MISSING:
+        where = f"seeds/{name}/project.yaml"
+        read = fetch(repository, base, where, directory)
+    if read != READ:
+        return None, f"{where} of the base branch could not be read"
+    at_base = repository_named(validate, triage, directory)
+    if at_base != at_head:
+        return None, (f"the repo of {path} names {'/'.join(at_head)} at the head, and {where} of the base names "
+                      f"{'/'.join(at_base) if at_base else 'no github.com repository'}")
+    return at_head, ""
+
+
+def maintains(triage, api, slug, login):
+    """('', evidence) when triage.py's maintainer check passes for `login` on the github.com repository `slug` (owner,
+    name), else (why not, ''), as standing of .github/scripts/enroll-dispatch decides for an enrollment's author: a
+    fork, a repository that GitHub does not find, or a read that fails, does not pass."""
+    owner, name = slug
+    try:
+        meta = api.find(f"repos/{quote(owner, safe='')}/{quote(name, safe='')}")
+        if not isinstance(meta, dict) or not isinstance(meta.get("full_name"), str):
+            return f"{owner}/{name} is not found on GitHub, or not public", ""
+        if meta.get("fork") is not False:
+            return f"{meta['full_name']} is a fork, so owning it shows nothing", ""
+        mark, evidence = triage.maintainer_row(api, meta["full_name"], meta, login)
+    except Exception as error:  # noqa: BLE001 - any failed read passes no one
+        return f"the role of {login} on {owner}/{name} could not be read: {type(error).__name__}", ""
+    if mark != triage.OK:
+        return f"{login} is not shown to maintain {meta['full_name']}: {evidence}", ""
+    return "", evidence
+
+
+def maintainer_approved(environ, adopted):
+    """Whether, for each project of `adopted`, a maintainer of its repository approved this pull request at its head
+    commit (the top of this file). It prints who, or why not."""
+    repository, head = environ["REPOSITORY"], environ["HEAD_SHA"]
+    approvals = head_approvals(repository, environ["PR"], head, environ["AUTHOR"])
+    if approvals is None:
+        print("The reviews of this pull request could not be read, so no maintainer's approval counts.")
+        return False
+    if not approvals:
+        print(f"No review by a person who did not open this pull request approves its head commit {head}, as their "
+              "newest decision: no maintainer's approval counts.")
+        return False
+    validate = import_validate()
+    import triage
+    api, approved = GhApi(triage), True
+    with tempfile.TemporaryDirectory() as directory:
+        directory = pathlib.Path(directory)
+        for name in sorted(adopted):
+            slug, why = upstream(validate, triage, repository, name, head, environ["BASE_SHA"], directory)
+            if slug is None:
+                print(f"No maintainer's approval counts for {name}: {why}.")
+                approved = False
+                continue
+            for login, review in approvals:
+                why, evidence = maintains(triage, api, slug, login)
+                if not why:
+                    print(f"{login} approved the head commit {head} in review {review}, and is shown to maintain "
+                          f"{'/'.join(slug)} ({evidence}), the repository of {name}: the adoption of {name} is "
+                          "recorded.")
+                    break
+                print(f"Review {review} by {login} approves the head commit {head}, but {why}.")
+            else:
+                approved = False
+    return approved
+
+
 def branch(environ):
     """The check of a branch of this repository: its exit status."""
     repository, pr, body = environ["REPOSITORY"], environ["PR"], environ["BODY"]
@@ -298,12 +477,16 @@ def branch(environ):
     if not adopted:
         print("Opened from this repository, and it adopts no seeded project: no terms box needed.")
         return 0
+    if maintainer_approved(environ, adopted):
+        return 0
     number = record_number(body, repository)
     if number is None:
-        fail(f"This branch adopts {', '.join(sorted(adopted))}, which docs/seeded-projects.tsv marks seeded. Name the "
-             "adopter's pull request from their fork on a line 'Adoption: #<number>' of this description. That pull "
-             "request must tick 'I accept the OSS Verify terms' and name projects/<name> in its description for each "
-             "project that this branch adopts, and no other project. Editing the description runs this check again.")
+        fail(f"This branch adopts {', '.join(sorted(adopted))}, which docs/seeded-projects.tsv marks seeded. Have a "
+             "maintainer of the repository that its repo names approve this pull request at its head commit, or "
+             "name the adopter's pull request from their fork on a line 'Adoption: #<number>' of this description. "
+             "That pull request must tick 'I accept the OSS Verify terms' and name projects/<name> in its description "
+             "for each project that this branch adopts, and no other project. Editing the description runs this check "
+             "again.")
     if number == pr:
         fail("The line Adoption: names this pull request itself. Name the adopter's pull request from their fork.")
     record = read_json(f"repos/{repository}/pulls/{number}")
