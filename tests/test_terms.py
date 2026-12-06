@@ -4,9 +4,10 @@
 
 The check needs the box that accepts the OSS Verify terms in an enrollment's description, and no box for a pull request
 that changes no file under projects/, which enrolls nothing. A branch of this repository that adopts a seeded project
-passes when a maintainer of the project's repository approves its head commit, or names the adopter's pull request from
-their fork, which ticks the box and names the project: their record that they accept the terms. The step runs
-.github/scripts/terms-accepted, which reads the addresses that get findings as
+passes when a maintainer of the project's repository approves its head commit, or an earlier commit of it where
+projects/<name>/ is the same, or names the adopter's pull request from their fork, which ticks the box and names the
+project: their record that they accept the terms. The step runs .github/scripts/terms-accepted, which reads the
+addresses that get findings as
 oss-verify validate reads them: with load and finding_addresses of validate_rules.validate, the copy of
 oss_verify.validate beside it. The step runs in a temporary directory, as in the checkout of the base, where
 .github/scripts is a link to this repository's, and which has no src/: the program loads no code from it.
@@ -445,6 +446,132 @@ def test_a_maintainers_approval_counts_for_each_project_it_adopts(tmp_path):
     assert (f"Review 101 by daniel approves the head commit {HEAD}, but abseil-cpp/abseil-cpp is not found on GitHub, "
             "or not public.") in out
     assert "::error::This branch adopts abseil-cpp, curl, which docs/seeded-projects.tsv marks seeded." in out
+
+
+# An approval of an earlier commit of the branch (Tewaro, OSSV-1138: "why does yagiz need to approve again ... it's the
+# same code"). daniel approved commit OLD. Updating the branch from main made HEAD, a commit after it; GitHub may
+# have dismissed the approval as stale then. projects/curl/ is the tree SAME_TREE at HEAD.
+OLD = "b" * 40
+SAME_TREE = "1" * 40
+# The review_dismissed events of the issue timeline, as the API gives them, of review 101: GitHub's on a push (the
+# pushed commit, no message), GitHub's on a change of the merge base (its message, no commit), and a person's (their
+# message). The API's events of pull requests #302 and #303 have the first two shapes.
+ON_PUSH = {"state": "approved", "review_id": 101, "dismissal_message": None, "dismissal_commit_id": HEAD}
+ON_BASE = {"state": "approved", "review_id": 101, "dismissal_message": "The merge-base changed after approval."}
+BY_A_PERSON = {"state": "approved", "review_id": 101, "dismissal_message": "Dismissed: the maintainer withdrew it."}
+NOT_SAME = (f"Review 101 by daniel approved commit {OLD}, but projects/curl/ there is not the same as at the head "
+            f"commit {HEAD}, or could not be read.")
+
+
+def earlier(old_tree=SAME_TREE, status="ahead", dismissals=()):
+    """For `standing`: compare from OLD to HEAD gives `status`, the git trees give projects/curl/ as SAME_TREE at HEAD
+    and as `old_tree` at OLD, and the timeline of pull request 7 has a review_dismissed event for each of `dismissals`
+    (the dismissed_review of each), after a review and a commit."""
+    answers = {f"repos/{REPOSITORY}/compare/{OLD}...{HEAD}": {"status": status},
+               f"repos/{REPOSITORY}/issues/7/timeline": [
+                   {"event": "reviewed", "id": 101, "state": "approved", "commit_id": OLD},
+                   {"event": "committed", "sha": HEAD},
+                   *({"event": "review_dismissed", "dismissed_review": dismissed} for dismissed in dismissals)]}
+    for commit, projects, curl in ((HEAD, "2" * 40, SAME_TREE), (OLD, "3" * 40, old_tree)):
+        answers[f"repos/{REPOSITORY}/git/trees/{commit}"] = {"tree": [
+            {"path": "projects", "type": "tree", "sha": projects}, {"path": "seeds", "type": "tree", "sha": "4" * 40}]}
+        answers[f"repos/{REPOSITORY}/git/trees/{projects}"] = {"tree": [
+            {"path": "abseil-cpp", "type": "tree", "sha": "5" * 40}, {"path": "curl", "type": "tree", "sha": curl}]}
+    return {**MAINTAINER, **answers}
+
+
+def recorded(dismissed=""):
+    """What the step prints for daniel's approval of OLD in review 101."""
+    return (f"daniel approved commit {OLD} in review 101{dismissed}. projects/curl/ there is the same as at the head "
+            f"commit {HEAD} (tree {SAME_TREE}). daniel is shown to maintain curl/curl (member of the owning "
+            "organisation; 1 commits in the last 12 months; #1 contributor), the repository of curl: the adoption of "
+            "curl is recorded.")
+
+
+@pytest.mark.parametrize("status", ["ahead", "identical"])
+def test_an_approval_of_an_earlier_commit_with_the_same_project_files_counts(tmp_path, status):
+    code, out, calls = approved(tmp_path, [review(commit=OLD)], standing=earlier(status=status))
+    assert code == 0, out
+    assert recorded() in out
+    assert NO_RECORD not in out
+    assert f"api repos/{REPOSITORY}/compare/{OLD}...{HEAD} --jq .status" in calls
+    # An approval that GitHub did not dismiss needs no timeline.
+    assert not [call for call in calls if "timeline" in call]
+
+
+@pytest.mark.parametrize("standing", [earlier(old_tree="6" * 40), {**earlier(), f"repos/{REPOSITORY}/git/trees/{OLD}": {
+    "tree": [{"path": "seeds", "type": "tree", "sha": "4" * 40}]}}], ids=["changed", "not there"])
+def test_an_approval_of_an_earlier_commit_with_other_project_files_does_not_count(tmp_path, standing):
+    code, out, _ = approved(tmp_path, [review(commit=OLD)], standing=standing)
+    assert code == 1, out
+    assert NOT_SAME in out
+    assert "the adoption of curl is recorded" not in out
+    assert NO_RECORD in out
+
+
+@pytest.mark.parametrize("status", ["diverged", "behind"])
+def test_an_approval_of_a_commit_that_is_not_before_the_head_does_not_count(tmp_path, status):
+    code, out, _ = approved(tmp_path, [review(commit=OLD)], standing=earlier(status=status))
+    assert code == 1, out
+    assert (f"Review 101 by daniel is of commit {OLD}, which is not the head commit {HEAD} or a commit before it, or "
+            "could not be compared with it: it does not count.") in out
+    assert NO_APPROVAL in out
+    assert NO_RECORD in out
+
+
+@pytest.mark.parametrize("dismissed", [ON_PUSH, ON_BASE], ids=["on a push", "on a change of the merge base"])
+def test_an_approval_that_github_dismissed_as_stale_counts_with_the_same_project_files(tmp_path, dismissed):
+    code, out, calls = approved(tmp_path, [review(commit=OLD, state="DISMISSED")],
+                                standing=earlier(dismissals=[dismissed]))
+    assert code == 0, out
+    assert recorded(", which GitHub dismissed as stale") in out
+    assert f"api --paginate repos/{REPOSITORY}/issues/7/timeline?per_page=100" in " ".join(calls)
+
+
+def test_an_approval_that_github_dismissed_as_stale_does_not_count_with_other_project_files(tmp_path):
+    code, out, _ = approved(tmp_path, [review(commit=OLD, state="DISMISSED")],
+                            standing=earlier(old_tree="6" * 40, dismissals=[ON_BASE]))
+    assert code == 1, out
+    assert NOT_SAME in out
+    assert NO_RECORD in out
+
+
+NOT_STALE = ("Review 101 by daniel was dismissed, but not by GitHub as stale on a push or a change of the merge base: "
+             "it does not count.")
+
+
+@pytest.mark.parametrize("dismissals, why", [
+    ([BY_A_PERSON], NOT_STALE),
+    ([{**BY_A_PERSON, "dismissal_message": "The base branch was changed."}], NOT_STALE),
+    ([{**ON_PUSH, "state": "changes_requested"}], NOT_STALE),
+    ([ON_PUSH, BY_A_PERSON], NOT_STALE),
+    ([{**ON_PUSH, "review_id": 100}], NOT_STALE),
+    (None, "Review 101 by daniel was dismissed, and the timeline of this pull request, which tells who dismissed it, "
+           "could not be read: it does not count."),
+], ids=["by a person", "a change of the base branch", "a request for changes dismissed", "also by a person",
+        "another review's dismissal", "a timeline that cannot be read"])
+def test_a_dismissal_that_is_not_githubs_as_stale_takes_the_approval_back(tmp_path, dismissals, why):
+    standing = earlier(dismissals=dismissals or [])
+    if dismissals is None:
+        del standing[f"repos/{REPOSITORY}/issues/7/timeline"]
+    code, out, _ = approved(tmp_path, [review(commit=OLD, state="DISMISSED")], standing=standing)
+    assert code == 1, out
+    assert why in out
+    assert NO_APPROVAL in out
+    assert "the adoption of curl is recorded" not in out
+    assert NO_RECORD in out
+
+
+@pytest.mark.parametrize("first", [review(commit=OLD), review(commit=OLD, state="DISMISSED")],
+                         ids=["an approval", "an approval that GitHub dismissed as stale"])
+def test_a_later_request_for_changes_takes_an_earlier_approval_back(tmp_path, first):
+    later = review(state="CHANGES_REQUESTED", number=102, at="2026-12-04T21:00:00Z")
+    code, out, calls = approved(tmp_path, [first, later], standing=earlier(dismissals=[ON_BASE]))
+    assert code == 1, out
+    assert NO_APPROVAL in out
+    assert "the adoption of curl is recorded" not in out
+    assert NO_RECORD in out
+    assert not [call for call in calls if "compare" in call or "timeline" in call]
 
 
 @pytest.mark.parametrize("base, head", [
