@@ -2188,7 +2188,7 @@ def executable_of(sections, loads, symbols):
 
 
 def fake_linker(cwd, ro_end=0x10300, misplace=None, extra_load=False, backward=None, far=None, grown=None,
-                far_once=None, unrelaxed=None, hidden=(), made=None, relaxed=None, placed=None):
+                far_once=None, unrelaxed=None, hidden=(), made=None, relaxed=None, placed=None, data_lines=False):
     """The commands of the append mode (layout.run), with a stand-in for the compiler driver and lld, in `cwd`. For
     -###, the linker's line. Else a link of the objects and archives the command names: it lays out their .text
     sections one after another in input order, or as an append script puts them (each pattern's sections from the
@@ -2207,7 +2207,9 @@ def fake_linker(cwd, ro_end=0x10300, misplace=None, extra_load=False, backward=N
     of hidden visibility as a local one, and it has the symbols `made` ({name: address}) that the linker makes, which
     no object defines. `placed`, a dict, gets after each link {(the sha256 of the object or archive member, section):
     address} of its .text sections: which object's section each address holds, which the map does not tell for two
-    archive members of one name."""
+    archive members of one name. With `data_lines`, the map also lists each .rodata and .data section of the objects,
+    as lld's map does (tests/fixtures/link-record/*/map.gz): the .rodata ones in front of .text, from 0x10100, and the
+    .data ones after .fini_array, each in input order."""
     extra = unrelaxed or {}
     scripted = []
 
@@ -2217,6 +2219,7 @@ def fake_linker(cwd, ro_end=0x10300, misplace=None, extra_load=False, backward=N
         found = []  # (pattern's file, the map's name, section, size, alignment)
         owners = []  # the sha256 of the object or member of each of found
         tls = []  # (the map's name, section, size, alignment)
+        listed = []  # with data_lines, each .rodata and .data section: (the map's name, section, size, alignment)
         for word in words[1:]:
             if word.endswith(".o"):
                 members = [(word, word, (cwd / word).read_bytes())]
@@ -2230,6 +2233,8 @@ def fake_linker(cwd, ro_end=0x10300, misplace=None, extra_load=False, backward=N
                 found += [(file, named, s.name, s.size, s.align) for s in sections if layout.is_text(s.name)]
                 owners += [hashlib.sha256(data).hexdigest() for s in sections if layout.is_text(s.name)]
                 tls += [(named, s.name, s.size, s.align) for s in sections if s.flags & 0x400]
+                listed += [(named, s.name, s.size, s.align) for s in sections
+                           if data_lines and s.name.startswith((".rodata", ".data"))]
 
         def linked(k):
             name = found[k][2][len(".text."):]
@@ -2277,7 +2282,13 @@ def fake_linker(cwd, ro_end=0x10300, misplace=None, extra_load=False, backward=N
             thread_local.append((at, named, section, size, align))
             at += size
         rw = rw or (at + 0xFFF) // 0x1000 * 0x1000 + at % 0x1000
-        lines = [f"{text:>16x} {text:>16x} {end - text:>8x} {4:>5} .text\n"]
+        lines, front = [], 0x10100
+        for named, section, size, align in listed:
+            if section.startswith(".rodata"):
+                front = (front + align - 1) // align * align
+                lines.append(map_line(front, size, align, f"{named}:({section})"))
+                front += size
+        lines.append(f"{text:>16x} {text:>16x} {end - text:>8x} {4:>5} .text\n")
         for k in sorted(addresses, key=lambda k: (addresses[k], k)):
             _, named, section, _, align = found[k]
             shift = 0x10 if script and section == f".text.{misplace}" else 0
@@ -2285,6 +2296,12 @@ def fake_linker(cwd, ro_end=0x10300, misplace=None, extra_load=False, backward=N
             lines.append(map_line(addresses[k] + shift, linked(k) + more, align, f"{named}:({section})"))
         lines += [map_line(address, size, align, f"{named}:({section})")
                   for address, named, section, size, align in thread_local]
+        after = rw + 0x10  # past .init_array and .fini_array
+        for named, section, size, align in listed:
+            if section.startswith(".data"):
+                after = (after + align - 1) // align * align
+                lines.append(map_line(after, size, align, f"{named}:({section})"))
+                after += size
         mapping = next(w[len("-Wl,-Map="):] for w in words if w.startswith("-Wl,-Map="))
         pathlib.Path(mapping).write_text("".join(lines))
         loads = [(0x10000, ro_end - 0x10000, 4), (text, end - text, 5), (rw, 16, 6)]
@@ -3578,6 +3595,106 @@ def test_append_exits_2_naming_the_error_when_the_machine_fails_a_write_of_its_g
     assert capsys.readouterr().err == f"layout.py append: {planted}\n"
     assert not (tmp_path / "placement.tsv").exists()
     assert (tmp_path / "script.ld").exists()
+
+
+@pytest.mark.parametrize("file, name, field, first", [
+    ("c\tx.o", "extra", "c\tx.o", ""), ("c.o", "a\tb", ".text.a\tb", ""),
+    ('c"\tx.o', "extra", 'c"\tx.o',
+     "'c\"\\tx.o' holds a double quote or a line break, which a linker script cannot name; ")])
+def test_append_falls_back_with_no_placement_when_a_file_or_section_name_holds_a_tab(tmp_path, monkeypatch, capsys,
+                                                                                    file, name, field, first):
+    # The change adds an object whose file name, or the name of whose .text section, holds a tab, which no line of
+    # placement.tsv can hold (tsv). append falls back to its normal link, as for a name that the script cannot quote,
+    # and never stops the link: it exits 0, writes no script and no placement.tsv (it removes one that is there), so
+    # that link-fuzz-target leaves the link's record out, and prints one line that names the field. A name that the
+    # script cannot quote either gives both reasons.
+    def files(new):
+        found = sources(new)
+        if new:
+            found[file] = relocatable([(name, b"\7" * 0x10, 4, [])])
+        return found
+    entry = link_setup(tmp_path, monkeypatch, files, COMMAND, relaxed={"entry": 4})
+    (tmp_path / "placement.tsv").write_text("an earlier link's\n")
+    assert run_append(tmp_path, entry, COMMAND + [file]) == 0
+    assert capsys.readouterr().err == (f"layout.py append: fuzz (plain): normal link: {first}placement.tsv cannot "
+                                       f"name a section: {field!r} holds a tab or a line break\n")
+    assert not (tmp_path / "script.ld").exists()
+    assert not (tmp_path / "placement.tsv").exists()
+
+
+def collected(root):
+    """layout.py collect of root/builds/plain/, the $OUT of a build whose fuzz target fuzz is the link that
+    link-fuzz-target makes after an append link in `root` (final_check's), with the record that record_link keeps of
+    it: the map that it holds (record_map), inputs.tsv and the store of each file of root/work that the map names, and
+    append's wraps and placement.tsv. The tree is root/tree. Its exit status."""
+    links, name = root / "links", "check" if (root / "script.ld").exists() else "probe"
+    binary = (links / name).read_bytes()
+    raw = root / "builds" / "plain"
+    record, store = raw / ".records" / sha(binary), raw / ".records" / "store"
+    for directory in (raw / ".stripped", record, store):
+        directory.mkdir(parents=True)
+    (raw / "fuzz").write_bytes(binary)
+    (raw / ".stripped" / sha(binary)).write_bytes(binary[:300])
+    mapping = layout.record_map((links / f"{name}.map").read_bytes())
+    (record / "map").write_bytes(mapping)
+    rows = []
+    for file in sorted({line.file for line in layout.read_map(layout.text_of(mapping))}):
+        data = (root / "work" / file).read_bytes()
+        rows.append(f"{file}\t{root / 'work' / file}\t{sha(data)}\t{len(data)}\n")
+        (store / sha(data)).write_bytes(data)
+    (record / "inputs.tsv").write_text("".join(rows))
+    for file in ("wraps", "placement.tsv"):
+        shutil.copyfile(root / file, record / file)
+    return layout.main(["collect", str(root / "builds"), str(root / "tree")])
+
+
+EXTRA = [("extra", b"\7" * 0x10, 4, [])]
+
+
+@pytest.mark.parametrize("file, functions, section", [
+    ("c.o", EXTRA, ".data.a\tb"), ("c.o", EXTRA, ".rodata.a\tb"), ("c.o", EXTRA, ".tdata.a\tb"),
+    ("d\tx.o", [], ".data.d")])
+def test_append_falls_back_with_its_placement_when_a_tab_is_in_another_name(tmp_path, monkeypatch, capsys, file,
+                                                                            functions, section):
+    # lld's map lists the .rodata and .data input sections too (tests/fixtures/link-record/*/map.gz), as fake_linker's
+    # does with data_lines. The change adds an object whose .data, .rodata or .tdata section has a tab in its name, or
+    # one with a tab in its file name and no .text section. placement.tsv, which names the .text input sections alone,
+    # can hold each of its lines, and sections.tsv cannot: append cannot make the entry of layout.py check's own
+    # decision, and falls back to its normal link with its placement.tsv (fallen_back), naming the field.
+    # link-fuzz-target keeps the link's record, and layout.py collect cannot read it: it exits 2 and writes no tree.
+    def files(new):
+        found = sources(new)
+        if new:
+            found[file] = relocatable(functions, [(section, bytes(8), 8, "v")])
+        return found
+    entry = link_setup(tmp_path, monkeypatch, files, COMMAND, relaxed={"entry": 4}, data_lines=True)
+    assert run_append(tmp_path, entry, COMMAND + [file]) == 0
+    field = file if "\t" in file else section
+    assert fallen_back(tmp_path, capsys) == (f"layout.py check could not read the layout: {field!r} holds a tab or a "
+                                             "line break")
+    assert collected(tmp_path) == 2
+    assert capsys.readouterr().err.startswith("layout.py collect: plain/fuzz: ")
+    assert not (tmp_path / "tree").exists()
+
+
+@pytest.mark.parametrize("file, functions, section", [
+    ("c.o", EXTRA, '.data.a"b'), ("c.o", EXTRA, '.rodata.a"b'), ('d"x.o', [], ".data.d")])
+def test_append_keeps_the_layout_when_a_name_that_the_script_does_not_name_holds_a_double_quote(
+        tmp_path, monkeypatch, capsys, file, functions, section):
+    # The script names the file and the name of each .text input section, and the output sections around .text
+    # (quotable), but no .data or .rodata input section. A double quote in the name of one, or in the name of a file
+    # with no .text section, is no fallback: append keeps the layout, and layout.py collect reads the link's record.
+    def files(new):
+        found = sources(new)
+        if new:
+            found[file] = relocatable(functions, [(section, bytes(8), 8, "v")])
+        return found
+    entry = link_setup(tmp_path, monkeypatch, files, COMMAND, relaxed={"entry": 4}, data_lines=True)
+    assert run_append(tmp_path, entry, COMMAND + [file]) == 0
+    assert appended(tmp_path, capsys)[".text.entry"][0] == "kept"
+    assert f":({section})" in (tmp_path / "links" / "check.map").read_text()
+    assert collected(tmp_path) == 0
+    assert (tmp_path / "tree" / "plain" / "fuzz" / "sections.tsv").exists()
 
 
 def test_a_kept_twin_is_at_its_own_members_base_address_when_lld_takes_the_members_in_another_order(tmp_path,

@@ -119,8 +119,9 @@ name: "Toolchain images: publish"
 # runs this file as it was at the first run, so a fix of this file takes a later push.
 #
 # A frame-pointer row of infra/toolchains.tsv names an image only after the image is published. Thus such a row comes in
-# a pull request after the push. A prebuilt row begins with its start image, which ghcr.io holds already, and a pull
-# request moves it to the image that publish-prebuilt published (toolchain-images.yaml's header).
+# a pull request after the push. A new prebuilt row names its start image (ghcr.io holds it already), or the image
+# that prebuilt makes when ghcr.io holds that image too (the state "current"). A pull request moves a row that names
+# its start image to the image that publish-prebuilt published (toolchain-images.yaml's header).
 
 # Each run is named after the run of Toolchain images whose completion started it, by that run's id and attempt: the
 # run's own commit is main's newest. This workflow runs only on workflow_run, so both values are always set; they are

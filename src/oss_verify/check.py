@@ -204,8 +204,8 @@ def ubsan_settings(job, toolchain):
     if check_build.ubsan_mode(toolchain) == "fixed":
         if job.ubsan_checks is not None:
             print(f"{job.name}: project.yaml sets ubsan_checks, but the toolchain {toolchain} keeps the release's "
-                  "fixed UBSan flags, so that its binaries are the release's. Leave out ubsan_checks, or build with a "
-                  "toolchain whose row in infra/toolchains.tsv says checks (docs/project-yaml.md#ubsan_checks).",
+                  "fixed UBSan flags. Leave out ubsan_checks, or build with a toolchain whose row in "
+                  "infra/toolchains.tsv says checks (docs/project-yaml.md#ubsan_checks).",
                   file=sys.stderr)
             sys.exit(2)
         return None
