@@ -12,6 +12,7 @@ import concurrent.futures
 import contextlib
 import dataclasses
 import hashlib
+import json
 import os
 import pathlib
 import re
@@ -906,31 +907,79 @@ def secret_mounts(instruction, variables=None):
     return ids
 
 
+def command_tail(instruction):
+    """The command part of a RUN instruction after `RUN` and any leading `--` options, preserving raw quoting."""
+    text = instruction.lstrip()
+    if len(text) < 3 or text[:3].upper() != "RUN" or (len(text) > 3 and not text[3].isspace()):
+        return ""
+    index, length = 3, len(text)
+    while index < length:
+        while index < length and text[index].isspace():
+            index += 1
+        if not text[index:].startswith("--"):
+            return text[index:]
+        quote = None
+        while index < length:
+            ch = text[index]
+            if quote is None:
+                if ch.isspace():
+                    break
+                if ch in ("'", '"'):
+                    quote = ch
+                elif ch == "\\" and index + 1 < length:
+                    index += 1
+            elif ch == quote:
+                quote = None
+            elif quote == '"' and ch == "\\" and index + 1 < length:
+                index += 1
+            index += 1
+    return ""
+
+
+def exec_argv(instruction):
+    """The argument vector of an exec-form RUN instruction (`RUN [...]`), or None for shell form or invalid JSON."""
+    tail = command_tail(instruction)
+    if not tail.startswith("["):
+        return None
+    try:
+        parsed = json.loads(tail)
+    except ValueError:
+        return None
+    if isinstance(parsed, list) and all(isinstance(item, str) for item in parsed):
+        return parsed
+    return None
+
+
 def runs_fetch_commit(instruction):
     """Whether this instruction runs fetch-commit: True, False, or None for "cannot be read".
 
     The command's own first word decides, so `echo "fetch-commit"` is not a fetch and `/usr/local/bin/fetch-commit`
-    is. None is for the forms this does not parse and must not guess at: an instruction that cannot be split or
-    carries a heredoc, and a command that runs another command (`sh -c "... fetch-commit ..."`), where whether a
-    fetch happens is inside a shell string. A review measured five valid Dockerfiles of those shapes whose real
-    fetch ran with no secret while the guard said they were mounted, so None is refused rather than assumed.
+    is. An exec-form `RUN [...]` is parsed as a JSON array of strings, just as Dockerfile/BuildKit does, falling
+    back to shell form if it is not valid JSON. None is for the forms this does not parse and must not guess at:
+    an instruction that cannot be split or carries a heredoc, and a command that runs another command
+    (`sh -c "... fetch-commit ..."` or `["sh", "-c", "..."]`), where whether a fetch happens is inside a shell
+    string. A review measured five valid Dockerfiles of those shapes whose real fetch ran with no secret while
+    the guard said they were mounted, so None is refused rather than assumed.
     """
     words = words_of(instruction)
     if words is None:
         return None if "fetch-commit" in (instruction or "") else False
     if not words or words[0].upper() != "RUN":
         return False
-    rest = [word for word in words[1:] if not word.startswith("--")]
-    if not rest:
-        return False
-    program = rest[0]
-    if program.startswith("["):
-        # RUN ["fetch-commit", "/src/x"]: the exec form, whose first element is the program and which no shell
-        # reads. A review measured an unmounted fetch written this way that the word test missed. The quotes are
-        # already gone -- words_of splits as a shell does -- so what is left is `[fetch-commit,`.
-        program = program.lstrip("[").strip().strip('",')
+    argv = exec_argv(instruction)
+    if argv is not None:
+        if not argv:
+            return False
+        program = argv[0]
+        haystack = " ".join(argv[1:])
+    else:
+        rest = [word for word in words[1:] if not word.startswith("--")]
+        if not rest:
+            return False
+        program = rest[0]
+        haystack = instruction
     if program in SHELL_WRAPPERS or program.rsplit("/", 1)[-1] in SHELL_WRAPPERS:
-        return None if "fetch-commit" in instruction else False
+        return None if "fetch-commit" in haystack else False
     return program == "fetch-commit" or program.endswith("/fetch-commit")
 
 
