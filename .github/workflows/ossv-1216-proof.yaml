@@ -6,8 +6,9 @@
 # oss-verify. A push to that branch runs it. Each job checks out the commit that `targets` names (checked=<sha>) into
 # checked/, prints it beside this workflow's own commit, and runs the proof driver, which lives outside that checkout,
 # on the checked commit's real check_build.build_builder and check_build.build_project:
-#   containerd: the runner's Docker moved to the containerd image store, with buildx 0.10.3 and 0.10.4 beside the
-#               runner's own buildx;
+#   docker29:   Docker 29.10.1 in Docker-in-Docker, on the containerd image store, with its own buildx;
+#   containerd: the runner's Docker (28.0.4) moved to the containerd image store, with buildx 0.10.3 and 0.10.4
+#               beside the runner's own buildx;
 #   docker20:   Docker 20.10.24 in Docker-in-Docker, whose docker build is the CLI's own BuildKit, with no buildx.
 # Every build's log and results.json are kept as the run's artifact. It is not a check of any pull request, and it
 # does not measure CI's time.
@@ -31,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [containerd, docker20]
+        mode: [docker29, containerd, docker20]
     env:
       MODE: ${{ matrix.mode }}
       BUILDX_0_10_3_SHA256: 91f260c9879f8dc8b78912409f8d9f16a3429d457dbcfa0a67169f74837a9290
