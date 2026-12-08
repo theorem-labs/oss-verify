@@ -232,7 +232,7 @@ class Builder(unittest.TestCase):
         """A second build of the builder and of the project image, from the same inputs, gives each the image id it
         had. Without the build environment's BUILDX_NO_DEFAULT_ATTESTATIONS (check_build.build_environment), an image
         store that holds attestations, as the containerd image store does, gives each build a provenance attestation
-        with the build's own times, and so a new id (OSSV-1216). Docker's classic image store holds none."""
+        with the build's own times, and so a new id. Docker's classic image store holds none."""
         images = (self.builder, TAG)
         before = [check_build.image_id(image) for image in images]
         check_build.build_builder()

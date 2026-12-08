@@ -552,12 +552,10 @@ def build_environment():
     and of Docker Desktop), buildx gives each image one unless told not to, and it holds the build's own start and end
     times and invocation id. Each build of the same builder, every layer from the cache, then gave a new image id, the
     digest of the index that holds the attestation, and so did each project image FROM it. On Docker 29.9.3 the project
-    image also ran every step again: a second oss-verify check of curl built it in 37.5-42.9 s, the network fetches
-    too, against 2.0-2.4 s without the attestation. Docker 28.0.4 and 29.10.1 read those steps from the cache, and
-    only the ids change (OSSV-1216). The image ids that manifest.yaml records then name the content alone. Docker's
-    classic image store holds no attestation, and buildx gives none there. buildx reads the variable from 0.10.4; a
-    docker that does not know it ignores it, where a --provenance flag would fail a build whose `docker build` is not
-    buildx."""
+    image also ran every step again. Docker 28.0.4 and 29.10.1 read those steps from the cache, and only the ids change.
+    The image ids that manifest.yaml records then name the content alone. Docker's classic image store holds no
+    attestation, and buildx gives none there. buildx reads the variable from 0.10.4; a docker that does not know it
+    ignores it, where a --provenance flag would fail a build whose `docker build` is not buildx."""
     return {**os.environ, "BUILDX_NO_DEFAULT_ATTESTATIONS": "1"}
 
 
@@ -1016,7 +1014,7 @@ def check_secret_mount(dockerfile, text, token, where):
 
 
 def build_project(job, commit, builder, tag, work, no_cache=False, token=None):
-    """Build the project's Dockerfile on the builder, with network access, into image `tag`, in build_environment().
+    """Build the project's Dockerfile on the builder, with network access, into image `tag`.
 
     `token`, for a library in infra/private-libraries.tsv, goes to docker as the BuildKit secret oss-verify-git-token
     and never as a build argument: a build argument is in `docker history`, a secret is a tmpfs file that exists
