@@ -497,7 +497,7 @@ class TestBuildkit:
     def builds(self, probe_status):
         self.calls = []
 
-        def run(*argv, quiet=False):
+        def run(*argv, quiet=False, env=None):
             self.calls.append(argv)
             return probe_status if argv == self.PROBE else 0
 
@@ -555,7 +555,7 @@ class TestBuilderTurns:
             with lock(entry):
                 yield
 
-        def run(*argv, quiet=False):
+        def run(*argv, quiet=False, env=None):
             if "--help" in argv:
                 return 0
             with changed:
@@ -599,7 +599,7 @@ class TestBuilderTurns:
         with --dir elsewhere) still builds the builder, with --no-cache too."""
         calls = []
 
-        def run(*argv, quiet=False):
+        def run(*argv, quiet=False, env=None):
             calls.append(argv)
             return 0
 

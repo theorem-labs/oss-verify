@@ -546,6 +546,19 @@ def require_buildkit():
                      "repository, `docker-buildx-plugin`), unset DOCKER_BUILDKIT, then run oss-verify check again.")
 
 
+def build_environment():
+    """The environment of each docker build here: this process's, with buildx's default provenance attestation off.
+    Where the image store holds attestations (the containerd image store, the default of Docker 29 on a fresh install
+    and of Docker Desktop), buildx gives each image one unless told not to, and it holds the build's own start and end
+    times and invocation id. Each build of the same builder, every layer from the cache, then gave a new image id, the
+    digest of the index that holds the attestation, and so did each project image FROM it. On Docker 29.9.3 the project
+    image also ran every step again. Docker 28.0.4 and 29.10.1 read those steps from the cache, and only the ids change.
+    The image ids that manifest.yaml records then name the content alone. Docker's classic image store holds no
+    attestation, and buildx gives none there. buildx reads the variable from 0.10.4; a docker that does not know it
+    ignores it, where a --provenance flag would fail a build whose `docker build` is not buildx."""
+    return {**os.environ, "BUILDX_NO_DEFAULT_ATTESTATIONS": "1"}
+
+
 def build_builder(image=None, suffix="", no_cache=False):
     """Build the builder image from infra/base-builder, FROM the toolchain `image` (the newest for C if None). Return
     its tag. Two runs on this host that build the same builder at once take turns (cache_lock), and the second finds
@@ -563,7 +576,7 @@ def build_builder(image=None, suffix="", no_cache=False):
         except OSError as error:
             say(f"note: no turn for the builder: {error}. Another run that builds it at the same time can fail.")
         if run("docker", "build", "--progress=plain", *cache, "--build-arg", f"TOOLCHAIN={image}", "-t", tag,
-               str(BUILDER_DIR)) != 0:
+               str(BUILDER_DIR), env=build_environment()) != 0:
             raise Failed("the builder image does not build (is the toolchain image available?)")
     return tag
 
@@ -1005,14 +1018,14 @@ def build_project(job, commit, builder, tag, work, no_cache=False, token=None):
 
     `token`, for a library in infra/private-libraries.tsv, goes to docker as the BuildKit secret oss-verify-git-token
     and never as a build argument: a build argument is in `docker history`, a secret is a tmpfs file that exists
-    only while the RUN step that mounts it runs. docker reads it out of this process's environment, so it is in no
-    file of ours and in no command line either.
+    only while the RUN step that mounts it runs. docker reads it out of the environment this process gives it, so it
+    is in no file of ours and in no command line either.
     """
     args = ["--build-arg", f"BASE_BUILDER={builder}", "--build-arg", f"REPO={job.repo}", "--build-arg", f"COMMIT={commit}"]
-    environment = None
+    environment = build_environment()
     if token:
         args += ["--secret", f"id={GIT_TOKEN_SECRET},env={GIT_TOKEN_ENV}"]
-        environment = {**os.environ, GIT_TOKEN_ENV: token}
+        environment[GIT_TOKEN_ENV] = token
     if job.dockerfile:
         checkout = work / "src"
         step(f"clone {job.repo} at {commit}")
