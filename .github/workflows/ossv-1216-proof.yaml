@@ -1,0 +1,128 @@
+# Copyright 2026 Theorem Labs, PBC
+# SPDX-License-Identifier: Apache-2.0
+#
+# The behaviour proof of Dispatch issue OSSV-1216 (theorem-labs/oss-verify#340), on the issue's own proof branch
+# proof/OSSV-1216, which holds this file, ossv-1216-proof/proof.py and the file `targets` alone, and no code of
+# oss-verify. A push to that branch runs it. Each job checks out the commit that `targets` names (checked=<sha>) into
+# checked/, prints it beside this workflow's own commit, and runs the proof driver, which lives outside that checkout,
+# on the checked commit's real check_build.build_builder and check_build.build_project:
+#   containerd: the runner's Docker moved to the containerd image store, with buildx 0.10.3 and 0.10.4 beside the
+#               runner's own buildx;
+#   docker20:   Docker 20.10.24 in Docker-in-Docker, whose docker build is the CLI's own BuildKit, with no buildx.
+# Every build's log and results.json are kept as the run's artifact. It is not a check of any pull request, and it
+# does not measure CI's time.
+
+name: "OSSV-1216 image-build proof"
+run-name: "OSSV-1216 image-build proof of ${{ github.sha }}"
+
+on:
+  push:
+    branches: [proof/OSSV-1216]
+
+permissions: {}
+
+jobs:
+  proof:
+    name: proof (${{ matrix.mode }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [containerd, docker20]
+    env:
+      MODE: ${{ matrix.mode }}
+      BUILDX_0_10_3_SHA256: 91f260c9879f8dc8b78912409f8d9f16a3429d457dbcfa0a67169f74837a9290
+      BUILDX_0_10_4_SHA256: dbe68cdc537d0150fc83e3f30974cd0ca11c179dafbf27f32d6f063be26e869b
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)
+        with:
+          persist-credentials: false
+          path: proof
+
+      - name: The checked commit
+        id: target
+        run: |
+          checked=$(sed -n 's/^checked=//p' proof/targets)
+          if ! [[ $checked =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::proof/targets names no checked=<40-hex commit>"
+            exit 1
+          fi
+          echo "checked=$checked" >> "$GITHUB_OUTPUT"
+          echo "workflow commit $GITHUB_SHA; checked commit $checked"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)
+        with:
+          persist-credentials: false
+          ref: ${{ steps.target.outputs.checked }}
+          path: checked
+
+      - name: The checkout is the checked commit
+        env:
+          CHECKED: ${{ steps.target.outputs.checked }}
+        run: |
+          head=$(git -C checked rev-parse HEAD)
+          echo "checked out $head; asked for $CHECKED; workflow commit $GITHUB_SHA"
+          [ "$head" = "$CHECKED" ]
+
+      - name: Free disk for two image stores
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift
+          df -h /
+
+      - name: Docker on the containerd image store
+        if: matrix.mode == 'containerd'
+        run: |
+          sudo mkdir -p /etc/docker
+          { sudo cat /etc/docker/daemon.json 2> /dev/null || echo '{}'; } \
+            | jq '.features["containerd-snapshotter"] = true' > "$RUNNER_TEMP/daemon.json"
+          sudo cp "$RUNNER_TEMP/daemon.json" /etc/docker/daemon.json
+          cat /etc/docker/daemon.json
+          sudo systemctl restart docker
+          docker info --format '{{.Driver}} {{json .DriverStatus}}'
+
+      - name: buildx 0.10.3 and 0.10.4
+        if: matrix.mode == 'containerd'
+        run: |
+          set -euo pipefail
+          for version in 0.10.3 0.10.4; do
+            dir=$RUNNER_TEMP/buildx/v$version/cli-plugins
+            mkdir -p "$dir"
+            curl -fsSL -o "$dir/docker-buildx" \
+              "https://github.com/docker/buildx/releases/download/v$version/buildx-v$version.linux-amd64"
+            sum=BUILDX_${version//./_}_SHA256
+            echo "${!sum}  $dir/docker-buildx" | sha256sum -c
+            chmod +x "$dir/docker-buildx"
+          done
+
+      - name: No buildx plugin for Docker 20.10.24's client
+        if: matrix.mode == 'docker20'
+        run: |
+          for dir in /usr/local/lib/docker/cli-plugins /usr/local/libexec/docker/cli-plugins /usr/lib/docker/cli-plugins \
+                     /usr/libexec/docker/cli-plugins "$HOME/.docker/cli-plugins"; do
+            if [ -e "$dir/docker-buildx" ]; then
+              echo "moving $dir/docker-buildx aside"
+              sudo mv "$dir/docker-buildx" "$dir/docker-buildx.off"
+            fi
+          done
+
+      - name: The proof
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/cache
+        run: |
+          args=(proof/ossv-1216-proof/proof.py "$MODE" checked "$RUNNER_TEMP/out")
+          [ "$MODE" != containerd ] || args+=("$RUNNER_TEMP/buildx")
+          python3 "${args[@]}"
+
+      - name: Keep the logs and results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (sha-pinned)
+        with:
+          name: ossv-1216-proof-${{ matrix.mode }}-${{ steps.target.outputs.checked }}
+          path: |
+            ${{ runner.temp }}/out/*.log
+            ${{ runner.temp }}/out/results.json
+          retention-days: 90
