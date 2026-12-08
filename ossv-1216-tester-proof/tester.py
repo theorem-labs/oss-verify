@@ -311,9 +311,10 @@ def record_versions(proof, env, where):
     proof.command(f"{where} docker buildx version", [proof.real_docker, "buildx", "version"], env=env)
 
 
-def start_dind(proof, name, image, port, mount, daemon_json=None):
+def start_dind(proof, name, image, port, mount, daemon_json=None, buildx=True):
     """Docker-in-Docker `image` on 127.0.0.1:`port`, with `mount` at its own path (each container of that daemon that
-    mounts a path under it gets this machine's directory); the environment that reaches it with its own client."""
+    mounts a path under it gets this machine's directory); the environment that reaches it with its own client, and,
+    with `buildx`, the image's buildx plugin (docker:20.10.24-dind carries one too, so its run asks for none)."""
     argv = ["docker", "run", "-d", "--privileged", "--name", name, "-e", "DOCKER_TLS_CERTDIR=", "-p",
             f"127.0.0.1:{port}:2375", "-v", f"{mount}:{mount}"]
     if daemon_json is not None:
@@ -335,8 +336,9 @@ def start_dind(proof, name, image, port, mount, daemon_json=None):
     client.mkdir()
     if proof.command(f"{name} client", ["docker", "cp", f"{name}:/usr/local/bin/docker", str(client / "docker")])[0]:
         raise SystemExit(f"{name}: no docker client in the image")
-    proof.command(f"{name} buildx", ["docker", "cp", f"{name}:/usr/local/libexec/docker/cli-plugins/docker-buildx",
-                                     str(config / "cli-plugins" / "docker-buildx")])
+    if buildx:
+        proof.command(f"{name} buildx", ["docker", "cp", f"{name}:/usr/local/libexec/docker/cli-plugins/docker-buildx",
+                                         str(config / "cli-plugins" / "docker-buildx")])
     return str(client / "docker"), {**os.environ, "PATH": f"{client}{os.pathsep}{os.environ['PATH']}",
                                     "DOCKER_HOST": f"tcp://127.0.0.1:{port}", "DOCKER_CONFIG": str(config)}
 
@@ -569,7 +571,8 @@ def host(proof, checked, base, plugins):
 
 def docker20(proof, checked, base):
     (proof.out / "w").mkdir()
-    proof.real_docker, env = start_dind(proof, "tester-docker20", DIND["20.10.24"], "2375", proof.out / "w")
+    proof.real_docker, env = start_dind(proof, "tester-docker20", DIND["20.10.24"], "2375", proof.out / "w",
+                                        buildx=False)
     env["DOCKER_BUILDKIT"] = "1"
     record_versions(proof, env, "docker20")
     info, _ = containerd_store(proof, env, "docker20")
