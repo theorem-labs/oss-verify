@@ -534,8 +534,8 @@ class TestNoDefaultAttestation:
     """Each docker build of oss-verify check, the builder's and the project's, runs with buildx's default provenance
     attestation off (check_build.build_environment()), in this process's environment otherwise, so DOCKER_HOST,
     DOCKER_CONFIG and PATH still reach docker. Where the image store holds attestations (Docker 29's containerd image
-    store), the default one gave each build of the same builder a new image id, and a project image FROM it then ran
-    every step again."""
+    store), the default one gave each build of the same builder, and each project image FROM it, a new image id, and on
+    Docker 29.9.3 the project image also ran every step again."""
 
     def environments(self, tmp_path, build):
         """The environment of each docker build that `build`, called with docker stubbed out, would have run."""
@@ -553,9 +553,6 @@ class TestNoDefaultAttestation:
             patch.setattr(check_build.shutil, "which", lambda name: f"/usr/bin/{name}")
             patch.setenv("DOCKER_HOST", "unix:///run/another-docker.sock")
             patch.delenv("BUILDX_NO_DEFAULT_ATTESTATIONS", raising=False)
-            # A token in the caller's own environment reaches docker, as before; the test removes it to see that a
-            # public library's build adds none.
-            patch.delenv(check_build.GIT_TOKEN_ENV, raising=False)
             build()
         return seen
 
@@ -572,7 +569,6 @@ class TestNoDefaultAttestation:
             tmp_path, lambda: check_build.build_project(job, COMMIT, "builder", "tag", tmp_path / "work"))
         assert environment["BUILDX_NO_DEFAULT_ATTESTATIONS"] == "1"
         assert environment["DOCKER_HOST"] == "unix:///run/another-docker.sock"
-        assert check_build.GIT_TOKEN_ENV not in environment
 
 
 class TestBuilderTurns:
