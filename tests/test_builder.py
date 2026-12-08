@@ -202,10 +202,10 @@ class Builder(unittest.TestCase):
         cls.addClassCleanup(cls.scratch.cleanup)
         cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", TAG], capture_output=True)
         cls.work = pathlib.Path(cls.scratch.name)
-        job = check_build.Job(name="example", directory=FIXTURE, repo="https://example.invalid/example", ref="",
-                              dockerfile="", builds=BUILDS, fuzz_targets=None)
-        builder = check_build.build_builder()
-        check_build.build_project(job, "0" * 40, builder, TAG, cls.work)
+        cls.job = check_build.Job(name="example", directory=FIXTURE, repo="https://example.invalid/example", ref="",
+                                  dockerfile="", builds=BUILDS, fuzz_targets=None)
+        cls.builder = check_build.build_builder()
+        check_build.build_project(cls.job, "0" * 40, cls.builder, TAG, cls.work)
         cls.raw = {build: cls.work / "raw" / build for build in BUILDS}
         compile_builds(TAG, cls.raw, check_build.work_label(cls.work))
         cls.found = {build: manifest.discover(directory) for build, directory in cls.raw.items()}
@@ -227,6 +227,17 @@ class Builder(unittest.TestCase):
                 self.assertFalse(manifest.has_symbol_table(path), path)
                 self.assertEqual(self.entries[target][build]["sha256"], manifest.sha256_of(path))
                 self.assertTrue(manifest.has_symbol_table(self.raw[build] / target))
+
+    def test_identical_image_builds_keep_image_ids(self):
+        """A second build of the builder and of the project image, from the same inputs, gives each the image id it
+        had. Without the build environment's BUILDX_NO_DEFAULT_ATTESTATIONS (check_build.build_environment), an image
+        store that holds attestations, as the containerd image store does, gives each build a provenance attestation
+        with the build's own times, and so a new id (OSSV-1216). Docker's classic image store holds none."""
+        images = (self.builder, TAG)
+        before = [check_build.image_id(image) for image in images]
+        check_build.build_builder()
+        check_build.build_project(self.job, "0" * 40, self.builder, TAG, self.work)
+        self.assertEqual([check_build.image_id(image) for image in images], before)
 
     @unittest.skipUnless(QEMU, "no qemu-riscv64 on this machine")
     def test_exit_statuses(self):
