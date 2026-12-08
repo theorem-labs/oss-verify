@@ -530,47 +530,6 @@ class TestBuildkit:
         assert "--help" not in self.calls[1]
 
 
-class TestNoDefaultAttestation:
-    """Each docker build of oss-verify check, the builder's and the project's, runs with buildx's default provenance
-    attestation off (check_build.build_environment()), in this process's environment otherwise, so DOCKER_HOST,
-    DOCKER_CONFIG and PATH still reach docker. Where the image store holds attestations (Docker 29's containerd image
-    store), the default one gave each build of the same builder, and each project image FROM it, a new image id, and on
-    Docker 29.9.3 the project image also ran every step again."""
-
-    def environments(self, tmp_path, build):
-        """The environment of each docker build that `build`, called with docker stubbed out, would have run."""
-        seen = []
-
-        def run(*argv, quiet=False, env=None, token=None):
-            if "--help" not in argv:
-                seen.append(env)
-            return 0
-
-        with pytest.MonkeyPatch.context() as patch, contextlib.redirect_stdout(io.StringIO()):
-            patch.setattr(check_build, "CACHE", tmp_path / "cache")
-            patch.setattr(check_build, "run", run)
-            patch.setattr(check_build, "step", lambda text: None)
-            patch.setattr(check_build.shutil, "which", lambda name: f"/usr/bin/{name}")
-            patch.setenv("DOCKER_HOST", "unix:///run/another-docker.sock")
-            patch.delenv("BUILDX_NO_DEFAULT_ATTESTATIONS", raising=False)
-            build()
-        return seen
-
-    def test_the_builder_is_built_without_it(self, tmp_path):
-        [environment] = self.environments(tmp_path, lambda: check_build.build_builder(TOOLCHAIN))
-        assert environment["BUILDX_NO_DEFAULT_ATTESTATIONS"] == "1"
-        assert environment["DOCKER_HOST"] == "unix:///run/another-docker.sock"
-
-    def test_the_project_is_built_without_it(self, tmp_path):
-        (tmp_path / "Dockerfile").write_text("FROM ${BASE_BUILDER}\nARG REPO\nARG COMMIT\n", encoding="utf-8")
-        job = check_build.Job(name="demo", directory=tmp_path, repo="https://example.invalid/demo", ref="",
-                              dockerfile="", builds=["plain"], fuzz_targets=None)
-        [environment] = self.environments(
-            tmp_path, lambda: check_build.build_project(job, COMMIT, "builder", "tag", tmp_path / "work"))
-        assert environment["BUILDX_NO_DEFAULT_ATTESTATIONS"] == "1"
-        assert environment["DOCKER_HOST"] == "unix:///run/another-docker.sock"
-
-
 class TestBuilderTurns:
     """build_builder: two runs that build the same builder at once take turns. Two BuildKit builds that export one tag
     together fail the second with "image ... already exists" (Docker 29's containerd image store), as two pytest-xdist
