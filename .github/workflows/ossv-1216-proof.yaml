@@ -7,6 +7,9 @@
 # checked/, prints it beside this workflow's own commit, and runs the proof driver, which lives outside that checkout,
 # on the checked commit's real check_build.build_builder and check_build.build_project:
 #   docker29:   Docker 29.9.3 and 29.10.1 in Docker-in-Docker, on the containerd image store, each with its own buildx;
+#               on 29.9.3, then the checked commit's regression test
+#               tests/test_builder.py::Builder::test_identical_image_builds_keep_image_ids, by pytest, as it is and with
+#               default attestations restored in check_build.build_builder alone and in check_build.build_project alone;
 #   containerd: the runner's Docker (28.0.4) moved to the containerd image store, with buildx 0.10.3 and 0.10.4
 #               beside the runner's own buildx;
 #   docker20:   Docker 20.10.24 in Docker-in-Docker, whose docker build is the CLI's own BuildKit, with no buildx.
@@ -116,6 +119,12 @@ jobs:
               sudo mv "$dir/docker-buildx" "$dir/docker-buildx.off"
             fi
           done
+
+      # For the regression test that the proof runs on Docker 29.9.3: pytest, and PyYAML, which its module imports
+      # (oss_verify.manifest), from Ubuntu's packages, as the checked commit's tests.yaml installs them.
+      - name: PyYAML and pytest
+        if: matrix.mode == 'docker29' && matrix.version == '29.9.3'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml python3-pytest
 
       - name: The proof
         env:

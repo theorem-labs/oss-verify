@@ -9,7 +9,7 @@ what it builds.
 
     proof.py docker29 CHECKED OUT VERSION
         Docker VERSION, 29.9.3 or 29.10.1 (Docker-in-Docker, pinned by digest), on the containerd image store, the
-        default of a fresh Docker 29, with its own buildx. The sequence below.
+        default of a fresh Docker 29, with its own buildx. The sequence below; on 29.9.3, then R, NC2 and NC3 below.
     proof.py containerd CHECKED OUT [BUILDX_PLUGINS]
         The runner's own Docker (28.0.4), moved to the containerd image store. The sequence below. Then F: each buildx
         plugin in BUILDX_PLUGINS (a directory of <version>/cli-plugins/docker-buildx) builds the builder and the
@@ -29,11 +29,30 @@ cache. A4: with the change again, A's ids come back from the cache. C: one
 byte of the fixture changed keeps the builder, runs the project's steps from the COPY of the fixture on, and gives a
 new project_image. D: one byte of a builder input (infra/base-builder/compile) changed runs the builder's steps from
 the COPY of compile on, gives a new builder.image, and runs every step of the project. C' and D' (stale-cache
-controls): the same changed input built a second time hits the cache, and the miss test of C and D fails on it.
+controls) inject the fault C and D must catch, a stale cache that gives the original inputs' images for the changed
+ones: C' builds the original fixture on A's builder into C's tag, and D' the checked tree's builder and the original
+fixture's project on it into D's tag. Each gets A's ids back with every step from the cache, and C's and D's tests
+reject that as the changed input's result: their miss tests fail and no id is new.
+
+R (on Docker 29.9.3): the change's regression test, Builder.test_identical_image_builds_keep_image_ids of
+tests/test_builder.py, run by pytest on the checked tree as the c shard of its tests.yaml runs it (OV_DOCKER_TESTS=1,
+its src/ on PYTHONPATH, -c pyproject.toml; in one process, not pytest-xdist's workers), on that daemon, once the newest
+C toolchain image is pulled there as that job pulls it, and with no BUILDX_NO_DEFAULT_ATTESTATIONS from this process:
+1 passed, nothing skipped. Its class's setUpClass builds the builder and the fixture's project image and compiles the
+fixture's builds in containers that mount directories of its temporary directory; the daemon's container mounts that
+directory (OUT/pytest-tmp) at its own path, so each compile's $OUT is where the class reads it, and the class must find
+every fuzz target of the fixture there. NC2 and NC3 (negative controls) run the same test, unchanged and in the same
+way, in a child that wraps check_build.build_builder (NC2) or check_build.build_project (NC3) alone so that each of its
+calls restores buildx's default attestation, as before the change (check_build.build_environment returns the child's
+environment as it is while the call runs). Each must fail the test itself, not its setUpClass, on its image-id
+assertion, with the builder's id (NC2) or the project image's (NC3) the first that differs, and both calls of the
+wrapped function, setUpClass's and the test's, must have run with the attestation restored. Every docker command of
+the three runs is real.
 
 Each build's whole log is OUT/<label>.log and is printed as it runs. OUT/results.json holds every build (its command,
-the tree, exit code, tag, image id and each step's CACHED or ran) and every expectation. The exit code is 0 only when
-every expectation that is not an observation holds.
+the tree, exit code, tag, image id and each step's CACHED or ran), every other command with its whole output (R's,
+NC2's and NC3's pytest runs too, with their JUnit reports), and every expectation. The exit code is 0 only when every
+expectation that is not an observation holds.
 """
 import hashlib
 import json
@@ -44,6 +63,7 @@ import shutil
 import subprocess
 import sys
 import time
+from xml.etree import ElementTree
 
 DOCKER20 = "docker@sha256:af96c680a7e1f853ebdd50c1e0577e5df4089b033102546dd6417419564df3b5"  # docker:20.10.24-dind
 DOCKER29 = {  # docker:<version>-dind
@@ -70,6 +90,56 @@ else:
 print("PROOF-RESULT " + json.dumps({"tag": tag, "id": check_build.image_id(tag)}), flush=True)
 """
 
+# The change's regression test in the checked tree, which the c shard of the job docker of its tests.yaml runs.
+REGRESSION = "tests/test_builder.py::Builder::test_identical_image_builds_keep_image_ids"
+# pytest's options: those of that job, but for its pytest-xdist workers, which would run the test in a process other
+# than PYTEST_CHILD's; with every outcome listed (-rA) and the long traceback. Each run adds a JUnit report.
+PYTEST = ["-q", "-p", "no:cacheprovider", "-c", "pyproject.toml", "-rA", "--tb=long"]
+# The test's comparison of the two images' ids before and after their second builds: the line that pytest's long
+# traceback marks (">") when that comparison fails.
+ASSERTION = re.compile(r"^>\s+self\.assertEqual\(\[check_build\.image_id\(image\) for image in images\], before\)\s*$",
+                       re.MULTILINE)
+
+# The child that runs pytest (argv[2:]) in its own process. With argv[1] the name of a function of check_build
+# (build_builder or build_project), it first wraps that function alone: while each call of it runs,
+# check_build.build_environment returns this process's environment as it is, which restores buildx's default
+# attestation, as before the change, and logs to $PROOF_FAULT_LOG what that environment holds of the variable. With
+# argv[1] "-" it wraps nothing. When pytest ends, it prints what Builder.setUpClass found in the fixture's builds.
+PYTEST_CHILD = r"""
+import functools, json, os, sys
+import pytest
+from oss_verify import check_build
+name = sys.argv[1]
+if name != "-":
+    original, suppressed = getattr(check_build, name), check_build.build_environment
+
+    def restored():
+        environment = dict(os.environ)
+        with open(os.environ["PROOF_FAULT_LOG"], "a", encoding="utf-8") as log:
+            print(json.dumps({"function": name, "variable": environment.get("BUILDX_NO_DEFAULT_ATTESTATIONS")}),
+                  file=log)
+        return environment
+
+    @functools.wraps(original)
+    def faulted(*args, **kwargs):
+        check_build.build_environment = restored
+        try:
+            return original(*args, **kwargs)
+        finally:
+            check_build.build_environment = suppressed
+
+    setattr(check_build, name, faulted)
+code = pytest.main(sys.argv[2:])
+module = next((m for n, m in list(sys.modules.items()) if n.rpartition(".")[2] == "test_builder"), None)
+builder = getattr(module, "Builder", None)
+found = getattr(builder, "found", None) or {}
+print("PROOF-CLASS " + json.dumps({"expected": sorted(getattr(module, "TARGETS", ())),
+                                   **{key: getattr(builder, key, None) for key in ("targets", "problems", "missing")},
+                                   "found": {build: sorted(names) for build, names in found.items()}},
+                                  default=str), flush=True)
+sys.exit(int(code))
+"""
+
 STEP = re.compile(r"^#(\d+) \[(?:[^\]]* )?(\d+)/(\d+)\] (.*)$")
 END = re.compile(r"^#(\d+) (CACHED|DONE\b.*|ERROR\b.*)$")
 
@@ -81,11 +151,14 @@ class Proof:
         self.expectations = []
         self.facts = {}
 
-    def command(self, label, argv, env=None, check=False):
-        """Run a command, print and keep its output, and return (exit code, stdout, stderr)."""
-        done = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
-        print(f"\n$ {' '.join(argv)}\n{done.stdout}{done.stderr}exit {done.returncode}", flush=True)
-        self.facts[label] = {"argv": argv, "exit": done.returncode, "output": done.stdout + done.stderr}
+    def command(self, label, argv, env=None, check=False, cwd=None):
+        """Run a command (in `cwd`, if given), print and keep its output, and return (exit code, stdout, stderr)."""
+        done = subprocess.run(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              errors="replace")
+        where = f"(in {cwd}) " if cwd else ""
+        print(f"\n{where}$ {' '.join(argv)}\n{done.stdout}{done.stderr}exit {done.returncode}", flush=True)
+        self.facts[label] = {"argv": argv, **({"cwd": str(cwd)} if cwd else {}), "exit": done.returncode,
+                             "output": done.stdout + done.stderr}
         if check and done.returncode != 0:
             raise SystemExit(f"{label}: {' '.join(argv)} failed")
         return done.returncode, done.stdout, done.stderr
@@ -193,12 +266,15 @@ def record_docker(proof, prefix, env=None):
     return info
 
 
-def start_dind(proof, name, image, port, plugins=(), daemon_json=None):
-    """Start Docker-in-Docker `image` as `name` on 127.0.0.1:`port`, copy its docker client out (and the plugins
-    named, from /usr/local/libexec/docker/cli-plugins), and return the environment that uses that client and daemon
-    alone: its own DOCKER_CONFIG, whose cli-plugins holds only those plugins."""
+def start_dind(proof, name, image, port, plugins=(), daemon_json=None, mounts=()):
+    """Start Docker-in-Docker `image` as `name` on 127.0.0.1:`port`, with each directory of `mounts` at its own path
+    (so that a container of that daemon that mounts a path under one mounts this machine's directory), copy its docker
+    client out (and the plugins named, from /usr/local/libexec/docker/cli-plugins), and return the environment that
+    uses that client and daemon alone: its own DOCKER_CONFIG, whose cli-plugins holds only those plugins."""
     argv = ["docker", "run", "-d", "--privileged", "--name", name, "-e", "DOCKER_TLS_CERTDIR=",
             "-p", f"127.0.0.1:{port}:2375"]
+    for path in mounts:
+        argv += ["-v", f"{path}:{path}"]
     if daemon_json is not None:
         path = proof.out / f"{name}-daemon.json"
         path.write_text(json.dumps(daemon_json), encoding="utf-8")
@@ -274,11 +350,16 @@ def sequence(proof, checked, env, misses_required=False):
                  misses_from(c[1], "COPY . "), str(cached_list(c[1])))
     proof.expect("C: one fixture byte changed gives a new project_image", c[1]["id"] not in (None, project_a["id"]),
                  str(c[1]["id"]))
+    # C' injects the fault C must catch: in place of the changed fixture's project_image, the original fixture's from
+    # the cache. The real build of the original fixture on A's builder, into C's tag, gives what a stale cache would
+    # give for the changed fixture: A's project_image, with every step read from the cache.
     stale = proof.build("C-stale-project", checked, "project", builder_a["tag"], "ossv-1216-proof-example:c",
-                        str(changed_fixture), str(work), env=env)
-    proof.expect("C': the C miss test fails on a second build of the same changed fixture, which hits the cache",
-                 not misses_from(stale, "COPY . ") and all_cached(stale) and stale["id"] == c[1]["id"],
-                 str(cached_list(stale)), kind="stale-cache control")
+                        str(fixture), str(work), env=env)
+    proof.expect("C': A's cached project_image, built from the original fixture into C's tag, fails C's miss and "
+                 "new-image tests",
+                 stale["id"] == project_a["id"] and all_cached(stale) and not misses_from(stale, "COPY . "),
+                 f"C' {stale['id']}, A {project_a['id']}, C {c[1]['id']}; steps {cached_list(stale)}",
+                 kind="stale-cache control")
     again = proof.build("C-back-project", checked, "project", builder_a["tag"], "ossv-1216-proof-example:a",
                         str(fixture), str(work), env=env)
     proof.expect("C: the fixture as it was hits the cache and gets A's project_image back",
@@ -293,11 +374,19 @@ def sequence(proof, checked, env, misses_required=False):
                  str(d[0]["id"]))
     proof.expect("D: one builder byte changed runs every step of the project and gives a new project_image",
                  all_ran(d[1]) and d[1]["id"] not in (None, project_a["id"]), str(d[1]["id"]))
-    d_stale = pair("D-stale", tree, fixture, "ossv-1216-proof-example:d")
-    proof.expect("D': the D miss tests fail on a second build of the same changed builder, which hits the cache",
-                 not misses_from(d_stale[0], "COPY compile ") and all_cached(d_stale[0]) and not all_ran(d_stale[1])
-                 and d_stale[0]["id"] == d[0]["id"] and d_stale[1]["id"] == d[1]["id"],
-                 str([[s["cached"] for s in x["steps"]] for x in d_stale]), kind="stale-cache control")
+    # D' injects the fault D must catch: in place of the changed builder's builder.image and project_image, the
+    # original builder's from the cache. The real builds of the checked tree's builder, and of the original fixture's
+    # project on it into D's tag, give what a stale cache would give for the changed builder input: A's builder.image
+    # and project_image, with every step read from the cache.
+    d_stale = pair("D-stale", checked, fixture, "ossv-1216-proof-example:d")
+    proof.expect("D': A's cached builder.image, and project_image in D's tag, built from the checked tree, fail D's "
+                 "miss and new-image tests",
+                 d_stale[0]["id"] == builder_a["id"] and all_cached(d_stale[0]) and d_stale[1]["id"] == project_a["id"]
+                 and all_cached(d_stale[1]) and not misses_from(d_stale[0], "COPY compile ")
+                 and not all_ran(d_stale[1]),
+                 f"builder: D' {d_stale[0]['tag']} {d_stale[0]['id']}, A {builder_a['tag']} {builder_a['id']}, "
+                 f"D {d[0]['tag']} {d[0]['id']}; project: D' {d_stale[1]['id']}, A {project_a['id']}, D {d[1]['id']}; "
+                 f"steps {[cached_list(x) for x in d_stale]}", kind="stale-cache control")
     return fixture, work
 
 
@@ -309,14 +398,123 @@ def containerd_store(proof, info, where):
 
 
 def docker29(proof, checked, version):
+    # R, NC2 and NC3 run on 29.9.3 alone. The test's class compiles the fixture in containers that mount directories of
+    # its temporary directory, so the daemon's container mounts that directory at its own path.
+    scratch = proof.out / "pytest-tmp" if version == "29.9.3" else None
+    if scratch:
+        scratch.mkdir()
     env = start_dind(proof, "ossv-1216-docker29", DOCKER29[version], "2376", plugins=["docker-buildx"],
-                     daemon_json={"features": {"containerd-snapshotter": True}})
+                     daemon_json={"features": {"containerd-snapshotter": True}}, mounts=[scratch] if scratch else ())
     info = record_docker(proof, "docker29", env=env)
     proof.expect(f"docker29: the daemon and the client are Docker {version}, with buildx",
                  info.get("ServerVersion") == version and proof.facts["docker29 docker buildx version"]["exit"] == 0,
                  f"server {info.get('ServerVersion')}, buildx {proof.facts['docker29 docker buildx version']['output']}")
     containerd_store(proof, info, "docker29")
     sequence(proof, checked, env, misses_required=version == "29.9.3")
+    if scratch:
+        regression(proof, checked, env, scratch)
+
+
+def junit(path):
+    """A pytest JUnit XML report: its counts, and each test case with its outcomes (failure, error, skipped; none when
+    it passed) and the message and text of the first."""
+    try:
+        root = ElementTree.parse(path).getroot()
+    except (OSError, ElementTree.ParseError) as error:
+        return {"counts": None, "cases": [], "unread": str(error)}
+    suite = root if root.tag == "testsuite" else root.find("testsuite")
+    if suite is None:
+        return {"counts": None, "cases": [], "unread": "no testsuite"}
+    cases = []
+    for case in suite.iter("testcase"):
+        outcomes = [child for child in case if child.tag in ("failure", "error", "skipped")]
+        cases.append({"classname": case.get("classname"), "name": case.get("name"),
+                      "outcomes": [child.tag for child in outcomes],
+                      "message": outcomes[0].get("message", "") if outcomes else "",
+                      "text": (outcomes[0].text or "") if outcomes else ""})
+    return {"counts": {key: int(suite.get(key, "0")) for key in ("tests", "failures", "errors", "skipped")},
+            "cases": cases}
+
+
+def the_test(report):
+    """The one test case of the JUnit `report` if it is REGRESSION's, else None."""
+    cases = report["cases"]
+    if (len(cases) == 1 and cases[0]["name"] == REGRESSION.rpartition("::")[2]
+            and (cases[0]["classname"] or "").endswith("test_builder.Builder")):
+        return cases[0]
+    return None
+
+
+def set_up(found):
+    """Whether Builder.setUpClass, as PYTEST_CHILD prints it, found every fuzz target of the fixture in the builds'
+    $OUT directories, with no problem and none missing: its compiles wrote where it reads."""
+    return (bool(found.get("expected")) and found.get("targets") == found["expected"] and found.get("problems") == []
+            and found.get("missing") == [])
+
+
+def regression(proof, checked, env, scratch):
+    """R, NC2 and NC3 on the daemon `env` reaches, with `scratch`, which its container mounts at its own path, as each
+    pytest run's temporary directory."""
+    environment = {**env, "OV_DOCKER_TESTS": "1", "PYTHONPATH": str(checked / "src"), "TMPDIR": str(scratch)}
+    environment.pop(VARIABLE, None)
+    # The test's class skips unless the daemon has the newest C toolchain image (tests/test_builder.py, docker_ready);
+    # the job docker of tests.yaml pulls it before its tests, and so does this.
+    newest = "from oss_verify import check_build; print(check_build.newest_toolchain())"
+    found, toolchain, _ = proof.command("R toolchain", [sys.executable, "-P", "-c", newest], env=environment,
+                                        cwd=checked)
+    toolchain = toolchain.strip()
+    pulled, _, _ = proof.command("R toolchain pull", ["docker", "pull", toolchain], env=environment)
+    proof.expect("R: the daemon has the newest C toolchain image, which the test's class builds on",
+                 found == 0 and pulled == 0, toolchain)
+
+    def run(label, function, extra=None):
+        """REGRESSION in PYTEST_CHILD, with `function` wrapped ("-": none): (exit code, pytest's last line, the
+        test's JUnit case, the JUnit counts, what setUpClass found)."""
+        report = proof.out / f"{label}.junit.xml"
+        code, out, _ = proof.command(f"{label} pytest", [sys.executable, "-P", "-c", PYTEST_CHILD, function, *PYTEST,
+                                                         f"--junitxml={report}", REGRESSION],
+                                     env={**environment, **(extra or {})}, cwd=checked)
+        proof.facts[f"{label} junit"] = result = junit(report)
+        lines = [line.strip("= ") for line in out.splitlines() if line.strip("= ")]
+        classes = [json.loads(line.removeprefix("PROOF-CLASS ")) for line in lines if line.startswith("PROOF-CLASS ")]
+        proof.facts[f"{label} setUpClass"] = setup = classes[-1] if classes else {}
+        summary = next((line for line in reversed(lines) if not line.startswith("PROOF-CLASS ")), "")
+        return code, summary, the_test(result), result["counts"], setup
+
+    def outcome(code, summary, case, counts):
+        return (f"exit {code}; {summary!r}; JUnit {counts}, outcomes "
+                f"{case['outcomes'] if case else 'no such test case'}; "
+                + " | ".join((case["message"] if case else "").splitlines()[:4]))
+
+    code, summary, case, counts, setup = run("R", "-")
+    proof.expect("R: the regression test, run as tests.yaml runs it, passes: 1 passed, nothing skipped",
+                 code == 0 and bool(re.fullmatch(r"1 passed(?:, \d+ warnings?)? in .+", summary))
+                 and case is not None and case["outcomes"] == []
+                 and counts == {"tests": 1, "failures": 0, "errors": 0, "skipped": 0},
+                 outcome(code, summary, case, counts))
+    proof.expect("R: Builder.setUpClass's compiles wrote each build's $OUT where the class reads it: every fuzz target "
+                 "of the fixture found, no problem, none missing", set_up(setup), json.dumps(setup))
+
+    for label, function, first, image in (("NC2", "build_builder", 0, "builder.image"),
+                                          ("NC3", "build_project", 1, "project_image")):
+        log = proof.out / f"{label}-restored-calls.jsonl"
+        code, summary, case, counts, setup = run(label, function, {"PROOF_FAULT_LOG": str(log)})
+        calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+        proof.facts[f"{label} restored calls"] = calls
+        proof.expect(f"{label}: both calls of check_build.{function}, setUpClass's and the test's, ran with buildx's "
+                     f"default attestation restored and no {VARIABLE} from this process",
+                     calls == [{"function": function, "variable": None}] * 2, json.dumps(calls),
+                     kind="negative control")
+        text = case["text"] if case else ""
+        proof.expect(f"{label}: with check_build.{function} alone restoring the default attestation, the same test "
+                     f"fails on its image-id assertion, its {image}'s id the first that differs, after a whole "
+                     "setUpClass",
+                     code == 1 and bool(re.fullmatch(r"1 failed(?:, \d+ warnings?)? in .+", summary))
+                     and case is not None and case["outcomes"] == ["failure"]
+                     and counts == {"tests": 1, "failures": 1, "errors": 0, "skipped": 0}
+                     and bool(ASSERTION.search(text)) and f"First differing element {first}:" in text
+                     and set_up(setup),
+                     outcome(code, summary, case, counts), kind="negative control")
 
 
 def containerd(proof, checked, plugins):
