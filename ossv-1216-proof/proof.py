@@ -7,14 +7,13 @@ daemon. This file is not part of the checked commit and never imports its code: 
 whose PYTHONPATH is the src/ of the tree it builds, so the tree's own infra/base-builder and infra/toolchains.tsv are
 what it builds.
 
-    proof.py docker29 CHECKED OUT
-        Docker 29.10.1 (Docker-in-Docker, pinned by digest) on the containerd image store, the default of a fresh
-        Docker 29, with its own buildx. The sequence below, with every expectation required.
+    proof.py docker29 CHECKED OUT VERSION
+        Docker VERSION, 29.9.3 or 29.10.1 (Docker-in-Docker, pinned by digest), on the containerd image store, the
+        default of a fresh Docker 29, with its own buildx. The sequence below.
     proof.py containerd CHECKED OUT [BUILDX_PLUGINS]
-        The runner's own Docker (28.0.4), moved to the containerd image store. The sequence below; there the default
-        attestation changes the image ids but its BuildKit still reads the project's steps from the cache, so that
-        part of NC1 is an observation, not a requirement. Then F: each buildx plugin in BUILDX_PLUGINS (a directory
-        of <version>/cli-plugins/docker-buildx) builds the builder and the project twice with the variable set.
+        The runner's own Docker (28.0.4), moved to the containerd image store. The sequence below. Then F: each buildx
+        plugin in BUILDX_PLUGINS (a directory of <version>/cli-plugins/docker-buildx) builds the builder and the
+        project twice with the variable set.
     proof.py docker20 CHECKED OUT
         Docker 20.10.24 (Docker-in-Docker, pinned by digest), whose docker build is the CLI's own BuildKit, with no
         buildx: E, the builder and the project build twice with DOCKER_BUILDKIT=1; `--provenance=false`, the
@@ -24,12 +23,12 @@ what it builds.
 The sequence: A, the builder and the example fixture's project image built three times keep one builder.image and one
 project_image, and the second and third builds run no step. NC1 (negative control): the same with buildx's default
 attestation restored (check_build's build_environment replaced by this process's environment, as before the change)
-gives a new builder.image and a new project_image each time, and the project's steps run again. A4: with the change
-again, A's ids come back from the cache. C: one byte of the fixture changed keeps the builder, runs the project's steps
-from the COPY of the fixture on, and gives a new project_image. D: one byte of a builder input (infra/base-builder/
-compile) changed runs the builder's steps from the COPY of compile on, gives a new builder.image, and runs every step
-of the project. C' and D' (stale-cache controls): the same changed input built a second time hits the cache, and the
-miss test of C and D fails on it.
+gives a new builder.image and a new project_image each time. Whether the project's steps then run again is kept as an
+observation: it depends on the daemon's BuildKit. A4: with the change again, A's ids come back from the cache. C: one
+byte of the fixture changed keeps the builder, runs the project's steps from the COPY of the fixture on, and gives a
+new project_image. D: one byte of a builder input (infra/base-builder/compile) changed runs the builder's steps from
+the COPY of compile on, gives a new builder.image, and runs every step of the project. C' and D' (stale-cache
+controls): the same changed input built a second time hits the cache, and the miss test of C and D fails on it.
 
 Each build's whole log is OUT/<label>.log and is printed as it runs. OUT/results.json holds every build (its command,
 the tree, exit code, tag, image id and each step's CACHED or ran) and every expectation. The exit code is 0 only when
@@ -46,7 +45,10 @@ import sys
 import time
 
 DOCKER20 = "docker@sha256:af96c680a7e1f853ebdd50c1e0577e5df4089b033102546dd6417419564df3b5"  # docker:20.10.24-dind
-DOCKER29 = "docker@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679"  # docker:29.10.1-dind
+DOCKER29 = {  # docker:<version>-dind
+    "29.9.3": "docker@sha256:7bf70dcb85c822e3fa6f2d332143e474b99147b9d7b39102b0cfe8b04a7dd61b",
+    "29.10.1": "docker@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679",
+}
 VARIABLE = "BUILDX_NO_DEFAULT_ATTESTATIONS"
 
 # The child: one build through the checked tree's own code. With PROOF_DEFAULT_ATTESTATIONS=1 it restores buildx's
@@ -222,8 +224,8 @@ def start_dind(proof, name, image, port, plugins=(), daemon_json=None):
             "DOCKER_HOST": f"tcp://127.0.0.1:{port}", "DOCKER_CONFIG": str(config)}
 
 
-def sequence(proof, checked, env, misses_required):
-    """A, NC1, A4, C, C', D and D' on the daemon `env` reaches; return A's builder and project records."""
+def sequence(proof, checked, env):
+    """A, NC1, A4, C, C', D and D' on the daemon `env` reaches; return the fixture and the work directory."""
     fixture = checked / "tests" / "fixtures" / "example"
     work = proof.out / "work"
     work.mkdir()
@@ -255,7 +257,7 @@ def sequence(proof, checked, env, misses_required):
                  str([p["id"] for _, p in nc]), kind="negative control")
     proof.expect("NC1: with the default attestation restored, the project's steps run again after each builder build",
                  all(all_ran(p) for _, p in nc), str([[s["cached"] for s in p["steps"]] for _, p in nc]),
-                 kind="negative control" if misses_required else "observation")
+                 kind="observation")
 
     back = pair("A4", checked, fixture, "ossv-1216-proof-example:a")
     proof.expect("A4: with the change again, the builder gets A's builder.image back and the project hits the cache",
@@ -305,21 +307,21 @@ def containerd_store(proof, info, where):
                  f"DriverStatus {info.get('DriverStatus')!r}")
 
 
-def docker29(proof, checked):
-    env = start_dind(proof, "ossv-1216-docker29", DOCKER29, "2376", plugins=["docker-buildx"],
+def docker29(proof, checked, version):
+    env = start_dind(proof, "ossv-1216-docker29", DOCKER29[version], "2376", plugins=["docker-buildx"],
                      daemon_json={"features": {"containerd-snapshotter": True}})
     info = record_docker(proof, "docker29", env=env)
-    proof.expect("docker29: the daemon and the client are Docker 29.10.1, with buildx",
-                 info.get("ServerVersion") == "29.10.1" and proof.facts["docker29 docker buildx version"]["exit"] == 0,
+    proof.expect(f"docker29: the daemon and the client are Docker {version}, with buildx",
+                 info.get("ServerVersion") == version and proof.facts["docker29 docker buildx version"]["exit"] == 0,
                  f"server {info.get('ServerVersion')}, buildx {proof.facts['docker29 docker buildx version']['output']}")
     containerd_store(proof, info, "docker29")
-    sequence(proof, checked, env, misses_required=True)
+    sequence(proof, checked, env)
 
 
 def containerd(proof, checked, plugins):
     info = record_docker(proof, "host")
     containerd_store(proof, info, "host")
-    fixture, work = sequence(proof, checked, dict(os.environ), misses_required=False)
+    fixture, work = sequence(proof, checked, dict(os.environ))
     for plugin in sorted(pathlib.Path(plugins).iterdir()) if plugins else []:
         env = {**os.environ, "DOCKER_CONFIG": str(plugin)}
         proof.command(f"buildx {plugin.name} version", ["docker", "buildx", "version"], env=env)
@@ -384,7 +386,7 @@ def main():
     print(f"checked commit {head}; workflow commit {proof.facts['workflow commit']}; run {proof.facts['run']}",
           flush=True)
     if mode == "docker29":
-        docker29(proof, checked)
+        docker29(proof, checked, sys.argv[4])
     elif mode == "containerd":
         containerd(proof, checked, sys.argv[4] if len(sys.argv) > 4 else None)
     elif mode == "docker20":

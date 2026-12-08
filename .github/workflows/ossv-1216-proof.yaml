@@ -6,7 +6,7 @@
 # oss-verify. A push to that branch runs it. Each job checks out the commit that `targets` names (checked=<sha>) into
 # checked/, prints it beside this workflow's own commit, and runs the proof driver, which lives outside that checkout,
 # on the checked commit's real check_build.build_builder and check_build.build_project:
-#   docker29:   Docker 29.10.1 in Docker-in-Docker, on the containerd image store, with its own buildx;
+#   docker29:   Docker 29.9.3 and 29.10.1 in Docker-in-Docker, on the containerd image store, each with its own buildx;
 #   containerd: the runner's Docker (28.0.4) moved to the containerd image store, with buildx 0.10.3 and 0.10.4
 #               beside the runner's own buildx;
 #   docker20:   Docker 20.10.24 in Docker-in-Docker, whose docker build is the CLI's own BuildKit, with no buildx.
@@ -24,7 +24,7 @@ permissions: {}
 
 jobs:
   proof:
-    name: proof (${{ matrix.mode }})
+    name: proof (${{ matrix.mode }}${{ matrix.version && format(' {0}', matrix.version) || '' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -32,9 +32,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [docker29, containerd, docker20]
+        include:
+          - mode: docker29
+            version: 29.9.3
+          - mode: docker29
+            version: 29.10.1
+          - mode: containerd
+          - mode: docker20
     env:
       MODE: ${{ matrix.mode }}
+      VERSION: ${{ matrix.version }}
       BUILDX_0_10_3_SHA256: 91f260c9879f8dc8b78912409f8d9f16a3429d457dbcfa0a67169f74837a9290
       BUILDX_0_10_4_SHA256: dbe68cdc537d0150fc83e3f30974cd0ca11c179dafbf27f32d6f063be26e869b
     steps:
@@ -116,13 +123,14 @@ jobs:
         run: |
           args=(proof/ossv-1216-proof/proof.py "$MODE" checked "$RUNNER_TEMP/out")
           [ "$MODE" != containerd ] || args+=("$RUNNER_TEMP/buildx")
+          [ "$MODE" != docker29 ] || args+=("$VERSION")
           python3 "${args[@]}"
 
       - name: Keep the logs and results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (sha-pinned)
         with:
-          name: ossv-1216-proof-${{ matrix.mode }}-${{ steps.target.outputs.checked }}
+          name: ossv-1216-proof-${{ matrix.mode }}${{ matrix.version && format('-{0}', matrix.version) || '' }}-${{ steps.target.outputs.checked }}
           path: |
             ${{ runner.temp }}/out/*.log
             ${{ runner.temp }}/out/results.json
