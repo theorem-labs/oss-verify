@@ -23,8 +23,9 @@ what it builds.
 The sequence: A, the builder and the example fixture's project image built three times keep one builder.image and one
 project_image, and the second and third builds run no step. NC1 (negative control): the same with buildx's default
 attestation restored (check_build's build_environment replaced by this process's environment, as before the change)
-gives a new builder.image and a new project_image each time. Whether the project's steps then run again is kept as an
-observation: it depends on the daemon's BuildKit. A4: with the change again, A's ids come back from the cache. C: one
+gives a new builder.image and a new project_image each time, and on Docker 29.9.3 the project's steps run again; on
+another daemon whether they run again is kept as an observation, since Docker 28.0.4 and 29.10.1 read them from the
+cache. A4: with the change again, A's ids come back from the cache. C: one
 byte of the fixture changed keeps the builder, runs the project's steps from the COPY of the fixture on, and gives a
 new project_image. D: one byte of a builder input (infra/base-builder/compile) changed runs the builder's steps from
 the COPY of compile on, gives a new builder.image, and runs every step of the project. C' and D' (stale-cache
@@ -224,7 +225,7 @@ def start_dind(proof, name, image, port, plugins=(), daemon_json=None):
             "DOCKER_HOST": f"tcp://127.0.0.1:{port}", "DOCKER_CONFIG": str(config)}
 
 
-def sequence(proof, checked, env):
+def sequence(proof, checked, env, misses_required=False):
     """A, NC1, A4, C, C', D and D' on the daemon `env` reaches; return the fixture and the work directory."""
     fixture = checked / "tests" / "fixtures" / "example"
     work = proof.out / "work"
@@ -257,7 +258,7 @@ def sequence(proof, checked, env):
                  str([p["id"] for _, p in nc]), kind="negative control")
     proof.expect("NC1: with the default attestation restored, the project's steps run again after each builder build",
                  all(all_ran(p) for _, p in nc), str([[s["cached"] for s in p["steps"]] for _, p in nc]),
-                 kind="observation")
+                 kind="negative control" if misses_required else "observation")
 
     back = pair("A4", checked, fixture, "ossv-1216-proof-example:a")
     proof.expect("A4: with the change again, the builder gets A's builder.image back and the project hits the cache",
@@ -315,7 +316,7 @@ def docker29(proof, checked, version):
                  info.get("ServerVersion") == version and proof.facts["docker29 docker buildx version"]["exit"] == 0,
                  f"server {info.get('ServerVersion')}, buildx {proof.facts['docker29 docker buildx version']['output']}")
     containerd_store(proof, info, "docker29")
-    sequence(proof, checked, env)
+    sequence(proof, checked, env, misses_required=version == "29.9.3")
 
 
 def containerd(proof, checked, plugins):
