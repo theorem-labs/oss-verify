@@ -1,0 +1,135 @@
+# Copyright 2026 Theorem Labs, PBC
+# SPDX-License-Identifier: Apache-2.0
+#
+# The tester's own behaviour proof of Dispatch issue OSSV-1216 (theorem-labs/oss-verify#340), on the issue's tester
+# proof branch proof/OSSV-1216-tester, which holds this file, ossv-1216-tester-proof/tester.py and the file `targets`
+# alone, and no code of oss-verify. A push to that branch runs it. Each job checks out the two commits that `targets`
+# names, checked=<sha> into checked/ and base=<sha> into base/, prints them beside this workflow's own commit, and runs
+# the driver, which lives outside both checkouts, on `oss-verify check` of projects/cjson with each tree's own code:
+#   docker29: Docker 29.9.3 in Docker-in-Docker (pinned by digest), on the containerd image store, with its buildx;
+#   host:     the runner's Docker moved to the containerd image store, its own buildx, then buildx 0.10.3 and 0.10.4;
+#   docker20: Docker 20.10.24 in Docker-in-Docker (pinned by digest): its client's own BuildKit, no buildx.
+# Every command's whole output, manifest and docker calls, and results.json, are kept as the run's artifact. It is
+# not a check of any pull request, and it does not measure CI's time.
+
+name: "OSSV-1216 tester proof"
+run-name: "OSSV-1216 tester proof of ${{ github.sha }}"
+
+on:
+  push:
+    branches: [proof/OSSV-1216-tester]
+
+permissions: {}
+
+jobs:
+  proof:
+    name: tester (${{ matrix.mode }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [docker29, host, docker20]
+    env:
+      MODE: ${{ matrix.mode }}
+      BUILDX_0_10_3_SHA256: 91f260c9879f8dc8b78912409f8d9f16a3429d457dbcfa0a67169f74837a9290
+      BUILDX_0_10_4_SHA256: dbe68cdc537d0150fc83e3f30974cd0ca11c179dafbf27f32d6f063be26e869b
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)
+        with:
+          persist-credentials: false
+          path: proof
+
+      - name: The checked and base commits
+        id: target
+        run: |
+          checked=$(sed -n 's/^checked=//p' proof/targets)
+          base=$(sed -n 's/^base=//p' proof/targets)
+          for sha in "$checked" "$base"; do
+            [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "::error::proof/targets needs checked=<sha> and base=<sha>"; exit 1; }
+          done
+          echo "checked=$checked" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "workflow commit $GITHUB_SHA; checked commit $checked; base commit $base"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)
+        with:
+          persist-credentials: false
+          ref: ${{ steps.target.outputs.checked }}
+          path: checked
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)
+        with:
+          persist-credentials: false
+          ref: ${{ steps.target.outputs.base }}
+          path: base
+
+      - name: The checkouts are the two commits
+        env:
+          CHECKED: ${{ steps.target.outputs.checked }}
+          BASE: ${{ steps.target.outputs.base }}
+        run: |
+          echo "checked/ is $(git -C checked rev-parse HEAD), asked $CHECKED; base/ is $(git -C base rev-parse HEAD), asked $BASE; workflow commit $GITHUB_SHA"
+          [ "$(git -C checked rev-parse HEAD)" = "$CHECKED" ] && [ "$(git -C base rev-parse HEAD)" = "$BASE" ]
+
+      - name: PyYAML
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml
+
+      - name: The runner's Docker on the containerd image store
+        if: matrix.mode == 'host'
+        run: |
+          sudo mkdir -p /etc/docker
+          { sudo cat /etc/docker/daemon.json 2> /dev/null || echo '{}'; } \
+            | jq '.features["containerd-snapshotter"] = true' > "$RUNNER_TEMP/daemon.json"
+          sudo cp "$RUNNER_TEMP/daemon.json" /etc/docker/daemon.json
+          cat /etc/docker/daemon.json
+          sudo systemctl restart docker
+          docker info --format '{{.ServerVersion}} {{.Driver}} {{json .DriverStatus}}'
+
+      - name: buildx 0.10.3 and 0.10.4
+        if: matrix.mode == 'host'
+        run: |
+          set -euo pipefail
+          for version in 0.10.3 0.10.4; do
+            dir=$RUNNER_TEMP/buildx/v$version/cli-plugins
+            mkdir -p "$dir"
+            curl -fsSL -o "$dir/docker-buildx" \
+              "https://github.com/docker/buildx/releases/download/v$version/buildx-v$version.linux-amd64"
+            sum=BUILDX_${version//./_}_SHA256
+            echo "${!sum}  $dir/docker-buildx" | sha256sum -c
+            chmod +x "$dir/docker-buildx"
+          done
+
+      - name: No buildx plugin for Docker 20.10.24's client
+        if: matrix.mode == 'docker20'
+        run: |
+          for dir in /usr/local/lib/docker/cli-plugins /usr/local/libexec/docker/cli-plugins /usr/lib/docker/cli-plugins \
+                     /usr/libexec/docker/cli-plugins "$HOME/.docker/cli-plugins"; do
+            if [ -e "$dir/docker-buildx" ]; then
+              echo "moving $dir/docker-buildx aside"
+              sudo mv "$dir/docker-buildx" "$dir/docker-buildx.off"
+            fi
+          done
+
+      - name: The proof
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/cache
+        run: |
+          args=(proof/ossv-1216-tester-proof/tester.py "$MODE" checked base "$RUNNER_TEMP/out")
+          [ "$MODE" != docker29 ] || args+=(29.9.3)
+          [ "$MODE" != host ] || args+=("$RUNNER_TEMP/buildx")
+          python3 "${args[@]}"
+
+      - name: Keep the logs and results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (sha-pinned)
+        with:
+          name: ossv-1216-tester-proof-${{ matrix.mode }}-${{ steps.target.outputs.checked }}
+          path: |
+            ${{ runner.temp }}/out/*.log
+            ${{ runner.temp }}/out/*.manifest.yaml
+            ${{ runner.temp }}/out/*.docker.jsonl
+            ${{ runner.temp }}/out/results.json
+          retention-days: 90
