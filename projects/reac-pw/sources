@@ -2,5 +2,5 @@
 # 1.11.0 (its include/, which also holds libreac-transport's headers) and SPA of PipeWire 1.6.10
 # (spa/include, header-only). The fuzz targets link neither library.
 # kind	path	arguments: see lay-out-sources
-git	libreac	https://github.com/FreeREAC/libreac	26827d2257e580a33b6f976767474a490969934e
+git	libreac	https://github.com/FreeREAC/libreac	d439f35eebcf2094a7936f4812fe7fc2636aa329
 git	pipewire	https://gitlab.freedesktop.org/pipewire/pipewire.git	f9d6cbc99c354b9b0ad1d37245dc3ab0fb9f9171
