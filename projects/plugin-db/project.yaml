@@ -2,7 +2,7 @@
 # an entry: the pin of a plugin (the SHA-256 of each file it loads, the omx-layout/1 fingerprint of its controls and
 # ports, and the verdict and pool words a pin line carries), as a C header, and every reader of text in it: the pin
 # line, the layout bytes and the digest. Pinned to the current main.
-repo: https://github.com/Open-Mixer/plugin-db#90c48008900200d859e26b3941f364d008d9d071
+repo: https://github.com/Open-Mixer/plugin-db#273bdd150ad9d4e49a43fe8a690d49f95acbb9cd
 primary_contact: linuxnow@gmail.com
 homepage: https://github.com/Open-Mixer/plugin-db
 language: c
