@@ -161,12 +161,12 @@ steps:
 engine:
   id: claude
   # The sign-in to Anthropic by federation, with the organization, service account and workspace ids that the
-  # review uses. The rule id FROM-OSSV-1268 is a marked stand-in: before the merge, it is replaced with the id of the
+  # review uses. The rule id PENDING-RULE-ID is a marked stand-in: before the merge, it is replaced with the id of the
   # federation rule that admits review-probe.lock.yml.
   auth:
     type: github-oidc
     provider: anthropic
-    federation-rule-id: FROM-OSSV-1268
+    federation-rule-id: PENDING-RULE-ID
     organization-id: 5fd73c3e-8a2c-4166-b80d-fb5ce0c1b4a6
     service-account-id: svac_01WdHTLcJPEfiPttcuLK1hGT
     workspace-id: wrkspc_01Qr1iUVcow4jdgQM7Amfks5
