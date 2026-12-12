@@ -534,15 +534,20 @@ class ImageFiles(unittest.TestCase):
 
 
 class WorkflowArguments(unittest.TestCase):
-    """What review.yml, enroll-dispatch.yml and required-checks.yml do with the credentials they hold, as far as their
-    text shows it: each named credential reaches a command through a pipe or a shell builtin and never as a process's
-    argument; and in these files and in build.yaml and triage.yaml, only the jobs that run no code of the pull request
-    can ask for a GitHub identity token. This reads the files; it does not run them, so it proves nothing about what a
-    called script does with what it is given."""
+    """What review.yml, enroll-dispatch.yml and required-checks.yml, and the job key-read of review-probe.lock.yml, do
+    with the credentials they hold, as far as their text shows it: each named credential reaches a command through a
+    pipe or a shell builtin and never as a process's argument; and in review.yml, enroll-dispatch.yml,
+    required-checks.yml, build.yaml and triage.yaml, only the jobs that run no code of the pull request can ask for a
+    GitHub identity token. This reads the files; it does not run them, so it proves nothing about what a called script
+    does with what it is given."""
 
-    # The jobs of each workflow that read the App's key, in the GitHub Environment `comment`: review.yml's hold job
-    # sends held findings, and its triage job posts the triage comment, with the App's token. required-checks.yml's post
-    # job posts the four required checks with it, from its own environment, required-checks (KEY_ENVIRONMENTS).
+    # The jobs whose step "Read the oss-verify App's key" reads the App's key from Secret Manager with curl, each signed
+    # in as the account of its GitHub Environment (KEY_ENVIRONMENTS, `comment` unless named there) through its env's
+    # GCP_SERVICE_ACCOUNT: review.yml's comment job posts the review comment, its hold job sends held findings, and its
+    # triage job posts the triage comment, with the App's token; enroll-dispatch.yml's dispatch job labels the pull
+    # request and sends enrollment-checked with it; required-checks.yml's post job posts the four required checks with
+    # it. review-probe.lock.yml's key-read reads the key too, with gcloud, in a step of another name, and is not
+    # listed: test_no_credential_is_an_argument reads its arguments, and GoogleIdentities its account.
     KEY_JOBS = {"review.yml": ("comment", "hold", "triage"), "enroll-dispatch.yml": ("dispatch",),
                 "required-checks.yml": ("post",)}
 
@@ -4712,21 +4717,26 @@ class WorkflowCredentials(unittest.TestCase):
 # declares an environment whose one deployment branch is main, none starts on pull_request, and none checks out a pull
 # request's code. These are pytest's tests (R13), beside the class above.
 CREDENTIAL_FIXTURES = ROOT / "tests" / "fixtures" / "review-check"
-# The jobs that can get a credential on main at 7639d04, each with its environment, read 2026-11-26, and the jobs of
-# review-probe.lock.yml: the six that gh-aw v1.4.8 generates declare review-runs, and key-read alone declares comment.
+# The jobs that can get a credential on main at 7639d04, each with what it holds and its environment, read 2026-11-26,
+# and the jobs of review-probe.lock.yml: the six that gh-aw v1.4.8 generates declare review-runs, and key-read alone
+# declares comment. Each job of the probe reads a secret through the workflow's env, which gh-aw writes.
 PROBE = ".github/workflows/review-probe.lock.yml"
-CREDENTIALED_JOBS = {
-    (".github/workflows/review.yml", "screen", "review-screen"),
-    (".github/workflows/review.yml", "review", "enroll-review"),
-    (".github/workflows/review.yml", "hold", "comment"),
-    (".github/workflows/review.yml", "comment", "comment"),
-    (".github/workflows/review.yml", "triage", "comment"),
-    (".github/workflows/enroll-dispatch.yml", "dispatch", "comment"),
-    (".github/workflows/required-checks.yml", "post", "required-checks"),
-    *((PROBE, job, "review-runs") for job in ("pre_activation", "activation", "agent", "detection", "safe_outputs",
-                                              "conclusion")),
-    (PROBE, "key-read", "comment"),
-}
+CREDENTIALED_JOBS = [
+    (".github/workflows/review.yml", "screen", "id-token: write", "review-screen"),
+    (".github/workflows/review.yml", "review", "id-token: write", "enroll-review"),
+    (".github/workflows/review.yml", "hold", "id-token: write", "comment"),
+    (".github/workflows/review.yml", "comment", "id-token: write", "comment"),
+    (".github/workflows/review.yml", "triage", "id-token: write", "comment"),
+    (".github/workflows/enroll-dispatch.yml", "dispatch", "id-token: write", "comment"),
+    (".github/workflows/required-checks.yml", "post", "id-token: write", "required-checks"),
+    (PROBE, "pre_activation", "a read of a secret", "review-runs"),
+    (PROBE, "activation", "id-token: write and a read of a secret", "review-runs"),
+    (PROBE, "agent", "id-token: write and a read of a secret", "review-runs"),
+    (PROBE, "detection", "id-token: write and a read of a secret", "review-runs"),
+    (PROBE, "safe_outputs", "a read of a secret", "review-runs"),
+    (PROBE, "conclusion", "id-token: write and a read of a secret", "review-runs"),
+    (PROBE, "key-read", "id-token: write and a read of a secret", "comment"),
+]
 # What (m) says of a run that can put other code than its run's own commit in the workspace.
 TRIPWIRE = ("a step runs gh pr checkout or git fetch, checkout, switch, worktree, pull or reset, or names "
             "refs/pull/, which can put other code than its run's own commit in its workspace")
@@ -4790,12 +4800,7 @@ def test_each_credentialed_job_is_listed_with_its_environment():
     script = workflow_credentials()
     problems, found = script.main_only(ROOT, script.workflow_files(ROOT))
     assert problems == []
-    assert len(found) == len(CREDENTIALED_JOBS)
-    assert {(path, name, environment) for path, name, _, environment in found} == CREDENTIALED_JOBS
-    assert {holds for path, _, holds, _ in found if path != PROBE} == {"id-token: write"}
-    # gh-aw writes reads of secrets into the probe's workflow env, which reaches each of its jobs.
-    assert {holds for path, _, holds, _ in found if path == PROBE} == {"id-token: write and a read of a secret",
-                                                                       "a read of a secret"}
+    assert sorted(found) == sorted(CREDENTIALED_JOBS)
 
 
 def test_each_main_only_environment_has_main_as_its_one_branch():
@@ -4859,13 +4864,14 @@ def test_an_environment_not_on_the_main_only_list_fails(credentials_baseline, tm
                        f"{MAIN_ONLY}"])
 
 
-def test_an_identity_token_in_review_runs_passes(credentials_baseline, tmp_path):
-    """review-runs, which the jobs that gh-aw generates declare, is on the main-only list."""
-    got = credentials_control(credentials_baseline, tmp_path, [(ADDED, None, added_workflow(
-        "    environment:\n      name: review-runs\n      deployment: false\n    permissions: {id-token: write}\n"
-        "    steps:\n      - run: echo\n"))])
-    assert got[0] == 0, got
-    assert f"{ADDED} deploy in review-runs" in got[1][-1], got
+def test_a_generated_job_of_the_probe_without_its_environment_fails(credentials_baseline, tmp_path):
+    """Each job that gh-aw generates in review-probe.lock.yml can get a credential, so it must declare review-runs: with
+    the environment taken out of pre_activation, the script refuses that job."""
+    got = credentials_control(credentials_baseline, tmp_path, [(
+        PROBE, "    name: pre_activation\n    runs-on: ubuntu-slim\n    environment:\n      deployment: false\n"
+               "      name: review-runs\n", "    name: pre_activation\n    runs-on: ubuntu-slim\n")])
+    assert got == (1, [f"::error::{PROBE}: the job pre_activation can get a credential (a read of a secret)"
+                       f"{NO_ENVIRONMENT}"])
 
 
 def test_a_credential_on_pull_request_fails(credentials_baseline, tmp_path):

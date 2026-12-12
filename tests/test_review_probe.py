@@ -12,8 +12,10 @@ The tests read the compiled lock file, and run what GitHub runs from it with sta
   the stand-in checks), and which credential its arguments hold. No test reads a credential's bytes beyond "it is not
   in the output" and "it is not in an argument". The App's key is a throwaway RSA key that the tests make with
   openssl.
-- The handler configuration that the lock passes to gh-aw's safe-output handlers, and the permissions and
-  environments of its jobs, are read from the lock.
+- The handler configuration that the lock passes to gh-aw's safe-output handlers, the permissions and environments of
+  its jobs, what keeps the Actions cache that its jobs can reach free of a pull request's code, and the tools of the
+  agent's engine are read from the lock. The configuration that the step Start MCP Gateway gives gh-aw's gateway is
+  read as bash expands it.
 - The staged add-comment runs through gh-aw's own handler: setup/js/add_comment.cjs of github/gh-aw-actions at the
   commit that .github/aw/actions-lock.json pins for github/gh-aw-actions/setup@v1.4.8, with the add_comment entry of
   the lock's handler configuration, stand-ins for gh-aw's globals core, github and context, and gh-aw's own step
@@ -25,24 +27,27 @@ The tests read the compiled lock file, and run what GitHub runs from it with sta
   of the comment, that the summary shows the comment's success with no text of it, and that the log has the preview
   line.
   The tree comes from OV_GH_AW_SETUP_JS, the path of a setup/js/ directory of that commit, when it is set, and else
-  from codeload.github.com. Without node on PATH the test skips; a failed fetch fails it, with the URL.
+  from codeload.github.com, in up to FETCHES tries. Without node on PATH the test skips; a fetch that fails each try
+  fails it, with the URL.
 """
 import json
 import os
 import pathlib
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
 import tarfile
+import time
 import urllib.request
 
 import pytest
 import yaml
 
 import test_trigger_move
-from test_outside_screen import read_workflow, step
+from test_outside_screen import evaluate, read_workflow, step
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 LOCK = ROOT / ".github" / "workflows" / "review-probe.lock.yml"
@@ -60,8 +65,6 @@ INSTALLATION = 4242
 # The pull request of the fork run: #59 of oss-verify, from cbarraford/oss-verify's branch odin/add-thornode.
 HEAD = "88a30d9e" * 5
 FORK, BRANCH = "cbarraford/oss-verify", "odin/add-thornode"
-# gh-aw's condition on a job that needs detection (addCustomJobDetectionGuard).
-DETECTION = "needs.detection.result == 'success' && needs.detection.outputs.detection_success == 'true'"
 
 # What the stand-ins share. Each reads world.json beside it: answers, by "<METHOD> <endpoint>", the key, and the
 # credentials that it names when it records a call. It records each call to calls.jsonl beside it, with the
@@ -136,57 +139,34 @@ def body_of(data):
         return "not JSON"
 '''
 
-# The stand-in gh. It answers as gh does: --jq through jq (strings raw, other values compact), -i with the status line
-# and headers first. gh's method is POST when the call has a body or fields, else GET. A flag it does not know fails
-# the call, so that no call goes unread.
+# The stand-in gh. It knows gh api with --jq, the one flag that the resolve step passes, and answers as gh does: through
+# jq, strings raw and other values compact. Each call it knows is a GET: any other flag, such as one that sends a body
+# or names a method, fails the call, so that no call goes unread.
 GH = STAND_IN + r'''
 args = sys.argv[1:]
 if args[:1] != ["api"]:
     sys.exit(f"stand-in gh: only gh api is known, not {args[:1]}")
-call = {"program": "gh", "method": None, "endpoint": None, "headers": [], "authorization": None,
-        "gh_token": credential(os.environ.get("GH_TOKEN")), "body": None}
-jq, include, fields, data = None, False, False, None
+call = {"program": "gh", "method": "GET", "endpoint": None, "gh_token": credential(os.environ.get("GH_TOKEN"))}
+jq = None
 rest = args[1:]
 while rest:
     arg = rest.pop(0)
-    if arg in ("--method", "-X"):
-        call["method"] = rest.pop(0).upper()
-    elif arg in ("-H", "--header"):
-        name, _, value = rest.pop(0).partition(":")
-        call["headers"].append(name.strip())
-        if name.strip().lower() == "authorization":
-            scheme, _, secret = value.strip().partition(" ")
-            call["authorization"] = {"scheme": scheme, "credential": credential(secret)}
-    elif arg in ("--jq", "-q"):
+    if arg == "--jq":
         jq = rest.pop(0)
-    elif arg in ("-i", "--include"):
-        include = True
-    elif arg == "--paginate":
-        pass
-    elif arg == "--input":
-        source = rest.pop(0)
-        data = sys.stdin.read() if source == "-" else pathlib.Path(source).read_text()
-    elif arg in ("-f", "-F", "--field", "--raw-field"):
-        rest.pop(0)
-        fields = True
     elif arg.startswith("-"):
         sys.exit(f"stand-in gh: unknown flag {arg}")
     else:
         call["endpoint"] = arg
-call["method"] = call["method"] or ("POST" if data is not None or fields else "GET")
-call["body"] = body_of(data)
 record(call)
-answer = world["answers"].get(f"{call['method']} {call['endpoint']}")
+answer = world["answers"].get(f"GET {call['endpoint']}")
 if answer is None:
     print("gh: Not Found (HTTP 404)", file=sys.stderr)
     sys.exit(1)
 body = json.dumps(answer)
-if include:
-    sys.stdout.write("HTTP/2.0 200 OK\nContent-Type: application/json; charset=utf-8\n\n" + body)
-elif jq is not None:
-    sys.exit(subprocess.run(["jq", "-rc", jq], input=body, text=True).returncode)
-else:
+if jq is None:
     sys.stdout.write(body)
+else:
+    sys.exit(subprocess.run(["jq", "-rc", jq], input=body, text=True).returncode)
 '''
 
 # The stand-in curl, for the API at https://api.github.com/. It reads each header that -H gives, from the argument or
@@ -541,18 +521,31 @@ def test_add_comment_is_staged_and_no_handler_or_job_can_open_an_issue():
 GENERATED = ("pre_activation", "activation", "agent", "detection", "safe_outputs", "conclusion")
 
 
+def key_read_runs(condition, result, detection_success):
+    """Whether the if `condition` lets key-read run after a detection job that ended `result` with the output
+    detection_success `detection_success` ("" for none)."""
+    return bool(evaluate(condition, {"needs.detection.result": result,
+                                     "needs.detection.outputs.detection_success": detection_success}))
+
+
 def test_key_read_alone_declares_comment_and_runs_only_after_detection_passed():
     """Each job that gh-aw generates declares review-runs, a main-only environment that holds no secret, and key-read
-    alone declares comment, whose federation row admits it: with timeout-minutes 10, id-token: write alone, the needs
-    it was written with and gh-aw's detection condition. activation, agent, detection and conclusion hold id-token:
-    write too, in review-runs."""
+    alone declares comment, whose federation row admits it, each with deployment: false, so that a run posts no
+    deployment. key-read has timeout-minutes 10, id-token: write alone, the needs it was written with, and gh-aw's
+    detection condition (addCustomJobDetectionGuard): its if holds after a detection job that succeeded and passed the
+    agent's output, and after no other. activation, agent, detection and conclusion hold id-token: write too, in
+    review-runs."""
     jobs = lock()["jobs"]
     assert {name: job.get("environment") for name, job in jobs.items()} == \
-        {**{name: {"name": "review-runs", "deployment": False} for name in GENERATED}, "key-read": "comment"}
+        {**{name: {"name": "review-runs", "deployment": False} for name in GENERATED},
+         "key-read": {"name": "comment", "deployment": False}}
     job = jobs["key-read"]
     assert (job["timeout-minutes"], job["permissions"], job["needs"]) == \
         (10, {"id-token": "write"}, ["activation", "agent", "detection"])
-    assert DETECTION in job["if"], job["if"]
+    assert key_read_runs(job["if"], "success", "true"), job["if"]
+    for result, detection_success in [("success", "false"), ("success", "")] + \
+            [(result, value) for result in ("failure", "skipped", "cancelled") for value in ("true", "")]:
+        assert not key_read_runs(job["if"], result, detection_success), (result, detection_success, job["if"])
     assert {name for name, job in jobs.items() if (job.get("permissions") or {}).get("id-token") == "write"} == \
         {"activation", "agent", "detection", "conclusion", "key-read"}
 
@@ -566,28 +559,167 @@ def test_no_step_checks_out_a_pull_request():
     assert not test_trigger_move.PullRequestWorkflows.checks_out_a_pull_request(lock())
 
 
+def prefetched_images():
+    """The images that agent's step Download container images pulls, each by the reference that it names."""
+    words = shlex.split(step("agent", "Download container images", lock())["run"])
+    assert words[:2] == ["bash", "${RUNNER_TEMP}/gh-aw/actions/download_docker_images.sh"], words
+    return words[2:]
+
+
+def gateway_config():
+    """The configuration that agent's step Start MCP Gateway pipes to gh-aw's start_mcp_gateway.cjs: its
+    here-document, expanded by bash as the step expands it. The variables that the document writes as JSON values, the
+    guard's lists and the port, get stand-ins; every other variable is empty."""
+    lines = step("agent", "Start MCP Gateway", lock())["run"].splitlines()
+    starts = [i for i, line in enumerate(lines) if re.fullmatch(r'cat << \w+ \| .*/start_mcp_gateway\.cjs"', line)]
+    assert len(starts) == 1, f"{len(starts)} here-documents go to start_mcp_gateway.cjs"
+    marker = lines[starts[0]].split()[2]
+    document = lines[starts[0] + 1:lines.index(marker, starts[0] + 1)]
+    expanded = subprocess.run(["bash", "-c", "\n".join([f"cat << {marker}", *document, marker, ""])],
+                              env={"PATH": os.environ["PATH"], "MCP_GATEWAY_PORT": "8080",
+                                   "GH_AW_GUARD_APPROVAL_LABELS": "[]", "GH_AW_GUARD_BLOCKED_USERS": "[]",
+                                   "GH_AW_GUARD_TRUSTED_USERS": "[]"},
+                              capture_output=True, text=True, check=True)
+    return json.loads(expanded.stdout)
+
+
+def test_the_gateway_starts_the_github_mcp_server_by_the_digest_that_agent_pulls():
+    """agent pulls the GitHub MCP server's image by its tag and its digest, and the gateway starts the server from that
+    same reference: so a start takes that digest, never what the tag names then, as Docker would pull a missing
+    image by its tag alone. GITHUB_FEATURES is fields_param, which gh-aw sets by itself only for a version that it can
+    read, and it reads none from a value with a digest. Each other server of the gateway starts from an image by its
+    digest too."""
+    pulled = [image for image in prefetched_images() if image.startswith("ghcr.io/github/github-mcp-server:")]
+    assert len(pulled) == 1, prefetched_images()
+    assert re.fullmatch(r"ghcr\.io/github/github-mcp-server:v2\.3\.0@sha256:[0-9a-f]{64}", pulled[0]), pulled
+    servers = gateway_config()["mcpServers"]
+    assert servers["github"]["container"] == pulled[0], servers["github"]
+    assert servers["github"]["env"].get("GITHUB_FEATURES") == "fields_param", servers["github"]["env"]
+    assert {name: server["container"] for name, server in servers.items()
+            if not re.search(r"@sha256:[0-9a-f]{64}$", server["container"])} == {}
+
+
+# Claude Code's tools that read or write files and run none: with the tools of the MCP servers github and safeoutputs,
+# the only tools that agent's engine may use (condition 7 below).
+FILE_TOOLS = {"Edit", "ExitPlanMode", "Glob", "Grep", "LS", "MultiEdit", "NotebookEdit", "NotebookRead", "Read",
+              "Skill", "Task", "TodoWrite", "Write"}
+# The actions that restore or save a cache (condition 4 below).
+CACHE_ACTIONS = {"actions/cache", "actions/cache/restore", "actions/cache/save"}
+
+
+def claude_flag(name):
+    """The value of the flag `name` of the claude command in agent's step Execute Claude Code CLI, whose script
+    quotes it inside the single quotes of bash -c as '\\''<value>'\\'' when it is quoted."""
+    run = step("agent", "Execute Claude Code CLI", lock())["run"]
+    found = re.findall(rf"\bclaude --print\b.* --{name} ('\\''([^']*)'\\''|([^\s']+))", run)
+    assert len(found) == 1, f"{len(found)} claude commands with --{name}"
+    return found[0][1] or found[0][2]
+
+
+def test_no_job_can_put_a_pull_requests_code_or_files_into_the_actions_cache():
+    """gh-aw v1.4.8 has no key for a workflow's cache-mode, so the lock sets none at its top, and each job but agent
+    keeps GitHub's default access to the Actions cache. That is safe while each condition below holds, and each
+    assertion names the condition that it holds by its number (condition 1 is the compile of tests.yaml's job suite,
+    and condition 5 this test):
+    2. No job checks out or fetches code of a pull request: no actions/checkout step has a ref or a repository, no
+       step runs gh-aw's Checkout PR branch (checkout_pr_branch.cjs), which checkout: {pull-request: false} keeps out,
+       and no run: fetches a pull request's ref or head. agent, which runs the engine, sets cache-mode: read. Every
+       other job runs only the file's own steps, and actions pinned by a full commit SHA or local ones.
+    3. detection's engine gets neither ACTIONS_RUNTIME_TOKEN nor ACTIONS_RESULTS_URL: it starts from a run: step, to
+       which the runner gives neither, the file names neither, nor ACTIONS_CACHE_URL, and no step of detection writes
+       GITHUB_ENV.
+    4. No job restores or saves a cache, and no setup action has its cache input on.
+    6. No actions/download-artifact step reads another run: none has a run-id, a repository or a github-token.
+    7. agent's engine can run no file: it may use only Claude Code's tools that read and write files and the tools of
+       the MCP servers github and safeoutputs (the probe sets tools.bash: false), Bash is one of its disallowed tools,
+       and its permission mode dontAsk refuses each tool that is not allowed."""
+    jobs = lock()["jobs"]
+    steps = [(name, s) for name, job in jobs.items() for s in job.get("steps") or []]
+
+    def where(name, s):
+        return f"{name}: {s.get('name') or s.get('uses')}"
+
+    assert [where(name, s) for name, s in steps if test_trigger_move.action_of(s) == "actions/checkout"
+            and {"ref", "repository"} & set(s.get("with") or {})] == [], \
+        "condition 2: an actions/checkout step has a ref or a repository"
+    assert [where(name, s) for name, s in steps
+            if s.get("name") == "Checkout PR branch" or "checkout_pr_branch.cjs" in json.dumps(s)] == [], \
+        "condition 2: a step runs gh-aw's Checkout PR branch (checkout_pr_branch.cjs)"
+    fetch = re.compile(r"refs/pull/|\bgh\s+pr\s+checkout\b|\bgit\b.*\bfetch\b")
+    assert [where(name, s) for name, s in steps if fetch.search(str(s.get("run", "")))] == [], \
+        "condition 2: a run: fetches a pull request's ref or head (refs/pull/, gh pr checkout or git fetch)"
+    assert jobs["agent"].get("cache-mode") == "read", "condition 2: agent does not set cache-mode: read"
+    assert [name for name, job in jobs.items() if "uses" in job] == [], \
+        "condition 2: a job runs a called workflow, whose steps are not the file's own"
+    assert [where(name, s) for name, s in steps if name != "agent" and "uses" in s
+            and not re.fullmatch(r"\./.+|[^@\s]+@[0-9a-f]{40}", str(s["uses"]))] == [], \
+        "condition 2: a job but agent uses an action that is neither local nor pinned by a full commit SHA"
+
+    engine = step("detection", "Execute threat detection with AWF", lock())
+    assert "run" in engine and "uses" not in engine, "condition 3: detection's engine does not start from a run: step"
+    assert [name for name in ("ACTIONS_RUNTIME_TOKEN", "ACTIONS_RESULTS_URL", "ACTIONS_CACHE_URL")
+            if name in LOCK.read_text()] == [], "condition 3: the lock names an ACTIONS_* variable of the cache"
+    assert [where(name, s) for name, s in steps if name == "detection" and "GITHUB_ENV" in json.dumps(s)] == [], \
+        "condition 3: a step of detection writes GITHUB_ENV"
+
+    assert [where(name, s) for name, s in steps if test_trigger_move.action_of(s) in CACHE_ACTIONS] == [], \
+        "condition 4: a job restores or saves a cache"
+
+    def cache_on(s):
+        """Whether the setup step `s` can restore or save a cache: a setup action but actions/setup-node, whose cache
+        inputs this reads, can; actions/setup-node can unless package-manager-cache is false and it names no cache."""
+        given = s.get("with") or {}
+        return (test_trigger_move.action_of(s) != "actions/setup-node"
+                or given.get("package-manager-cache") is not False or "cache" in given)
+
+    assert [where(name, s) for name, s in steps
+            if test_trigger_move.action_of(s).startswith("actions/setup-") and cache_on(s)] == [], \
+        "condition 4: a setup action has its cache input on"
+
+    assert [where(name, s) for name, s in steps if test_trigger_move.action_of(s) == "actions/download-artifact"
+            and {"run-id", "repository", "github-token"} & set(s.get("with") or {})] == [], \
+        "condition 6: an actions/download-artifact step has a run-id, a repository or a github-token"
+
+    allowed = claude_flag("allowed-tools").split(",")
+    assert [tool for tool in allowed if tool.split("(")[0] not in FILE_TOOLS
+            and not re.fullmatch(r"mcp__github__\w+|mcp__safeoutputs", tool)] == [], \
+        "condition 7: agent's engine may use a tool that can run a file (Bash, an interpreter, a build tool or git)"
+    assert "Bash" in claude_flag("disallowed-tools").split(","), \
+        "condition 7: Bash is not a disallowed tool of agent's engine"
+    assert claude_flag("permission-mode") == "dontAsk", \
+        "condition 7: agent's engine does not refuse each tool that is not allowed (permission mode dontAsk)"
+
+
+# The tries of the fetch of gh-aw's setup/js/, the seconds that a try waits for the server to connect or to send more,
+# and the seconds of the wait after a try that fails.
+FETCHES, FETCH_TIMEOUT, FETCH_WAIT = 3, 60, 5
+
+
 @pytest.fixture(scope="module")
 def setup_js(tmp_path_factory):
-    """The setup/js/ directory of gh-aw's setup action at the commit that actions-lock.json pins: OV_GH_AW_SETUP_JS
-    when it is set, else fetched from codeload.github.com."""
+    """The setup/js/ directory of gh-aw's setup action at the commit that actions-lock.json pins, which the lock runs:
+    OV_GH_AW_SETUP_JS when it is set, else fetched from codeload.github.com."""
     if shutil.which("node") is None:
         pytest.skip("node is not on PATH: the test runs gh-aw's add_comment handler with node")
-    if os.environ.get("OV_GH_AW_SETUP_JS"):
-        return pathlib.Path(os.environ["OV_GH_AW_SETUP_JS"])
     sha = json.loads(ACTIONS_LOCK.read_text())["entries"][SETUP]["sha"]
     assert re.fullmatch(r"[0-9a-f]{40}", sha), sha
-    # The lock runs the setup action at that commit.
-    assert f"uses: github/gh-aw-actions/setup@{sha}" in LOCK.read_text()
+    assert f"uses: github/gh-aw-actions/setup@{sha}" in LOCK.read_text(), f"the lock runs no setup action at {sha}"
+    if os.environ.get("OV_GH_AW_SETUP_JS"):
+        return pathlib.Path(os.environ["OV_GH_AW_SETUP_JS"])
     url = f"https://codeload.github.com/github/gh-aw-actions/tar.gz/{sha}"
-    directory = tmp_path_factory.mktemp("gh-aw-actions")
-    try:
-        with urllib.request.urlopen(url, timeout=120) as response, \
-                tarfile.open(fileobj=response, mode="r|gz") as archive:
-            for member in archive:
-                if "/setup/js/" in member.name and member.isfile():
-                    archive.extract(member, directory, filter="data")
-    except (OSError, tarfile.TarError) as error:
-        pytest.fail(f"could not fetch gh-aw's setup/js/ from {url}: {error}")
+    for attempt in range(1, FETCHES + 1):
+        directory = tmp_path_factory.mktemp("gh-aw-actions")
+        try:
+            with urllib.request.urlopen(url, timeout=FETCH_TIMEOUT) as response, \
+                    tarfile.open(fileobj=response, mode="r|gz") as archive:
+                for member in archive:
+                    if "/setup/js/" in member.name and member.isfile():
+                        archive.extract(member, directory, filter="data")
+            break
+        except (OSError, tarfile.TarError) as error:
+            if attempt == FETCHES:
+                pytest.fail(f"could not fetch gh-aw's setup/js/ from {url} in {FETCHES} tries: {error}")
+            time.sleep(FETCH_WAIT)
     found = list(directory.glob("*/setup/js/add_comment.cjs"))
     assert len(found) == 1, f"{url} holds {len(found)} setup/js/add_comment.cjs"
     return found[0].parent

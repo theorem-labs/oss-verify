@@ -9,7 +9,8 @@
 # its JWT as .github/scripts/app-token does. It posts nothing: its one safe output is a staged add-comment. A later
 # change deletes this file and its lock file.
 # Compile it with gh-aw v1.4.8: `gh aw compile --strict review-probe` writes review-probe.lock.yml and
-# .github/aw/actions-lock.json. tests/test_review_probe.py runs its steps.
+# .github/aw/actions-lock.json; tests.yaml's job suite compiles it again and fails on any difference.
+# tests/test_review_probe.py runs its steps.
 name: review-probe
 run-name: >-
   ${{ github.event_name == 'workflow_run' && format('Probe of run {0}', github.event.workflow_run.id)
@@ -138,8 +139,10 @@ permissions:
   contents: read
   pull-requests: read
   issues: read
-  actions: read
   id-token: write
+# The runner of agent, by its image's version, as this repository's other jobs name it; detection's is under
+# safe-outputs.
+runs-on: ubuntu-24.04
 # gh-aw puts this environment on each job that it generates. The generated jobs declare review-runs, a main-only
 # environment that holds no secret and no reviewer, so rule (m) of .github/scripts/workflow-credentials admits them.
 # Only key-read declares comment, which its own environment below names.
@@ -176,14 +179,20 @@ tools:
   github:
     min-integrity: none
     toolsets: [context, repos, issues, pull_requests]
+    # The image of the GitHub MCP server, by its tag and its digest, which the gateway starts it from: so the start
+    # takes that digest, never what the tag names then. gh-aw reads no server version from a value with a digest, and
+    # so sets no feature flag of its own: fields_param, which it sets for a server of v1.6.0 or later, is named here.
+    version: v2.3.0@sha256:f8ee4dedc7d5c8cb32854ab91cc92a31c55a8a5510708cf8742e9f9427588ca6
+    features: fields_param
   # The agent reads the item with the GitHub tools alone: it has no shell.
   bash: false
   cli-proxy: false
 safe-outputs:
   report-failure-as-issue: false
   report-issues: false
-  # gh-aw's report_incomplete handler opens an "[incomplete]" issue by default, and report-issues: false does not switch
-  # it off. This switches it off; it adds no output.
+  # gh-aw's handler create_report_incomplete_issue opens an "[incomplete]" issue by default (its handler
+  # report_incomplete only logs), and report-issues: false does not switch it off. This switches it off; it adds no
+  # output.
   report-incomplete:
     create-issue: false
   # The one safe output. It is staged, so gh-aw posts nothing. The handler's result and the job's summary hold no text
@@ -192,6 +201,8 @@ safe-outputs:
   add-comment:
     staged: true
     target: "*"
+  threat-detection:
+    runs-on: ubuntu-24.04
 jobs:
   pre-activation:
     outputs:
@@ -205,7 +216,10 @@ jobs:
   # id and the status of the read, never the key, the JWT or the token.
   key-read:
     needs: [activation, agent, detection]
-    environment: comment
+    # deployment: false, so that a run posts no deployment; the claim is in the token either way.
+    environment:
+      name: comment
+      deployment: false
     timeout-minutes: 10
     runs-on: ubuntu-24.04
     permissions:
