@@ -447,7 +447,7 @@ class TestTheList:
     # (check_build.unreadable), so this finds it earlier, not where nothing did. No project in projects/ names one of
     # these, and none mounts the token (test_no_project_in_this_repository_mounts_the_secret), so nothing here can
     # check the rows themselves: this holds the list to this set alone.
-    PRIVATE = {"https://github.com/theorem-labs/cjson-ossv267", "https://github.com/theorem-labs/theorem-cli",
+    PRIVATE = {"https://github.com/theorem-labs/cjson-ossv267", "https://github.com/theorem-labs/theorem-cli-internal",
                "https://github.com/theorem-labs/model-gateway"}
 
     def test_it_lists_the_private_libraries_and_no_other(self):
@@ -458,10 +458,10 @@ class TestTheList:
         assert check_build.private_reason("https://github.com/theorem-labs/oss-verify") is None
 
     def test_one_repository_written_three_ways_is_one_row(self):
-        for written in ("https://github.com/theorem-labs/theorem-cli",
-                        "https://github.com/theorem-labs/theorem-cli.git",
-                        "https://github.com/theorem-labs/theorem-cli/",
-                        "https://github.com/theorem-labs/theorem-cli#main"):
+        for written in ("https://github.com/theorem-labs/theorem-cli-internal",
+                        "https://github.com/theorem-labs/theorem-cli-internal.git",
+                        "https://github.com/theorem-labs/theorem-cli-internal/",
+                        "https://github.com/theorem-labs/theorem-cli-internal#main"):
             assert check_build.private_reason(written) is not None, written
 
     def test_every_row_is_a_repository_with_a_reason(self):
@@ -475,8 +475,8 @@ class TestTheList:
             assert why.strip(), f"{repository} has no reason"
 
     def test_the_owner_and_name_are_what_a_token_is_narrowed_to(self):
-        assert check_build.owner_and_name("https://github.com/theorem-labs/theorem-cli.git") == \
-            ("theorem-labs", "theorem-cli")
+        assert check_build.owner_and_name("https://github.com/theorem-labs/theorem-cli-internal.git") == \
+            ("theorem-labs", "theorem-cli-internal")
 
 
 class TestMinting:
@@ -498,13 +498,13 @@ class TestMinting:
 
     def test_it_runs_the_command_with_the_owner_and_the_name(self):
         with self.command(f'echo "$1/$2 {TOKEN}"'):
-            assert check_build.mint_token("https://github.com/theorem-labs/theorem-cli") == \
-                f"theorem-labs/theorem-cli {TOKEN}"
+            assert check_build.mint_token("https://github.com/theorem-labs/theorem-cli-internal") == \
+                f"theorem-labs/theorem-cli-internal {TOKEN}"
 
     def test_a_command_that_fails_says_so_without_quoting_a_token(self):
         with self.command(f'echo "refused, the token was {TOKEN}" >&2; exit 1'):
             with pytest.raises(Failed) as refused:
-                check_build.mint_token("https://github.com/theorem-labs/theorem-cli")
+                check_build.mint_token("https://github.com/theorem-labs/theorem-cli-internal")
         assert "exited 1" in str(refused.value)
         assert TOKEN not in str(refused.value)
         assert "<redacted>" in str(refused.value)
@@ -512,14 +512,14 @@ class TestMinting:
     def test_a_command_that_prints_nothing_is_not_a_token(self):
         with self.command("exit 0"):
             with pytest.raises(Failed) as refused:
-                check_build.mint_token("https://github.com/theorem-labs/theorem-cli")
+                check_build.mint_token("https://github.com/theorem-labs/theorem-cli-internal")
         assert "printed no token" in str(refused.value)
 
     def test_a_command_that_is_not_there_says_which(self):
         with pytest.MonkeyPatch.context() as patch:
             patch.setenv(check_build.TOKEN_COMMAND_ENV, "/nonexistent/mint")
             with pytest.raises(Failed) as refused:
-                check_build.mint_token("https://github.com/theorem-labs/theorem-cli")
+                check_build.mint_token("https://github.com/theorem-labs/theorem-cli-internal")
         assert "/nonexistent/mint" in str(refused.value)
 
 
@@ -583,7 +583,7 @@ class TestWhereTheTokenIsNot:
         fetch = f"RUN {check_build.SECRET_MOUNT} fetch-commit $SRC/x" if mount else "RUN fetch-commit $SRC/x"
         (directory / "Dockerfile").write_text(f"FROM ${{BASE_BUILDER}}\nARG REPO\nARG COMMIT\n{fetch}\n",
                                               encoding="utf-8")
-        job = Job(name="x", directory=directory, repo="https://github.com/theorem-labs/theorem-cli", ref="",
+        job = Job(name="x", directory=directory, repo="https://github.com/theorem-labs/theorem-cli-internal", ref="",
                   dockerfile="", builds=["plain"], fuzz_targets=None)
         seen = {}
 
@@ -605,7 +605,7 @@ class TestTheMountAndTheList:
     not searched: before it was, a comment counted as a mount, an id that merely started with ours counted, a
     mount on another step counted, and a reordered or continued one did not count at all."""
 
-    PRIVATE = "https://github.com/theorem-labs/theorem-cli"
+    PRIVATE = "https://github.com/theorem-labs/theorem-cli-internal"
     PUBLIC = "https://github.com/DaveGamble/cJSON"
     MOUNTED = f"FROM x\nRUN {check_build.SECRET_MOUNT} fetch-commit $SRC/x\n"
 
@@ -687,22 +687,22 @@ class TestTheScopeOfTheHelper:
     def request(self, host, path=None):
         return f"protocol=https\nhost={host}\n" + (f"path={path}\n" if path is not None else "") + "\n"
 
-    @pytest.mark.parametrize("path", ["theorem-labs/theorem-cli", "theorem-labs/theorem-cli.git",
-                                      "/theorem-labs/theorem-cli"])
+    @pytest.mark.parametrize("path", ["theorem-labs/theorem-cli-internal", "theorem-labs/theorem-cli-internal.git",
+                                      "/theorem-labs/theorem-cli-internal"])
     def test_it_answers_for_the_repository_it_was_given(self, path):
         code, said = self.answer(self.request("github.com", path),
-                                 OSS_VERIFY_TOKEN_REPO="github.com/theorem-labs/theorem-cli")
+                                 OSS_VERIFY_TOKEN_REPO="github.com/theorem-labs/theorem-cli-internal")
         assert code == 0
         assert f"password={TOKEN}" in said
 
     @pytest.mark.parametrize("host, path", [
         pytest.param("github.com", "theorem-labs/something-else", id="another-repository"),
-        pytest.param("github.com", "someone/theorem-cli", id="another-owner"),
-        pytest.param("gitlab.example.invalid", "theorem-labs/theorem-cli", id="another-host"),
+        pytest.param("github.com", "someone/theorem-cli-internal", id="another-owner"),
+        pytest.param("gitlab.example.invalid", "theorem-labs/theorem-cli-internal", id="another-host"),
     ])
     def test_it_answers_nothing_for_another_repository_or_another_host(self, host, path):
         code, said = self.answer(self.request(host, path),
-                                 OSS_VERIFY_TOKEN_REPO="github.com/theorem-labs/theorem-cli")
+                                 OSS_VERIFY_TOKEN_REPO="github.com/theorem-labs/theorem-cli-internal")
         assert (code, said) == (0, "")
 
     def test_with_no_path_the_host_alone_decides(self):
@@ -723,7 +723,7 @@ class TestNoTracing:
             patch.setenv("GIT_TRACE_REDACT", "0")
             patch.setenv("GIT_CURL_VERBOSE", "1")
             patch.setenv("GIT_TRACE_PACKFILE", "/tmp/pack")
-            environment = check_build.git_environment(TOKEN, "https://github.com/theorem-labs/theorem-cli")
+            environment = check_build.git_environment(TOKEN, "https://github.com/theorem-labs/theorem-cli-internal")
         # Set to 0, not removed: git reads trace2's targets from configuration too, and an environment variable
         # of 0 turns a target off whatever the configuration says.
         for name in check_build.GIT_TRACING:
@@ -734,7 +734,7 @@ class TestNoTracing:
             assert name not in environment
         assert environment["GIT_TRACE2_ENV_VARS"] == ""
         assert environment["GIT_TRACE_REDACT"] == "1"
-        assert environment["OSS_VERIFY_TOKEN_REPO"] == "github.com/theorem-labs/theorem-cli"
+        assert environment["OSS_VERIFY_TOKEN_REPO"] == "github.com/theorem-labs/theorem-cli-internal"
 
     def test_a_public_fetch_keeps_the_environment_it_had(self):
         assert check_build.git_environment(None) is None
@@ -825,7 +825,8 @@ class TestWhichFailure:
         # so the message names both and does not pick one.
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(check_build, "output", lambda *args, **kwargs: "deadbeef\trefs/heads/main\n")
-            message = check_build.why_the_fetch_failed("https://github.com/theorem-labs/theorem-cli", "a" * 40, TOKEN)
+            message = check_build.why_the_fetch_failed("https://github.com/theorem-labs/theorem-cli-internal",
+                                                       "a" * 40, TOKEN)
         assert "could not fetch" in message
         assert "not an authorisation failure" in message
         assert "the objects did not come" in message
@@ -859,7 +860,8 @@ class TestUnreadable:
     """What the host says when it cannot list a repository's refs."""
 
     def test_it_names_authorisation_and_not_a_missing_commit(self):
-        said = check_build.unreadable("https://github.com/theorem-labs/theorem-cli", TOKEN, "remote: Not Found")
+        said = check_build.unreadable("https://github.com/theorem-labs/theorem-cli-internal", TOKEN,
+                                      "remote: Not Found")
         assert "read-only token minted for this build" in said
         assert "this is not a missing commit" in said
         assert TOKEN not in said
@@ -886,7 +888,7 @@ class TestUnreadable:
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(check_build, "output", fails)
             with pytest.raises(Failed) as refused:
-                check_build.resolve("https://github.com/theorem-labs/theorem-cli", "main")
+                check_build.resolve("https://github.com/theorem-labs/theorem-cli-internal", "main")
         assert "cannot read" in str(refused.value)
         assert "this is not a missing commit" in str(refused.value)
 
@@ -939,7 +941,7 @@ class TestTheSecondReview:
         with pytest.MonkeyPatch.context() as patch:
             patch.setenv(check_build.TOKEN_COMMAND_ENV, str(command))
             with pytest.raises(Failed) as refused:
-                check_build.mint_token("https://github.com/theorem-labs/theorem-cli")
+                check_build.mint_token("https://github.com/theorem-labs/theorem-cli-internal")
         assert TOKEN not in str(refused.value)
         assert TOKEN[-100:] not in str(refused.value)
 
@@ -1071,7 +1073,7 @@ class TestTheParserAgainstBuildKit:
     unmounted lets a fetch go out with no credential."""
 
     MOUNT = check_build.SECRET_MOUNT
-    PRIVATE = "https://github.com/theorem-labs/theorem-cli"
+    PRIVATE = "https://github.com/theorem-labs/theorem-cli-internal"
 
     def mounts(self, text):
         return [ids for _, ids in check_build.fetch_steps(text)]
@@ -1270,7 +1272,8 @@ class TestTheStatusDecides:
 
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(check_build, "output", fails)
-            return check_build.why_the_fetch_failed("https://github.com/theorem-labs/theorem-cli", "a" * 40, TOKEN)
+            return check_build.why_the_fetch_failed("https://github.com/theorem-labs/theorem-cli-internal",
+                                                    "a" * 40, TOKEN)
 
     @pytest.mark.parametrize("said", [
         pytest.param("remote: upstream connection permission denied\nerror: The requested URL returned error: 503",
@@ -1331,7 +1334,7 @@ class TestWhatTheGuardWillNotRead:
     guard said they were mounted. They are refused for a private library and named, not guessed at."""
 
     MOUNT = check_build.SECRET_MOUNT
-    PRIVATE = "https://github.com/theorem-labs/theorem-cli"
+    PRIVATE = "https://github.com/theorem-labs/theorem-cli-internal"
 
     def refuses(self, text):
         with pytest.raises(Failed) as refused:
@@ -1376,7 +1379,7 @@ class TestVariablesAsOfTheInstruction:
     before that ENV. One dictionary for the whole file gets both wrong, and the fourth review measured a file
     where that difference decided whether the fetch got a token."""
 
-    PRIVATE = "https://github.com/theorem-labs/theorem-cli"
+    PRIVATE = "https://github.com/theorem-labs/theorem-cli-internal"
 
     def test_one_env_does_not_see_its_own_assignments(self):
         # BuildKit gives SID the OLD value of FIRST, so this fetch gets nothing and must be refused.

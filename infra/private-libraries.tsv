@@ -21,5 +21,5 @@
 #
 # repository	why it is private
 https://github.com/theorem-labs/cjson-ossv267	ours and not public
-https://github.com/theorem-labs/theorem-cli	ours and not public
+https://github.com/theorem-labs/theorem-cli-internal	ours and not public
 https://github.com/theorem-labs/model-gateway	ours and not public
