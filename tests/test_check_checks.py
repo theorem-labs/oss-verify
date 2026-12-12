@@ -585,7 +585,9 @@ class WorkflowArguments(unittest.TestCase):
         # by those names, beside the environment variables.
         for workflow, names in (("review.yml", ("GCP_ACCESS_TOKEN", "key", "payload")),
                                 ("enroll-dispatch.yml", ("GCP_ACCESS_TOKEN", "key", "payload")),
-                                ("required-checks.yml", ("GCP_ACCESS_TOKEN", "key", "payload"))):
+                                ("required-checks.yml", ("GCP_ACCESS_TOKEN", "key", "payload")),
+                                # The probe's key-read: the key, the JWT it signs and the installation token.
+                                ("review-probe.lock.yml", ("GCP_ACCESS_TOKEN", "key", "jwt", "token"))):
             steps = self.steps(workflow)
             for name in names:
                 used = 0
@@ -878,7 +880,8 @@ class GoogleIdentities(unittest.TestCase):
     INPUTS = {"workload_identity_provider": "provider", "service_account": "account"}
     # The jobs that sign in to Google, by file. The test must find each of them, so that it cannot pass on no job.
     JOBS = {("review.yml", "screen"), ("review.yml", "review"), ("review.yml", "hold"), ("review.yml", "comment"),
-            ("review.yml", "triage"), ("enroll-dispatch.yml", "dispatch"), ("required-checks.yml", "post")}
+            ("review.yml", "triage"), ("enroll-dispatch.yml", "dispatch"), ("required-checks.yml", "post"),
+            ("review-probe.lock.yml", "key-read")}
 
     def identities(self):
         """The (file, job) pairs of the workflows of .github/workflows that name a provider or an account, and each way
@@ -3900,12 +3903,18 @@ else:
                     self.assertFalse([c for c in calls if ".merge_base_commit.sha" in c])
 
 
+# (m)'s list of main-only environments, as the script names them in its messages, and what it says of a job that can
+# get a credential and declares none of them.
+MAIN_ONLY = "comment, enroll-review, required-checks, review-runs, review-screen"
+NO_ENVIRONMENT = (" and declares no environment, so a run of any branch gets it: it must declare one of "
+                  f"{MAIN_ONLY}, whose one deployment branch is main")
+
+
 def main_only_on_pull_request(path, job, holds):
     """What (m) of .github/scripts/workflow-credentials says of `job` of the pull_request workflow `path` that can get a
     credential with `holds` and declares no environment."""
     where = f"{path}: the job {job} can get a credential ({holds})"
-    return [f"{where} and declares no environment, so a run of any branch gets it: it must declare one of comment, "
-            "enroll-review, required-checks, review-screen, whose one deployment branch is main",
+    return [f"{where}{NO_ENVIRONMENT}",
             f"{where} and its workflow starts on pull_request, where it would run beside a pull request's code"]
 
 
@@ -4191,7 +4200,7 @@ class Owners(unittest.TestCase):
         # The workflows with a credential today: the check reads them, so it can fail.
         self.assertEqual(sorted(reads), [f".github/workflows/{name}" for name in (
             "codeql-actions.yml", "codeql-c-cpp.yml", "codeql-python.yml", "codeql.yml",
-            "enroll-dispatch.yml", "held-runs.yml", "required-checks.yml", "review.yml",
+            "enroll-dispatch.yml", "held-runs.yml", "required-checks.yml", "review-probe.lock.yml", "review.yml",
             "toolchain-images-publish.yaml")])
         self.assertIn(".github/scripts/review-gather", reads[".github/workflows/review.yml"])
         # The poster's post job reads the script that its read job ran, through its outputs: both owned.
@@ -4703,7 +4712,9 @@ class WorkflowCredentials(unittest.TestCase):
 # declares an environment whose one deployment branch is main, none starts on pull_request, and none checks out a pull
 # request's code. These are pytest's tests (R13), beside the class above.
 CREDENTIAL_FIXTURES = ROOT / "tests" / "fixtures" / "review-check"
-# The jobs that can get a credential on main at 7639d04, each with its environment, read 2026-11-26.
+# The jobs that can get a credential on main at 7639d04, each with its environment, read 2026-11-26, and the jobs of
+# review-probe.lock.yml: the six that gh-aw v1.4.8 generates declare review-runs, and key-read alone declares comment.
+PROBE = ".github/workflows/review-probe.lock.yml"
 CREDENTIALED_JOBS = {
     (".github/workflows/review.yml", "screen", "review-screen"),
     (".github/workflows/review.yml", "review", "enroll-review"),
@@ -4712,10 +4723,10 @@ CREDENTIALED_JOBS = {
     (".github/workflows/review.yml", "triage", "comment"),
     (".github/workflows/enroll-dispatch.yml", "dispatch", "comment"),
     (".github/workflows/required-checks.yml", "post", "required-checks"),
+    *((PROBE, job, "review-runs") for job in ("pre_activation", "activation", "agent", "detection", "safe_outputs",
+                                              "conclusion")),
+    (PROBE, "key-read", "comment"),
 }
-MAIN_ONLY = "comment, enroll-review, required-checks, review-screen"
-NO_ENVIRONMENT = (" and declares no environment, so a run of any branch gets it: it must declare one of "
-                  f"{MAIN_ONLY}, whose one deployment branch is main")
 # What (m) says of a run that can put other code than its run's own commit in the workspace.
 TRIPWIRE = ("a step runs gh pr checkout or git fetch, checkout, switch, worktree, pull or reset, or names "
             "refs/pull/, which can put other code than its run's own commit in its workspace")
@@ -4781,7 +4792,10 @@ def test_each_credentialed_job_is_listed_with_its_environment():
     assert problems == []
     assert len(found) == len(CREDENTIALED_JOBS)
     assert {(path, name, environment) for path, name, _, environment in found} == CREDENTIALED_JOBS
-    assert {holds for _, _, holds, _ in found} == {"id-token: write"}
+    assert {holds for path, _, holds, _ in found if path != PROBE} == {"id-token: write"}
+    # gh-aw writes reads of secrets into the probe's workflow env, which reaches each of its jobs.
+    assert {holds for path, _, holds, _ in found if path == PROBE} == {"id-token: write and a read of a secret",
+                                                                       "a read of a secret"}
 
 
 def test_each_main_only_environment_has_main_as_its_one_branch():
@@ -4836,13 +4850,22 @@ def test_a_workflows_env_that_reads_a_secret_reaches_its_jobs(credentials_baseli
     assert got == (1, [f"::error::{ADDED}: the job deploy can get a credential (a read of a secret){NO_ENVIRONMENT}"])
 
 
-@pytest.mark.parametrize("environment", ["production", "${{ inputs.environment }}"])
+@pytest.mark.parametrize("environment", ["production", "${{ inputs.environment }}", "review-run"])
 def test_an_environment_not_on_the_main_only_list_fails(credentials_baseline, tmp_path, environment):
     got = credentials_control(credentials_baseline, tmp_path, [(
         ".github/workflows/required-checks.yml", "      name: required-checks\n", f"      name: {environment}\n")])
     assert got == (1, [f"::error::.github/workflows/required-checks.yml: the job post can get a credential (id-token: "
                        f"write) in the environment {environment}, which is not one of the main-only environments "
                        f"{MAIN_ONLY}"])
+
+
+def test_an_identity_token_in_review_runs_passes(credentials_baseline, tmp_path):
+    """review-runs, which the jobs that gh-aw generates declare, is on the main-only list."""
+    got = credentials_control(credentials_baseline, tmp_path, [(ADDED, None, added_workflow(
+        "    environment:\n      name: review-runs\n      deployment: false\n    permissions: {id-token: write}\n"
+        "    steps:\n      - run: echo\n"))])
+    assert got[0] == 0, got
+    assert f"{ADDED} deploy in review-runs" in got[1][-1], got
 
 
 def test_a_credential_on_pull_request_fails(credentials_baseline, tmp_path):

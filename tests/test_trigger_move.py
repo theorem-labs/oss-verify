@@ -25,7 +25,9 @@ The move:
        app/sentences.yaml, as data, and no workflow runs it.
   (w)  Enroll dispatch sends no enrollment that changes a steering file, and puts no label on it, until a person
        approved its head: for an open pull request and for a merge.
-  (x)  No workflow with workflow_dispatch builds the code of a pull request (oss-verify check, docker).
+  (x)  No workflow with workflow_dispatch builds the code of a pull request (oss-verify check, docker). In a lock file
+       that gh-aw compiles, the three steps with which gh-aw starts its MCP gateway and its sandbox in containers
+       count as no build while no step of that file checks out a pull request's code.
   (z2) A run by hand on another branch than main holds no identity and posts nothing.
   (claude files) The gather job keeps no CLAUDE*.md, AGENTS*.md or .claude/ of the pull request, and the review job
        refuses one.
@@ -716,23 +718,110 @@ class PullRequestWorkflows(unittest.TestCase):
     # names the toolchain), or docker.
     BUILDS = re.compile(r"-m oss_verify check\b(?!\s+--print-toolchain)"
                         r"|^\s*(?:uv run\s+)?oss-verify check\b(?!\s+--print-toolchain)|\bdocker\b")
+    # gh-aw writes three steps into each lock file that it compiles, to start its MCP gateway and its sandbox (awf) in
+    # containers: they build no code of a pull request, and docker is their only match of BUILDS. They count as no
+    # build in a compiled lock file, .github/workflows/<name>.lock.yml with <name>.md beside it, by job and step name,
+    # while no step of that file checks out a pull request's code (checks_out_a_pull_request).
+    GH_AW_CONTAINERS = {("agent", "Start MCP Gateway"), ("agent", "Execute Claude Code CLI"),
+                        ("detection", "Execute threat detection with AWF")}
 
-    def test_x_no_workflow_with_workflow_dispatch_builds_the_code_of_a_pull_request(self):
-        builds = []
-        for path in self.workflows():
+    @staticmethod
+    def checks_out_a_pull_request(workflow):
+        """Whether a step of `workflow` runs gh-aw's checkout_pr_branch.cjs, or an actions/checkout with a ref."""
+        for job in workflow["jobs"].values():
+            for step in job.get("steps") or []:
+                if "checkout_pr_branch.cjs" in json.dumps(step):
+                    return True
+                if str(step.get("uses", "")).startswith("actions/checkout@") and "ref" in (step.get("with") or {}):
+                    return True
+        return False
+
+    def builds_by_hand(self, directory=ROOT / ".github" / "workflows"):
+        """The steps of the workflows of `directory` that build code, each as (file, job, step name), and each of them
+        in a workflow that starts on workflow_dispatch, as "<file>, job <job>, step <name> builds code"."""
+        builds, problems = [], []
+        for path in self.workflows(directory):
             workflow = parse(path.read_text())
             on = triggers(workflow)
+            compiled = (path.name.endswith(".lock.yml")
+                        and path.with_name(path.name.removesuffix(".lock.yml") + ".md").is_file()
+                        and not self.checks_out_a_pull_request(workflow))
             for name, job in workflow["jobs"].items():
                 for step in job.get("steps") or []:
                     # The script's commands, without its comment lines.
                     run = "\n".join(line for line in str(step.get("run", "")).splitlines()
                                     if not line.lstrip().startswith("#"))
-                    if any(self.BUILDS.search(line) for line in run.splitlines()) \
-                            or str(step.get("uses", "")).startswith(("docker://", "docker/")):
-                        builds.append((path.name, name, step.get("name")))
-                        self.assertNotIn("workflow_dispatch", on,
-                                         f"{path.name}, job {name}, step {step.get('name')!r} builds code")
+                    found = {match[0] for line in run.splitlines() for match in self.BUILDS.finditer(line)}
+                    image = str(step.get("uses", "")).startswith(("docker://", "docker/"))
+                    if not found and not image:
+                        continue
+                    if compiled and not image and found == {"docker"} \
+                            and (name, step.get("name")) in self.GH_AW_CONTAINERS:
+                        continue
+                    builds.append((path.name, name, step.get("name")))
+                    if "workflow_dispatch" in on:
+                        problems.append(f"{path.name}, job {name}, step {step.get('name')!r} builds code")
+        return builds, problems
+
+    def test_x_no_workflow_with_workflow_dispatch_builds_the_code_of_a_pull_request(self):
+        builds, problems = self.builds_by_hand()
+        self.assertEqual(problems, [])
         self.assertIn("build.yaml", {found[0] for found in builds})
+
+    # Controls of (x): each changes a copy of .github/workflows, where the probe's lock file holds gh-aw's three steps,
+    # and (x) must name each step that the change makes a build by hand.
+    LOCK = "review-probe.lock.yml"
+
+    @classmethod
+    def add_step(cls, job, step):
+        """A change that puts `step` first in `job` of the lock file."""
+        def change(directory):
+            workflow = parse((directory / cls.LOCK).read_text())
+            workflow["jobs"][job]["steps"].insert(0, step)
+            (directory / cls.LOCK).write_text(yaml.safe_dump(workflow, sort_keys=False, width=1000))
+        return change
+
+    @staticmethod
+    def new_workflow(directory):
+        (directory / "gateway.yml").write_text(
+            "on: workflow_dispatch\njobs:\n  agent:\n    runs-on: ubuntu-24.04\n    steps:\n"
+            "      - name: Start MCP Gateway\n        run: docker run --rm gateway\n")
+
+    @classmethod
+    def lose_source(cls, directory):
+        (directory / cls.LOCK.replace(".lock.yml", ".md")).unlink()
+
+    def test_x_control_each_change_makes_a_build_by_hand(self):
+        # What (x) says of gh-aw's three container steps once the exception no longer holds for the lock file.
+        gh_aw_steps = [f"{self.LOCK}, job {job}, step {name!r} builds code" for job, name in self.GH_AW_CONTAINERS]
+        controls = {
+            "a docker build in a plain job of the lock file": (
+                self.add_step("key-read", {"name": "Build the head", "run": "docker build ."}),
+                [f"{self.LOCK}, job key-read, step 'Build the head' builds code"]),
+            "a docker line in another step of agent": (
+                self.add_step("agent", {"name": "Pull an image", "run": "docker pull ubuntu:24.04"}),
+                [f"{self.LOCK}, job agent, step 'Pull an image' builds code"]),
+            "a step named Start MCP Gateway in a workflow that is not a lock file": (
+                self.new_workflow, ["gateway.yml, job agent, step 'Start MCP Gateway' builds code"]),
+            "the lock file with gh-aw's step Checkout PR branch": (
+                self.add_step("agent", {"name": "Checkout PR branch", "uses": "actions/github-script@v9",
+                                        "with": {"script": "const { main } = require('./checkout_pr_branch.cjs');\n"
+                                                           "await main();\n"}}), gh_aw_steps),
+            "the lock file with an actions/checkout of a ref": (
+                self.add_step("agent", {"uses": "actions/checkout@v7", "with": {"ref": "refs/pull/7/head"}}),
+                gh_aw_steps),
+            "the lock file with no source beside it": (self.lose_source, gh_aw_steps),
+        }
+        for label, (change, said) in controls.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                directory = pathlib.Path(directory) / "workflows"
+                shutil.copytree(ROOT / ".github" / "workflows", directory)
+                self.assertEqual(self.builds_by_hand(directory)[1], [], "the unchanged copy")
+                change(directory)
+                builds, problems = self.builds_by_hand(directory)
+                self.assertEqual(sorted(problems), sorted(said), label)
+                # The rule still reads build.yaml's build, which starts on no workflow_dispatch.
+                self.assertIn("build.yaml", {found[0] for found in builds}, label)
 
 
 class ToolchainPublish(Stand):
