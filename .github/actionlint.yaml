@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # actionlint's configuration (https://github.com/rhysd/actionlint/blob/main/docs/config.md). The job suite of
 # .github/workflows/tests.yaml runs actionlint over .github/workflows/, and fails on any finding not ignored here. Each
-# ignore below is one exact message, for a key of GitHub's workflow syntax that actionlint (1.7.12, its newest release)
-# does not know yet. Fix any other finding at its cause.
+# ignore below is one exact message, for a key of GitHub's workflow syntax, or a property of one of its contexts, that
+# actionlint (1.7.12, its newest release) does not know yet. Fix any other finding at its cause.
 paths:
   .github/workflows/*.{yml,yaml}:
     ignore:
@@ -14,3 +14,9 @@ paths:
       # concurrency.queue: single or max, how many runs may wait in one concurrency group
       # (https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#concurrency).
       - 'unexpected key "queue" for "concurrency" section\.'
+  # gh-aw v1.4.8 writes ${{ job.workflow_ref }} and ${{ job.workflow_sha }} into the lock file that it compiles, and
+  # actionlint 1.7.12's schema of the job context does not know these two properties yet.
+  .github/workflows/review-probe.lock.yml:
+    ignore:
+      - 'property "workflow_ref" is not defined in object type \{check_run_id: number; container: \{id: string; network: string\}; services: \{string => \{id: string; network: string; ports: \{string => string\}\}\}; status: string\}'
+      - 'property "workflow_sha" is not defined in object type \{check_run_id: number; container: \{id: string; network: string\}; services: \{string => \{id: string; network: string; ports: \{string => string\}\}\}; status: string\}'
