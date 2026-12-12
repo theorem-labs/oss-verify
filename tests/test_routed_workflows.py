@@ -12,7 +12,8 @@ route may skip reports a required check), and the routes' own steps, run on made
 job, which reports its required check and runs on every event. tests.yaml has the jobs suite and docker, which run on
 every event, and the job tests, which reports the required check after both. These also run the steps of tests.yaml's
 jobs: the checks of a pull request's base, the step that keeps a fork's change to projects/ from running any code, the
-steps that run the tests, and the step of the job tests.
+step that compiles the probe with the base's copy of its script, the steps that run the tests, and the step of the job
+tests.
 """
 import importlib.util
 import itertools
@@ -795,6 +796,71 @@ def test_control_the_credentials_step_with_python3_p_runs_the_forks_yaml(tmp_pat
     assert trapped.strip().endswith("src/yaml.py"), trapped
 
 
+# The step of suite that compiles the probe, and the script that it runs: the base's copy where the base holds it.
+COMPILE_STEP = "The probe's lock file is gh-aw's compile of its source"
+COMPILE_SCRIPT = ".github/scripts/review-probe-compile"
+
+
+def stand_in_script(which, status=0):
+    """A copy of COMPILE_SCRIPT that says which copy it is and exits with `status`."""
+    return f'echo "the {which} copy ran"\nexit {status}\n'
+
+
+def compile_step(tmp_path, event, base, head):
+    """Run suite's COMPILE_STEP as on `event`, in a checkout of a merge commit whose first parent holds the files
+    `base` and whose second parent changes them by `head` ({path: text, or None for no file}), as GitHub makes the merge
+    of a pull request on its base branch's commit. Return the step's exit status, its output, the merge's first parent
+    and the merge."""
+    isolated = isolated_git_env(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git("init", "-q", "-b", "main", cwd=repo, env=isolated)
+    parent = commit(repo, isolated, {"README.md": "x\n", **base})
+    git("checkout", "-q", "-b", "head", cwd=repo, env=isolated)
+    commit(repo, isolated, head)
+    git("checkout", "-q", "main", cwd=repo, env=isolated)
+    git("merge", "-q", "--no-ff", "-m", "merge", "head", cwd=repo, env=isolated)
+    merge = git("rev-parse", "HEAD", cwd=repo, env=isolated)
+    runner = tmp_path / "runner"
+    runner.mkdir()
+    result = subprocess.run(["bash", "-e", "-c", step(job_of_tests(), COMPILE_STEP)["run"]], cwd=repo,
+                            env={**isolated, "GITHUB_EVENT_NAME": event, "RUNNER_TEMP": str(runner)},
+                            capture_output=True, text=True)
+    return result.returncode, result.stdout + result.stderr, parent, merge
+
+
+def test_the_compile_step_runs_the_base_branchs_copy_of_its_script(tmp_path):
+    # A pull request that changes the script, its pins among them: the base's copy runs, and its status is the step's.
+    code, out, parent, _ = compile_step(tmp_path, "pull_request", {COMPILE_SCRIPT: stand_in_script("base's", 3)},
+                                        {COMPILE_SCRIPT: stand_in_script("head's")})
+    assert (code, out) == (3, f"The base's copy of {COMPILE_SCRIPT} runs, from {parent}.\nthe base's copy ran\n")
+
+
+def test_the_compile_step_runs_the_heads_copy_where_the_base_has_none(tmp_path):
+    # The pull request that adds the script.
+    code, out, parent, _ = compile_step(tmp_path, "pull_request", {}, {COMPILE_SCRIPT: stand_in_script("head's")})
+    assert (code, out) == (0, f"The head's copy of {COMPILE_SCRIPT} runs: the base, {parent}, has none.\n"
+                              "the head's copy ran\n")
+
+
+def test_the_compile_step_on_a_push_runs_the_copy_of_the_pushed_commit(tmp_path):
+    # A push to main: the checkout is main's commit, which is its own base.
+    code, out, _, merge = compile_step(tmp_path, "push", {COMPILE_SCRIPT: stand_in_script("earlier")},
+                                       {COMPILE_SCRIPT: stand_in_script("pushed")})
+    assert (code, out) == (0, f"The base's copy of {COMPILE_SCRIPT} runs, from {merge}.\nthe pushed copy ran\n")
+
+
+@pytest.mark.parametrize("event, base, head, said", [
+    ("pull_request", {f"{COMPILE_SCRIPT}/x": "x\n"}, {"README.md": "y\n"},
+     "holds a tree at .github/scripts/review-probe-compile"),
+    ("merge_group", {COMPILE_SCRIPT: stand_in_script("base's")}, {COMPILE_SCRIPT: stand_in_script("head's")},
+     "not of merge_group"),
+], ids=["the base holds a directory at the script's path", "an event with no known base"])
+def test_the_compile_step_fails_where_it_knows_no_base_script(tmp_path, event, base, head, said):
+    code, out, _, _ = compile_step(tmp_path, event, base, head)
+    assert code == 1 and said in out and "copy ran" not in out, out
+
+
 # The step of each of tests.yaml's jobs suite and docker that runs pytest.
 TESTS_STEP = {"suite": "The tests in tests/", "docker": "The Docker tests"}
 
@@ -1210,6 +1276,20 @@ def test_the_suite_checks_each_tool_it_fetches_by_its_sha256(name, tools):
         # Checked before the archive is unpacked.
         run = checks["run"]
         assert -1 < run.index(f'echo "${tool}_SHA256  ') < run.index("tar -x", run.index(f"${tool}_VERSION")), tool
+
+
+def test_the_compile_script_checks_gh_aw_by_its_sha256_before_it_runs_it():
+    # The pins of COMPILE_SCRIPT, which COMPILE_STEP runs from the base: gh-aw by version and by the SHA-256 of its
+    # release binary, checked before the binary runs, and actions-lock.json by its SHA-256, checked before the compile.
+    text = (ROOT / COMPILE_SCRIPT).read_text()
+    pins = dict(re.findall(r"(?m)^(gh_aw_version|gh_aw_sha256|actions_lock_sha256)=(\S+)$", text))
+    assert re.fullmatch(r"\d+\.\d+\.\d+", pins["gh_aw_version"]), pins
+    assert re.fullmatch(r"[0-9a-f]{64}", pins["gh_aw_sha256"]), pins
+    assert re.fullmatch(r"[0-9a-f]{64}", pins["actions_lock_sha256"]), pins
+    order = ['= "$actions_lock_sha256" ]', 'echo "$gh_aw_sha256  $aw/gh-aw" | sha256sum -c', 'chmod +x "$aw/gh-aw"',
+             '"$aw/gh-aw" compile']
+    at = [text.find(part) for part in order]
+    assert -1 < at[0] and at == sorted(at), dict(zip(order, at))
 
 
 def test_the_package_check_builds_with_uvs_own_backend_and_runs_the_installed_package():

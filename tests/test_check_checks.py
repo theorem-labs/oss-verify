@@ -4218,9 +4218,11 @@ class Owners(unittest.TestCase):
         for name in (".github/workflows/build.yaml", ".github/workflows/terms.yaml", ".github/scripts/binary-sizes",
                      ".github/scripts/terms-accepted"):
             self.assertIn(name, reads[".github/workflows/enroll-dispatch.yml"])
-        # tests.yaml, which has an owner, is followed too; toolchain-images.yaml is named in publish's if.
+        # tests.yaml, which has an owner, is followed too, with the scripts that its jobs run; toolchain-images.yaml is
+        # named in publish's if.
         self.assertIn(".github/workflows/tests.yaml", reads[".github/workflows/enroll-dispatch.yml"])
         self.assertIn(".github/scripts/collect", reads[".github/workflows/enroll-dispatch.yml"])
+        self.assertIn(".github/scripts/review-probe-compile", reads[".github/workflows/enroll-dispatch.yml"])
         self.assertIn(".github/workflows/toolchain-images.yaml",
                       reads[".github/workflows/toolchain-images-publish.yaml"])
         unowned, stale = self.unowned_reads(ROOT)

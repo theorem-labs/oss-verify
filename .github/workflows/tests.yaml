@@ -251,59 +251,36 @@ jobs:
           done
           python3 -I "$tools/workflow-credentials" .
 
-      # .github/workflows/review-probe.lock.yml is gh-aw v1.4.8's strict compile of review-probe.md, with no hand edit:
-      # this compiles review-probe.md again, with gh-aw's release binary for linux-amd64, pinned by version and by the
-      # SHA-256 that the release's checksums.txt gives. The compile runs in a git repository of its own, which holds a
-      # copy of .github/, and of .gitattributes when the checkout has one, and the step fails when it changes a byte of
-      # the lock file or of .github/aw/actions-lock.json, or writes or removes any other file. gh-aw writes a
-      # .gitattributes where there is none; the checkout has none, so that one file is removed before the comparison. It
-      # runs before the tests in tests/, so that a failed test does not skip it.
-      # Apart from the compile, and before it, .github/aw/actions-lock.json must have the SHA-256 pinned below. gh-aw
-      # reads that file as its cache of the commit of each action's tag and writes it back unchanged, so a compile passes
-      # any commit that a change writes into both files: only the pin catches a moved commit of gh-aw's setup action.
+      # .github/scripts/review-probe-compile compiles review-probe.md again with the pinned gh-aw, and fails unless the
+      # lock file and .github/aw/actions-lock.json hold what it writes (the script says what it checks, and why). The step
+      # runs the base's copy of the script, with its pins, where the base holds it, and the checkout's copy where the
+      # base has none (the pull request that adds it), so that a pull request cannot move a pin together with the file
+      # that it guards. The base is the commit that the change goes onto: on pull_request the merge's first parent,
+      # which the step "The checkout is the merge into the base branch" checks is on the base branch; on push, a merge to
+      # main whose commit is the checkout itself, that commit. The script is read from git as a blob, never run from the
+      # checkout's file when the base holds one. It runs before the tests in tests/, so that a failed test does not
+      # skip it.
       - name: The probe's lock file is gh-aw's compile of its source
         if: steps.fork.outputs.enrollment != 'true'
-        env:
-          GH_AW_VERSION: 1.4.8
-          GH_AW_SHA256: 706ecc3eb412d19e0fa4059c87bf8e18c945e61d1e599792697e76886a567826
-          GH_AW_ACTIONS_LOCK_SHA256: e86252da2deba75ac0661aee6c2e64f075185b4929fe9db5dd353779c0b48e6d
         run: |
-          set -euo pipefail
-          failed=0
-          actions_lock=.github/aw/actions-lock.json
-          actual=$(sha256sum "$actions_lock" | cut -d ' ' -f 1)
-          if [ "$actual" != "$GH_AW_ACTIONS_LOCK_SHA256" ]; then
-            echo "::error file=$actions_lock::$actions_lock has the SHA-256 $actual, not $GH_AW_ACTIONS_LOCK_SHA256, which this step pins: it names the commits of the actions that the probe's lock file runs. Check each commit it names, then set GH_AW_ACTIONS_LOCK_SHA256 to $actual."
-            failed=1
-          fi
-          aw=$RUNNER_TEMP/gh-aw
-          mkdir -p "$aw/repo"
-          curl -fsSL -o "$aw/gh-aw" "https://github.com/github/gh-aw/releases/download/v$GH_AW_VERSION/linux-amd64"
-          echo "$GH_AW_SHA256  $aw/gh-aw" | sha256sum -c --quiet
-          chmod +x "$aw/gh-aw"
-          cp -R .github "$aw/repo/"
-          if [ -e .gitattributes ]; then cp .gitattributes "$aw/repo/"; fi
-          cd "$aw/repo"
-          git init -q -b main
-          git add -A
-          git -c user.name=tests -c user.email=tests@localhost commit -q -m "the checkout's files"
-          "$aw/gh-aw" compile --strict --no-check-update review-probe
-          if [ ! -e "$GITHUB_WORKSPACE/.gitattributes" ]; then rm -f .gitattributes; fi
-          for file in .github/workflows/review-probe.lock.yml "$actions_lock"; do
-            if ! cmp -s "$GITHUB_WORKSPACE/$file" "$file"; then
-              echo "::error file=$file::$file is not what gh-aw v$GH_AW_VERSION compiles from .github/workflows/review-probe.md. Compile it with gh-aw v$GH_AW_VERSION (gh aw compile --strict review-probe), and commit what it writes."
-              failed=1
-            fi
-          done
-          others=$(git status --porcelain --untracked-files=all -- . ':!.github/workflows/review-probe.lock.yml' \
-            ":!$actions_lock")
-          if [ -n "$others" ]; then
-            echo "::error::The compile of review-probe.md wrote or removed other files too (git status --porcelain):"
-            echo "$others"
-            failed=1
-          fi
-          git --no-pager diff --stat
-          exit "$failed"
+          script=.github/scripts/review-probe-compile
+          case $GITHUB_EVENT_NAME in
+            pull_request) base=$(git rev-parse HEAD^1) ;;
+            push) base=$(git rev-parse HEAD) ;;
+            *) echo "::error::This step knows the base of a pull_request and of a push, not of $GITHUB_EVENT_NAME."
+               exit 1 ;;
+          esac
+          copy=$RUNNER_TEMP/review-probe-compile
+          kind=$(git cat-file -t "$base:$script" 2> /dev/null || true)
+          case $kind in
+            blob) git cat-file blob "$base:$script" > "$copy"
+                  echo "The base's copy of $script runs, from $base." ;;
+            "") cp "$script" "$copy"
+                echo "The head's copy of $script runs: the base, $base, has none." ;;
+            *) echo "::error::The base, $base, holds a $kind at $script, not a script."
+               exit 1 ;;
+          esac
+          exec bash "$copy"
 
       # strace: a test in tests/ checks that the review's helpers keep the GitHub token out of each process's arguments.
       # pytest-xdist: the tests in tests/ run in parallel (that step says why).
