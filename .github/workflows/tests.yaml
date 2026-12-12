@@ -66,10 +66,9 @@ name: "Tests"
 #           of the base branch (the step that checks out the merge checks it is one), and runs it with python3 -I,
 #           which reads no PYTHONPATH (the job's names the merge's src/), so no module of the fork shadows one it
 #           imports and no step runs a fork's code; while that commit has no script, a fork's run skips the check.
-#           Then the tests in tests/ but the Docker
-#           tests (DOCKER_TESTS, below), oss-verify validate on every project, actionlint and shellcheck over the
-#           workflows, gh-aw's compile of .github/workflows/review-probe.md, which must give its lock file byte for
-#           byte, and the package's wheel, built, installed and run.
+#           Then gh-aw's compile of .github/workflows/review-probe.md, which must give its lock file byte for byte, the
+#           tests in tests/ but the Docker tests (DOCKER_TESTS, below), oss-verify validate on every project, actionlint
+#           and shellcheck over the workflows, and the package's wheel, built, installed and run.
 #   docker  The Docker tests: every test of DOCKER_TESTS, on the newest toolchain images of infra/toolchains.tsv, on the
 #           frame-pointer images that it makes as toolchain-images.yaml does from two base rows, which are not the
 #           newest rows, on the images of those base rows (the base row of the shard c, oss-fuzz-theorems-2026.10, also
@@ -252,6 +251,60 @@ jobs:
           done
           python3 -I "$tools/workflow-credentials" .
 
+      # .github/workflows/review-probe.lock.yml is gh-aw v1.4.8's strict compile of review-probe.md, with no hand edit:
+      # this compiles review-probe.md again, with gh-aw's release binary for linux-amd64, pinned by version and by the
+      # SHA-256 that the release's checksums.txt gives. The compile runs in a git repository of its own, which holds a
+      # copy of .github/, and of .gitattributes when the checkout has one, and the step fails when it changes a byte of
+      # the lock file or of .github/aw/actions-lock.json, or writes or removes any other file. gh-aw writes a
+      # .gitattributes where there is none; the checkout has none, so that one file is removed before the comparison. It
+      # runs before the tests in tests/, so that a failed test does not skip it.
+      # Apart from the compile, and before it, .github/aw/actions-lock.json must have the SHA-256 pinned below. gh-aw
+      # reads that file as its cache of the commit of each action's tag and writes it back unchanged, so a compile passes
+      # any commit that a change writes into both files: only the pin catches a moved commit of gh-aw's setup action.
+      - name: The probe's lock file is gh-aw's compile of its source
+        if: steps.fork.outputs.enrollment != 'true'
+        env:
+          GH_AW_VERSION: 1.4.8
+          GH_AW_SHA256: 706ecc3eb412d19e0fa4059c87bf8e18c945e61d1e599792697e76886a567826
+          GH_AW_ACTIONS_LOCK_SHA256: e86252da2deba75ac0661aee6c2e64f075185b4929fe9db5dd353779c0b48e6d
+        run: |
+          set -euo pipefail
+          failed=0
+          actions_lock=.github/aw/actions-lock.json
+          actual=$(sha256sum "$actions_lock" | cut -d ' ' -f 1)
+          if [ "$actual" != "$GH_AW_ACTIONS_LOCK_SHA256" ]; then
+            echo "::error file=$actions_lock::$actions_lock has the SHA-256 $actual, not $GH_AW_ACTIONS_LOCK_SHA256, which this step pins: it names the commits of the actions that the probe's lock file runs. Check each commit it names, then set GH_AW_ACTIONS_LOCK_SHA256 to $actual."
+            failed=1
+          fi
+          aw=$RUNNER_TEMP/gh-aw
+          mkdir -p "$aw/repo"
+          curl -fsSL -o "$aw/gh-aw" "https://github.com/github/gh-aw/releases/download/v$GH_AW_VERSION/linux-amd64"
+          echo "$GH_AW_SHA256  $aw/gh-aw" | sha256sum -c --quiet
+          chmod +x "$aw/gh-aw"
+          cp -R .github "$aw/repo/"
+          if [ -e .gitattributes ]; then cp .gitattributes "$aw/repo/"; fi
+          cd "$aw/repo"
+          git init -q -b main
+          git add -A
+          git -c user.name=tests -c user.email=tests@localhost commit -q -m "the checkout's files"
+          "$aw/gh-aw" compile --strict --no-check-update review-probe
+          if [ ! -e "$GITHUB_WORKSPACE/.gitattributes" ]; then rm -f .gitattributes; fi
+          for file in .github/workflows/review-probe.lock.yml "$actions_lock"; do
+            if ! cmp -s "$GITHUB_WORKSPACE/$file" "$file"; then
+              echo "::error file=$file::$file is not what gh-aw v$GH_AW_VERSION compiles from .github/workflows/review-probe.md. Compile it with gh-aw v$GH_AW_VERSION (gh aw compile --strict review-probe), and commit what it writes."
+              failed=1
+            fi
+          done
+          others=$(git status --porcelain --untracked-files=all -- . ':!.github/workflows/review-probe.lock.yml' \
+            ":!$actions_lock")
+          if [ -n "$others" ]; then
+            echo "::error::The compile of review-probe.md wrote or removed other files too (git status --porcelain):"
+            echo "$others"
+            failed=1
+          fi
+          git --no-pager diff --stat
+          exit "$failed"
+
       # strace: a test in tests/ checks that the review's helpers keep the GitHub token out of each process's arguments.
       # pytest-xdist: the tests in tests/ run in parallel (that step says why).
       - name: Install PyYAML, pytest, pytest-xdist and strace
@@ -329,49 +382,6 @@ jobs:
           echo "$SHELLCHECK_SHA256  $lint/shellcheck.tar.xz" | sha256sum -c --quiet
           tar -xJf "$lint/shellcheck.tar.xz" -C "$lint" --strip-components=1 "shellcheck-v$SHELLCHECK_VERSION/shellcheck"
           "$lint/actionlint" -color -shellcheck "$lint/shellcheck" -pyflakes ""
-
-      # .github/workflows/review-probe.lock.yml is gh-aw v1.4.8's strict compile of review-probe.md, with no hand edit:
-      # this compiles review-probe.md again, with gh-aw's release binary for linux-amd64, pinned by version and by the
-      # SHA-256 that the release's checksums.txt gives. The compile runs in a git repository of its own, which holds a
-      # copy of .github/, and of .gitattributes when the checkout has one, and the step fails when it changes a byte of
-      # the lock file or of .github/aw/actions-lock.json, or writes or removes any other file. gh-aw writes a
-      # .gitattributes where there is none; the checkout has none, so that one file is removed before the comparison.
-      - name: The probe's lock file is gh-aw's compile of its source
-        if: steps.fork.outputs.enrollment != 'true'
-        env:
-          GH_AW_VERSION: 1.4.8
-          GH_AW_SHA256: 706ecc3eb412d19e0fa4059c87bf8e18c945e61d1e599792697e76886a567826
-        run: |
-          set -euo pipefail
-          aw=$RUNNER_TEMP/gh-aw
-          mkdir -p "$aw/repo"
-          curl -fsSL -o "$aw/gh-aw" "https://github.com/github/gh-aw/releases/download/v$GH_AW_VERSION/linux-amd64"
-          echo "$GH_AW_SHA256  $aw/gh-aw" | sha256sum -c --quiet
-          chmod +x "$aw/gh-aw"
-          cp -R .github "$aw/repo/"
-          if [ -e .gitattributes ]; then cp .gitattributes "$aw/repo/"; fi
-          cd "$aw/repo"
-          git init -q -b main
-          git add -A
-          git -c user.name=tests -c user.email=tests@localhost commit -q -m "the checkout's files"
-          "$aw/gh-aw" compile --strict --no-check-update review-probe
-          if [ ! -e "$GITHUB_WORKSPACE/.gitattributes" ]; then rm -f .gitattributes; fi
-          failed=0
-          for file in .github/workflows/review-probe.lock.yml .github/aw/actions-lock.json; do
-            if ! cmp -s "$GITHUB_WORKSPACE/$file" "$file"; then
-              echo "::error file=$file::$file is not what gh-aw v$GH_AW_VERSION compiles from .github/workflows/review-probe.md. Compile it with gh-aw v$GH_AW_VERSION (gh aw compile --strict review-probe), and commit what it writes."
-              failed=1
-            fi
-          done
-          others=$(git status --porcelain --untracked-files=all -- . ':!.github/workflows/review-probe.lock.yml' \
-            ':!.github/aw/actions-lock.json')
-          if [ -n "$others" ]; then
-            echo "::error::The compile of review-probe.md wrote or removed other files too (git status --porcelain):"
-            echo "$others"
-            failed=1
-          fi
-          git --no-pager diff --stat
-          exit "$failed"
 
       # The package as a user installs it: the wheel that uv builds with pyproject.toml's build backend, uv_build,
       # which uv runs itself (--offline: it fetches nothing), installed in a new virtual environment beside the

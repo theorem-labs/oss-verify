@@ -25,10 +25,12 @@ The tests read the compiled lock file, and run what GitHub runs from it with sta
   writeSafeOutputSummaries prints into the job's log when GH_AW_SAFE_OUTPUTS is set, holds the text; the test sets no
   GH_AW_SAFE_OUTPUTS. So the test checks that no call writes, that the result is staged for item 59 and holds no text
   of the comment, that the summary shows the comment's success with no text of it, and that the log has the preview
-  line.
-  The tree comes from OV_GH_AW_SETUP_JS, the path of a setup/js/ directory of that commit, when it is set, and else
-  from codeload.github.com, in up to FETCHES tries. Without node on PATH the test skips; a fetch that fails each try
-  fails it, with the URL.
+  line. Without node on PATH the test skips.
+- The scripts of that setup/js/ that each job of the lock can run are read for a use of the Actions dependency cache
+  and for a read of another run's artifacts.
+The setup/js/ directory comes from OV_GH_AW_SETUP_JS, the path of a setup/js/ directory of that commit, when it is
+set, and else from codeload.github.com, in up to FETCHES tries; a fetch that fails each try fails the tests that read
+it, with the URL.
 """
 import json
 import os
@@ -550,12 +552,16 @@ def test_key_read_alone_declares_comment_and_runs_only_after_detection_passed():
         {"activation", "agent", "detection", "conclusion", "key-read"}
 
 
+def frontmatter():
+    """The settings that gh-aw reads from review-probe.md."""
+    return yaml.safe_load(SOURCE.read_text().split("---\n", 2)[1])
+
+
 def test_no_step_checks_out_a_pull_request():
     """review-probe.md sets checkout: {pull-request: false}, so gh-aw compiles no step that checks out a pull
     request's branch, as tests/test_trigger_move.py's rule (x) reads that: no step runs gh-aw's checkout_pr_branch.cjs,
     and no actions/checkout has a ref. Rule (x) counts gh-aw's container steps as no build only while that holds."""
-    frontmatter = yaml.safe_load(SOURCE.read_text().split("---\n", 2)[1])
-    assert frontmatter["checkout"] == {"pull-request": False}
+    assert frontmatter()["checkout"] == {"pull-request": False}
     assert not test_trigger_move.PullRequestWorkflows.checks_out_a_pull_request(lock())
 
 
@@ -619,8 +625,9 @@ def claude_flag(name):
 def test_no_job_can_put_a_pull_requests_code_or_files_into_the_actions_cache():
     """gh-aw v1.4.8 has no key for a workflow's cache-mode, so the lock sets none at its top, and each job but agent
     keeps GitHub's default access to the Actions cache. That is safe while each condition below holds, and each
-    assertion names the condition that it holds by its number (condition 1 is the compile of tests.yaml's job suite,
-    and condition 5 this test):
+    assertion names the condition that it holds by its number. Condition 1 is the compile of tests.yaml's job suite,
+    condition 5 this test and test_no_script_that_the_lock_runs_uses_the_cache_or_reads_another_runs_artifacts, which
+    reads the scripts for conditions 4 and 6.
     2. No job checks out or fetches code of a pull request: no actions/checkout step has a ref or a repository, no
        step runs gh-aw's Checkout PR branch (checkout_pr_branch.cjs), which checkout: {pull-request: false} keeps out,
        and no run: fetches a pull request's ref or head. agent, which runs the engine, sets cache-mode: read. Every
@@ -628,11 +635,13 @@ def test_no_job_can_put_a_pull_requests_code_or_files_into_the_actions_cache():
     3. detection's engine gets neither ACTIONS_RUNTIME_TOKEN nor ACTIONS_RESULTS_URL: it starts from a run: step, to
        which the runner gives neither, the file names neither, nor ACTIONS_CACHE_URL, and no step of detection writes
        GITHUB_ENV.
-    4. No job restores or saves a cache, and no setup action has its cache input on.
+    4. No step restores or saves an Actions dependency-cache entry through an action: no actions/cache step, and no
+       setup action with its cache input on.
     6. No actions/download-artifact step reads another run: none has a run-id, a repository or a github-token.
-    7. agent's engine can run no file: it may use only Claude Code's tools that read and write files and the tools of
-       the MCP servers github and safeoutputs (the probe sets tools.bash: false), Bash is one of its disallowed tools,
-       and its permission mode dontAsk refuses each tool that is not allowed."""
+    7. agent's engine can run no file: review-probe.md sets tools.bash: false and cli-proxy: false, the engine's
+       allowed tools name no Bash tool and are Claude Code's tools that read and write files and the tools of its MCP
+       servers, Bash is one of its disallowed tools, its permission mode dontAsk refuses each tool that is not allowed,
+       and its MCP servers are github, read-only (GITHUB_READ_ONLY), and safeoutputs alone."""
     jobs = lock()["jobs"]
     steps = [(name, s) for name, job in jobs.items() for s in job.get("steps") or []]
 
@@ -680,7 +689,11 @@ def test_no_job_can_put_a_pull_requests_code_or_files_into_the_actions_cache():
             and {"run-id", "repository", "github-token"} & set(s.get("with") or {})] == [], \
         "condition 6: an actions/download-artifact step has a run-id, a repository or a github-token"
 
+    tools = frontmatter()["tools"]
+    assert (tools.get("bash"), tools.get("cli-proxy")) == (False, False), \
+        "condition 7: review-probe.md does not set tools.bash: false and cli-proxy: false"
     allowed = claude_flag("allowed-tools").split(",")
+    assert [tool for tool in allowed if tool.split("(")[0] == "Bash"] == [], "condition 7: agent's engine may use Bash"
     assert [tool for tool in allowed if tool.split("(")[0] not in FILE_TOOLS
             and not re.fullmatch(r"mcp__github__\w+|mcp__safeoutputs", tool)] == [], \
         "condition 7: agent's engine may use a tool that can run a file (Bash, an interpreter, a build tool or git)"
@@ -688,6 +701,11 @@ def test_no_job_can_put_a_pull_requests_code_or_files_into_the_actions_cache():
         "condition 7: Bash is not a disallowed tool of agent's engine"
     assert claude_flag("permission-mode") == "dontAsk", \
         "condition 7: agent's engine does not refuse each tool that is not allowed (permission mode dontAsk)"
+    servers = gateway_config()["mcpServers"]
+    assert sorted(servers) == ["github", "safeoutputs"], \
+        "condition 7: the MCP servers of agent's engine are not github and safeoutputs alone"
+    assert servers["github"]["env"].get("GITHUB_READ_ONLY") == "1", \
+        "condition 7: the github MCP server of agent's engine is not read-only (GITHUB_READ_ONLY)"
 
 
 # The tries of the fetch of gh-aw's setup/js/, the seconds that a try waits for the server to connect or to send more,
@@ -699,8 +717,6 @@ FETCHES, FETCH_TIMEOUT, FETCH_WAIT = 3, 60, 5
 def setup_js(tmp_path_factory):
     """The setup/js/ directory of gh-aw's setup action at the commit that actions-lock.json pins, which the lock runs:
     OV_GH_AW_SETUP_JS when it is set, else fetched from codeload.github.com."""
-    if shutil.which("node") is None:
-        pytest.skip("node is not on PATH: the test runs gh-aw's add_comment handler with node")
     sha = json.loads(ACTIONS_LOCK.read_text())["entries"][SETUP]["sha"]
     assert re.fullmatch(r"[0-9a-f]{40}", sha), sha
     assert f"uses: github/gh-aw-actions/setup@{sha}" in LOCK.read_text(), f"the lock runs no setup action at {sha}"
@@ -725,12 +741,60 @@ def setup_js(tmp_path_factory):
     return found[0].parent
 
 
+# A script's use of the Actions dependency cache: the package @actions/cache, its restoreCache and saveCache, or the
+# cache service's endpoints and variables (condition 4).
+CACHE_USE = re.compile(r"@actions/cache|\b(?:restoreCache|saveCache)\s*\(|CacheService|_apis/artifactcache"
+                       r"|ACTIONS_CACHE_URL|ACTIONS_CACHE_SERVICE_V2")
+# A script's read of another run's artifacts (condition 6): the REST lists of a run's or the repository's artifacts, a
+# download through the REST API or gh-aw's artifact client (whose listArtifacts and downloadArtifact take the run by
+# findBy), and gh run download started with exec, as ["run", "download", ...]. gh-aw also writes "gh run download"
+# into text for a person to run, which runs nothing and is not matched.
+ARTIFACT_READ = re.compile(r"\b(?:listWorkflowRunArtifacts|listArtifactsForRepo)\b"
+                           r"|\.(?:listArtifacts|downloadArtifact)\s*\(|\bfindBy\s*:"
+                           r"|[\"']run[\"']\s*,\s*[\"']download[\"']")
+SCRIPT_NAME = re.compile(r"\b[\w-]+\.cjs\b")
+
+
+def test_no_script_that_the_lock_runs_uses_the_cache_or_reads_another_runs_artifacts(setup_js):
+    """Conditions 4 and 6 for the scripts of gh-aw's setup/js/, read at the commit that actions-lock.json pins, so that
+    a move of the pin is read again. A job can run each script that one of its steps names, and each script that a
+    script it can run names: a name counts as a load wherever it stands, in a require, in a table of handlers that a
+    script loads by name, or in a comment, so this reads each script that a run can load, and more.
+    4. No script that a job can run restores or saves an Actions dependency-cache entry.
+    6. The only scripts that read another run's artifacts are activation's daily-credit accounting scripts,
+       restore_aic_scan_cache.cjs and check_daily_aic_workflow_guardrail.cjs, which read prior runs of this workflow
+       as data."""
+    scripts = {path.name: path.read_text() for path in setup_js.glob("*.cjs")}
+    names = {name: set(SCRIPT_NAME.findall(text)) & scripts.keys() for name, text in scripts.items()}
+    can_run = {}
+    for job, spec in lock()["jobs"].items():
+        pending = set(SCRIPT_NAME.findall(json.dumps(spec.get("steps") or [])))
+        assert pending <= scripts.keys(), \
+            f"conditions 4 and 6: {job} runs scripts that setup/js/ does not hold: {sorted(pending - scripts.keys())}"
+        can_run[job] = set()
+        while pending:
+            script = pending.pop()
+            can_run[job].add(script)
+            pending |= names[script] - can_run[job]
+    assert can_run["activation"] and can_run["agent"], "conditions 4 and 6: activation or agent runs no script"
+    reached = set().union(*can_run.values())
+    cache_users = {script for script in reached if CACHE_USE.search(scripts[script])}
+    readers = {script for script in reached if ARTIFACT_READ.search(scripts[script])}
+    assert [(job, script) for job, found in can_run.items() for script in sorted(found & cache_users)] == [], \
+        "condition 4: a script that a job runs restores or saves an Actions dependency-cache entry"
+    assert sorted((job, script) for job, found in can_run.items() for script in found & readers) == \
+        [("activation", "check_daily_aic_workflow_guardrail.cjs"), ("activation", "restore_aic_scan_cache.cjs")], \
+        "condition 6: a script that reads another run's artifacts runs, other than activation's daily-credit scripts"
+
+
 def test_the_staged_add_comment_posts_nothing_and_shows_its_success_in_the_summary(tmp_path, setup_js):
     """(d) gh-aw's add_comment handler, with the lock's configuration of add_comment, takes the agent's comment on item
     59: it makes no call that writes and returns a result marked staged for item 59 that holds no text of the comment;
     the summary table of writeSafeOutputSummaries shows the item as an ordinary Success, with no text of the comment;
     and the log holds the preview line for item 59. (gh-aw v1.4.8 keeps the comment's text out of the summary: the
     top of this file.)"""
+    if shutil.which("node") is None:
+        pytest.skip("node is not on PATH: the test runs gh-aw's add_comment handler with node")
     config = handler_config()["add_comment"]
     job_env = lock()["jobs"]["safe_outputs"]["env"]
     message = {"type": "add_comment", "item_number": 59, "body": "This pull request enrolls thornode."}
