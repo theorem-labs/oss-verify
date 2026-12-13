@@ -78,8 +78,8 @@ import zipfile
 SRC = pathlib.Path(os.environ.get("SRC", "/src"))
 GIT = ["git", "-c", "credential.helper=", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always"]
 DOWNLOADS = {}
-# The bound of a download's tries, which the docstring above states (tests/test_lay_out_sources_download.py fails when
-# the two differ): the waits before the second and the third try, in seconds;
+# The bound of a download's tries, which the docstring above states: the waits before the second and the third try, in
+# seconds;
 WAITS = (5, 15)
 # the statuses that can pass, those that curl --retry tries again (any other answer is final: a 404 says the file is
 # not there, and asking again will not put it there);

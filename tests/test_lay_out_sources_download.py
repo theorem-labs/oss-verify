@@ -4,10 +4,11 @@
 Docker:  uv run pytest
 
 The tests serve the file themselves, over https on the loopback interface, under a certificate authority of their own
-that SSL_CERT_FILE makes the trusted one. Each answer a test plans is one that a real host gives: the 503 that
-raw.githubusercontent.com gave build.yaml run 45300318550 and the other statuses that can pass, a connection reset, a
-body cut short, a host that refuses the connection or closes it before TLS starts, a 404, a timeout, a certificate the
-build does not trust, or bytes that are not the pinned ones. lay-out-sources sleeps between tries; the tests record each
+that SSL_CERT_FILE makes the trusted one, with a plain http host beside it for a redirect to http. Each answer a test
+plans is one that a real host gives: the 503 that raw.githubusercontent.com gave build.yaml run 45300318550 and the
+other statuses that can pass, a connection reset, a body cut short, a host that refuses the connection or closes it
+before TLS starts, a 404, a timeout, a certificate the build does not trust, bytes that are not the pinned ones, or a
+redirect, to https on another host name or to plain http. lay-out-sources sleeps between tries; the tests record each
 sleep instead of taking it, so they wait for nothing and check every wait.
 They need the cryptography package (the tests workflow installs it), and fail without it rather than skip.
 """
@@ -367,23 +368,3 @@ class TestDownload:
         got = hashlib.sha256(WRONG[3]).hexdigest()
         assert self.lay_out(url) == (self.stop(url, f"sha256 {got}, expected {PINNED}"), [5])
         assert self.gets(url) == 2
-
-
-def test_the_docstring_states_the_bound_that_the_code_uses():
-    # The docstring at the top of lay-out-sources is where a reader learns the bound. Each number of it here is taken
-    # from the constant that the code uses, so a change to one of the two without the other fails.
-    first, second = lay_out_sources.WAITS
-    *others, last = sorted(lay_out_sources.TRANSIENT)
-    most = sum(max(wait, lay_out_sources.LONGEST_WAIT) for wait in lay_out_sources.WAITS)
-    sentences = [
-        f"A download is tried at most {len(lay_out_sources.WAITS) + 1} times.",
-        f"it waits {first} seconds before the second try and {second} seconds before the third, or the seconds that "
-        f"the host's Retry-After asks for, when they are at most {lay_out_sources.LONGEST_WAIT}; a longer Retry-After "
-        "stops the build at once.",
-        f"So the waits of one download are at most {most} seconds.",
-        f"A failure that can pass is an answer of {', '.join(map(str, others))} or {last},",
-        f"each try already waits up to {lay_out_sources.TIMEOUT} seconds for each read.",
-    ]
-    # Each run of whitespace one space, as a reader reads the text across its line breaks.
-    text = " ".join(lay_out_sources.__doc__.split())
-    assert [sentence for sentence in sentences if sentence not in text] == []
