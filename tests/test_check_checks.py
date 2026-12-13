@@ -4807,7 +4807,8 @@ def test_each_credentialed_job_is_listed_with_its_environment():
 
 def test_each_main_only_environment_has_main_as_its_one_branch():
     """The list in the script is the environments whose deployment-branch policies GitHub gave as main alone, saved by
-    gh api repos/theorem-labs/oss-verify/environments/<name>/deployment-branch-policies on 2026-11-26."""
+    gh api repos/theorem-labs/oss-verify/environments/<name>/deployment-branch-policies on 2026-11-26, and review-runs's
+    on 2026-12-13."""
     saved = sorted(path.stem for path in (CREDENTIAL_FIXTURES / "environments").glob("*.json"))
     assert saved == sorted(workflow_credentials().MAIN_ONLY_ENVIRONMENTS)
     for name in saved:
