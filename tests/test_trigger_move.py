@@ -1,7 +1,7 @@
 # Copyright 2026 Theorem Labs, PBC
 # SPDX-License-Identifier: Apache-2.0
 """Tests of the move of this repository's workflows off pull_request_target, and of the approval of the held runs of a
-first-time contributor after the screen (OSSV-679):
+first-time contributor after the screen:
 
     python3 -P -m pytest -q -p no:cacheprovider -c pyproject.toml tests/test_trigger_move.py
 
@@ -828,11 +828,11 @@ class ToolchainPublish(Stand):
     """(publish): toolchain-images-publish.yaml (Toolchain images: publish) starts when a run of toolchain-images.yaml
     (Toolchain images) on main completes. Its jobs act only when that run was of toolchain-images.yaml, for a push to
     main of this repository, and passed. publish has packages: write, and copies the three frame-pointer images to one
-    package, each under a tag that names the language of its base row (OSSV-276). rows gives the prebuilt rows of
+    package, each under a tag that names the language of its base row. rows gives the prebuilt rows of
     infra/toolchains.tsv, as toolchain-images.yaml's rows does. remake-prebuilt, whose token can only read, makes the
     images of toolchain-images.yaml's job prebuilt again, one for each of those rows, and hands each over as an
     artifact. publish-prebuilt, which has packages: write too, runs only pinned actions and crane: it copies the image
-    of that artifact to the same package, only when its digest is the one that prebuilt made (INFRA-5359)."""
+    of that artifact to the same package, only when its digest is the one that prebuilt made."""
 
     PUBLISH, IMAGES = "toolchain-images-publish.yaml", "toolchain-images.yaml"
     # The jobs of publish's file: each acts only on the runs that publish acts on. Of them, the jobs that install crane.
@@ -6143,8 +6143,8 @@ class HeldRuns(Stand):
         # The screen held head 5555555 of pull request 41 an hour ago (run 931 counts). The comment job then put the
         # label review-held on the pull request with the oss-verify App's token. That label starts a run of Maintainer
         # confirmed, which GitHub holds as it holds a person's label (the top of held-runs.yml). The App's own label is
-        # no new event at the head, so the head that the screen held is not screened again (R2, dispatch://OSSV-202's
-        # rule). A person's label after the hold still gets one more screen.
+        # no new event at the head, so the head that the screen held is not screened again: only a new event at a head
+        # starts another screen of it. A person's label after the hold still gets one more screen.
         sha = "5" * 40
         for who, kind, again in (("oss-verify[bot]", "Bot", False), ("sjawhar", "User", True)):
             pull = self.pull(41, "erin/oss-verify", "f", sha)

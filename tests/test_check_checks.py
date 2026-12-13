@@ -1105,7 +1105,7 @@ class PostingStep(Runner):
         return dict({check: "pass" for check in check_ids("review.md")}, **changed)
 
     def test_an_approval_of_a_held_head_posts_nothing_and_records_nothing(self):
-        """OSSV-679's plan, decision 6: on a run by hand for a head whose runs GitHub holds (route's held), a screen
+        """The approval of held runs: on a run by hand for a head whose runs GitHub holds (route's held), a screen
         that passed it has the comment job approve the held runs, and no step of the job posts the review comment,
         records the check run Enrollment review or holds the item: for an enrollment whose project the gather job took,
         or a change. So no step takes a hold off either: the step that does reads what the post step posted or
@@ -1911,7 +1911,7 @@ else:
             self.assertNotIn(key.rsplit("/", 1)[1], run.stdout + run.stderr + run.summary)
 
     def test_the_key_holds_nothing_of_the_run_that_found_the_finding(self):
-        # The defect of oss-verify-proofs-internal#450: the key was the stored object's name, so each re-run of a
+        # An earlier defect: the key was the stored object's name, so each re-run of a
         # review filed the same finding again.
         run, _, bodies = self.run_held(self.HELD)
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -1923,7 +1923,7 @@ else:
         # own and reads its sixth line as the project, never takes one of these (ossv-held-bridge, STATEMENT_KEY).
 
     def test_a_field_a_review_answers_in_a_sentence_stays_out_of_the_key(self):
-        # A review answered `harness:` with a sentence (oss-verify-proofs-internal#372, closed). A sentence is
+        # A review once answered `harness:` with a sentence. A sentence is
         # written afresh each run, so only a value that is one name is in the key, and a sentence is no harness.
         prose = ("harness: none: no enrolled fuzz target reaches it. The file is not built (CMakeLists.txt, the "
                  "option defaults to OFF), and the project's build.sh links the library only")
@@ -2012,7 +2012,7 @@ else:
         self.assertNotEqual(self.key_of(sent[0]), self.key_of(bodies[0]))
 
     def test_a_closed_issue_of_the_same_key_is_neither_reopened_nor_filed_again(self):
-        # The disclosure route closed it (oss-verify-proofs-internal#450 was closed as a duplicate). A re-run of a
+        # The disclosure route closed it as a duplicate. A re-run of a
         # review is no new evidence: reopening would undo that decision, and a new issue is the duplicate the key
         # exists to stop.
         _, _, bodies = self.run_held(self.HELD)
@@ -3248,8 +3248,8 @@ class ReviewJob(unittest.TestCase):
         # The outputs are the review's alone: no step writes a count of the attempts.
         self.assertEqual(set(output), {"comment", "verdicts", "reasons", "change"})
 
-    # The cost collector's URL: bootstrap/'s stack output spendCollectorTailnetUrl in agent-infra, read with `pulumi
-    # stack output --stack prod` after the apply of 2026-10-31 that made the Service svc:spend (INFRA-832 S1a): http://
+    # The cost collector's URL: the stack output spendCollectorTailnetUrl of Theorem's infrastructure code, read with
+    # `pulumi stack output --stack prod` after the apply of 2026-10-31 that made the Service svc:spend: http://
     # and the Service's IPv4 address.
     COLLECTOR_URL = "http://100.116.58.240"
 
@@ -4715,7 +4715,7 @@ class WorkflowCredentials(unittest.TestCase):
                                                      "nothing was checked."]))
 
 
-# (m) of .github/scripts/workflow-credentials, R10 of dispatch://INFRA-5359/spec: every job that can get a credential
+# (m) of .github/scripts/workflow-credentials: every job that can get a credential
 # declares an environment whose one deployment branch is main, none starts on pull_request, and none checks out a pull
 # request's code. These are pytest's tests (R13), beside the class above.
 CREDENTIAL_FIXTURES = ROOT / "tests" / "fixtures" / "review-check"
@@ -4942,7 +4942,7 @@ def test_a_job_with_a_main_only_environment_and_its_own_checkout_passes(credenti
 
 # (n) of .github/scripts/workflow-credentials: the workflow whose completion has review.yml post the check run review
 # again with the approvals read then. Without it a check run that a person's approval passed would stay success after
-# that approval was taken back (dispatch://INFRA-5359/ask/605104e3-b85c-4c22-9a54-b254ba0e3c10). A pull_request_review
+# that approval was taken back. A pull_request_review
 # run takes its file from refs/pull/<n>/merge, which holds main's tip, and main's ruleset requires a branch to hold
 # that tip before it merges, so only the pull request itself can take main's copy away.
 NOTIFICATION = ".github/workflows/review-approvals.yml"

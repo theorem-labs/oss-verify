@@ -49,7 +49,7 @@ name: "Tests"
 #               pull_request_target, pull_request_review or pull_request_review_comment, or checks out other
 #               than its run's own commit (actions/checkout with a ref or a repository, gh pr checkout,
 #               refs/pull/, or a git fetch, checkout, switch, worktree, pull or reset); or a job that calls a
-#               workflow passes it secrets (R10 of dispatch://INFRA-5359/spec);
+#               workflow passes it secrets;
 #             - .github/workflows/review-approvals.yml is not there, or does not keep its whole shape, key by key:
 #               the name review.yml waits for, exactly the event pull_request_review with the activity types
 #               submitted and dismissed, no permission, no cache, jobs as one name mapped to one mapping, with
@@ -60,7 +60,7 @@ name: "Tests"
 #               review.yml acts on a run of it that
 #               ended success by posting the check run review again with the approvals read then, so a pull request
 #               that loses it would keep a check run that a person's approval passed after that approval was taken
-#               back (dispatch://INFRA-5359/ask/605104e3-b85c-4c22-9a54-b254ba0e3c10).
+#               back.
 #           The script, steering.py, which it imports, .github/CODEOWNERS and this file have owners, so only a person
 #           can change the rule. A fork's run takes the script and steering.py from the merge's first parent, a commit
 #           of the base branch (the step that checks out the merge checks it is one), and runs it with python3 -I,
@@ -399,7 +399,7 @@ jobs:
     timeout-minutes: 60
     # The shards. The Docker tests are CPU-bound: they took 2187 CPU-s, in 642 s of tests in four shards, on an
     # n2d-standard-4 VM (2 AMD Milan cores of 2 threads each, as a 4-vCPU GitHub runner is 2 cores of 2 threads; at
-    # 80c44a1, INFRA-5359), so even with the builds of each class at once one runner needs about 9 minutes for them.
+    # 80c44a1), so even with the builds of each class at once one runner needs about 9 minutes for them.
     # Each shard is whole classes, or whole files, so a setUpClass builds once, and each has a runner's 4 threads: rust
     # the two classes that build Rust's standard library, c the classes of the C, Go and cJSON fixtures, and
     # python-records PythonBuilder and CheckoutModes, the classes that build on the Python image, with the files of the
