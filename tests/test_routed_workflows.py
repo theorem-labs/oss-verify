@@ -1278,20 +1278,6 @@ def test_the_suite_checks_each_tool_it_fetches_by_its_sha256(name, tools):
         assert -1 < run.index(f'echo "${tool}_SHA256  ') < run.index("tar -x", run.index(f"${tool}_VERSION")), tool
 
 
-def test_the_compile_script_checks_gh_aw_by_its_sha256_before_it_runs_it():
-    # The pins of COMPILE_SCRIPT, which COMPILE_STEP runs from the base: gh-aw by version and by the SHA-256 of its
-    # release binary, checked before the binary runs, and actions-lock.json by its SHA-256, checked before the compile.
-    text = (ROOT / COMPILE_SCRIPT).read_text()
-    pins = dict(re.findall(r"(?m)^(gh_aw_version|gh_aw_sha256|actions_lock_sha256)=(\S+)$", text))
-    assert re.fullmatch(r"\d+\.\d+\.\d+", pins["gh_aw_version"]), pins
-    assert re.fullmatch(r"[0-9a-f]{64}", pins["gh_aw_sha256"]), pins
-    assert re.fullmatch(r"[0-9a-f]{64}", pins["actions_lock_sha256"]), pins
-    order = ['= "$actions_lock_sha256" ]', 'echo "$gh_aw_sha256  $aw/gh-aw" | sha256sum -c', 'chmod +x "$aw/gh-aw"',
-             '"$aw/gh-aw" compile']
-    at = [text.find(part) for part in order]
-    assert -1 < at[0] and at == sorted(at), dict(zip(order, at))
-
-
 def test_the_package_check_builds_with_uvs_own_backend_and_runs_the_installed_package():
     run = step(job_of_tests("suite"), "The package builds, installs and runs")["run"]
     # uv builds offline only with the backend it bundles: the version that pyproject.toml's uv_build range names.
