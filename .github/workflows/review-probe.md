@@ -163,13 +163,12 @@ steps:
       echo "The mode is ${MODE:-probe}, so the agent starts."
 engine:
   id: claude
-  # The sign-in to Anthropic by federation, with the organization, service account and workspace ids that the
-  # review uses. The rule id PENDING-RULE-ID is a marked stand-in: before the merge, it is replaced with the id of the
-  # federation rule that admits review-probe.lock.yml.
+  # The sign-in to Anthropic by federation, through the federation rule that admits review-probe.lock.yml alone, with
+  # the organization, service account and workspace ids that the review uses.
   auth:
     type: github-oidc
     provider: anthropic
-    federation-rule-id: PENDING-RULE-ID
+    federation-rule-id: fdrl_011uFX5J4k7TN5QNsMoUGRNU
     organization-id: 5fd73c3e-8a2c-4166-b80d-fb5ce0c1b4a6
     service-account-id: svac_01WdHTLcJPEfiPttcuLK1hGT
     workspace-id: wrkspc_01Qr1iUVcow4jdgQM7Amfks5
