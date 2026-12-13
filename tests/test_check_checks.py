@@ -1920,7 +1920,7 @@ else:
         self.assertNotIn(self.OBJECT, bodies[0])
         self.assertRegex(key, r"^review/libreac/fuzz_one/c{12}/[0-9a-f]{12}$")
         # `review/`, so that the statement work's reader, which takes an issue whose key starts `enroll/` as its
-        # own and reads its sixth line as the project, never takes one of these (ossv-held-bridge, STATEMENT_KEY).
+        # own and reads its sixth line as the project, never takes one of these.
 
     def test_a_field_a_review_answers_in_a_sentence_stays_out_of_the_key(self):
         # A review once answered `harness:` with a sentence. A sentence is
