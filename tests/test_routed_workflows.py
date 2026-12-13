@@ -12,9 +12,10 @@ route may skip reports a required check), and the routes' own steps, run on made
 job, which reports its required check and runs on every event. tests.yaml has the jobs suite and docker, which run on
 every event, and the job tests, which reports the required check after both. These also run the steps of tests.yaml's
 jobs: the checks of a pull request's base, the step that keeps a fork's change to projects/ from running any code, the
-step that compiles the probe with the base's copy of its script, the steps that run the tests, and the step of the job
-tests.
+step that compiles the probe with the base's copy of its script, that script itself with a stand-in gh-aw, the steps that
+run the tests, and the step of the job tests.
 """
+import hashlib
 import importlib.util
 import itertools
 import json
@@ -859,6 +860,61 @@ def test_the_compile_step_on_a_push_runs_the_copy_of_the_pushed_commit(tmp_path)
 def test_the_compile_step_fails_where_it_knows_no_base_script(tmp_path, event, base, head, said):
     code, out, _, _ = compile_step(tmp_path, event, base, head)
     assert code == 1 and said in out and "copy ran" not in out, out
+
+
+# What a stand-in gh-aw compile writes in its repository: the files of $STAND_IN_WRITES, copied over the checkout's.
+STAND_IN_GH_AW = '#!/usr/bin/env bash\n[ "$1" = compile ] || exit 9\ncp -R "$STAND_IN_WRITES/." .\n'
+LOCK, ACTIONS_LOCK = ".github/workflows/review-probe.lock.yml", ".github/aw/actions-lock.json"
+COMPILED = {LOCK: "name: probe\n", ACTIONS_LOCK: '{"entries": {}}\n',
+            ".gitattributes": "*.lock.yml linguist-generated=true\n"}
+
+
+def run_compile_script(tmp_path, checkout, writes):
+    """Run a copy of COMPILE_SCRIPT whose two pins name the stand-in gh-aw and COMPILED's actions-lock.json, in a
+    checkout of the files `checkout`, with a stand-in curl that gives that gh-aw and a compile that writes `writes`.
+    Return the script's exit status and output."""
+    script = (ROOT / COMPILE_SCRIPT).read_text()
+    for name, text in (("gh_aw_sha256", STAND_IN_GH_AW), ("actions_lock_sha256", COMPILED[ACTIONS_LOCK])):
+        pin = hashlib.sha256(text.encode()).hexdigest()
+        script, n = re.subn(rf"(?m)^{name}=[0-9a-f]{{64}}$", f"{name}={pin}", script)
+        assert n == 1, name
+    for root, files in (("checkout", checkout), ("writes", writes)):
+        for name, text in files.items():
+            (tmp_path / root / name).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / root / name).write_text(text)
+    bin = tmp_path / "bin"
+    bin.mkdir()
+    (bin / "gh-aw").write_text(STAND_IN_GH_AW)
+    (bin / "curl").write_text(f'#!/usr/bin/env bash\nwhile [ "$1" != -o ]; do shift; done\ncp "{bin}/gh-aw" "$2"\n')
+    (bin / "curl").chmod(0o755)
+    (tmp_path / "runner").mkdir()
+    environment = {**isolated_git_env(tmp_path), "RUNNER_TEMP": str(tmp_path / "runner"),
+                   "STAND_IN_WRITES": str(tmp_path / "writes"), "PATH": f"{bin}{os.pathsep}{os.environ['PATH']}"}
+    result = subprocess.run(["bash", "-c", script], cwd=tmp_path / "checkout", env=environment, capture_output=True,
+                            text=True)
+    return result.returncode, result.stdout + result.stderr
+
+
+def test_the_compile_script_passes_a_checkout_that_holds_what_the_compile_writes(tmp_path):
+    checkout = {name: text for name, text in COMPILED.items() if name != ".gitattributes"}
+    code, out = run_compile_script(tmp_path, {**checkout, ".github/workflows/review-probe.md": "x\n"}, COMPILED)
+    assert code == 0, out
+    assert f"{LOCK} holds the bytes that the compile wrote." in out and "no other file" in out, out
+
+
+@pytest.mark.parametrize("checkout, writes, said", [
+    ({LOCK: COMPILED[LOCK], ACTIONS_LOCK: '{"entries": {"x": 1}}\n'}, {},
+     f"::error file={ACTIONS_LOCK}::{ACTIONS_LOCK} has the SHA-256"),
+    ({LOCK: "name: probe\n# a hand edit\n", ACTIONS_LOCK: COMPILED[ACTIONS_LOCK]}, {},
+     f"::error file={LOCK}::{LOCK} is not what"),
+    ({LOCK: COMPILED[LOCK], ACTIONS_LOCK: COMPILED[ACTIONS_LOCK]}, {".github/workflows/other.yml": "on: push\n"},
+     "::error::The compile of review-probe.md wrote or removed other files too"),
+], ids=["a changed actions-lock.json", "a hand-edited lock file", "a compile that writes another file"])
+def test_the_compile_script_refuses_a_checkout_that_differs_from_the_compile(tmp_path, checkout, writes, said):
+    code, out = run_compile_script(tmp_path, {**checkout, ".github/workflows/review-probe.md": "x\n"},
+                                   {**COMPILED, **writes})
+    assert code == 1 and said in out, out
+
 
 
 # The step of each of tests.yaml's jobs suite and docker that runs pytest.
