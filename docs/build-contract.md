@@ -50,7 +50,7 @@ We check builds ported from oss-fuzz-theorems against the release's binaries, on
 
 The release's toolchain images build without frame pointers, so many functions use the register `s0` for data. AddressSanitizer's fast unwinder follows the frame records in `s0` when it stores the stack of an allocation. In such a function, it can read data as a frame record. Thus a stored trace is not always a call chain.
 
-A toolchain image with frame pointers is a toolchain image whose configuration sets the environment variable `OFT_FRAME_POINTERS=1`. On such an image, the builder adds these flags:
+A toolchain image with frame pointers is a toolchain image whose configuration sets the environment variable `OFT_FRAME_POINTERS=1`. On such an image, the builder adds these flags to fuzz builds, but the build of a whole program gets neither flag ([The environment of a program's build](#the-environment-of-a-programs-build)):
 
 * For C and C++, [toolchain.sh](../infra/base-builder/toolchain.sh) adds `-fno-omit-frame-pointer` to the common flags ([below](#the-builds)). Thus the library, the fuzz target, the driver and the C code of a Rust or Python build get this flag.
 * For Rust, [rust/recipes.sh](../infra/base-builder/rust/recipes.sh) gives rustc `-Cforce-frame-pointers=yes` ([below](#rust-fuzz-targets)). The build compiles the standard library from source with the same flags (`-Zbuild-std`), so the standard library gets this flag too.
@@ -692,7 +692,7 @@ For the newest C and C++ toolchain on 2026-12-13, the row `oss-fuzz-theorems-202
 * from `compile-program`: `SRC`, `WORK` and `OUT`, which are `/src`, `/work` and `/out` as in each build, and `HOME=/tmp`;
 * from bash itself: `PWD`, `SHLVL` and `_`, and `OLDPWD` after a `cd`.
 
-`compile-program` adds no frame-pointer flag, so a program has frame pointers only when its own build asks for them.
+`compile-program` adds no frame-pointer flag, so whether a program keeps frame pointers depends on its own build's flags and the compiler's defaults.
 
 `build.sh` gets no other variable:
 
