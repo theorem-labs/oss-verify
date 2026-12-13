@@ -6198,7 +6198,7 @@ class HeldRuns(Stand):
         # get a failed check suite with an annotation indicating you have hit the limit"
         # (https://github.blog/changelog/2026-04-10-actions-workflows-are-limited-to-50-reruns/). That is no answer of
         # HTTP 4xx to rerun-failed-jobs: the stand-in answers it with 201, as for any re-run. A run at attempt 51 has had
-        # its 50 re-runs, so the head gets a new run, which screens it again (R2), and no re-run that cannot run. A run
+        # its 50 re-runs, so the head gets a new run, which screens it again, and no re-run that cannot run. A run
         # at attempt 50 still gets its re-run.
         sha = "7" * 40
         for attempt, again in ((50, [self.reruns(971)]), (51, [self.starts("review.yml", 121)])):

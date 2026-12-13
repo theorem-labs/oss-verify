@@ -1949,7 +1949,7 @@ else:
         old = (f"enrollment PR: theorem-labs/oss-verify#68\nenrollment PR head: {'1' * 40}\n"
                f"public PR comment: not posted yet\nreview run: {self.RUN}\n"
                f"held finding key: held/40971300962/{'f' * 32} 1\n" + text)
-        lane = f"held finding key: libreac-1 (lane record ossv-agent-open:/home/sami/libreac-1.md)\n{text}"
+        lane = f"held finding key: libreac-1 (lane record example.invalid:/records/libreac-1.md)\n{text}"
         for what, body in (("the old key", old), ("the statement work's", lane)):
             with self.subTest(what=what):
                 run, calls, sent = self.run_held(self.HELD, bodies_on_github=[(body, "open", title)],
@@ -4717,7 +4717,7 @@ class WorkflowCredentials(unittest.TestCase):
 
 # (m) of .github/scripts/workflow-credentials: every job that can get a credential
 # declares an environment whose one deployment branch is main, none starts on pull_request, and none checks out a pull
-# request's code. These are pytest's tests (R13), beside the class above.
+# request's code. These are pytest's tests, beside the class above.
 CREDENTIAL_FIXTURES = ROOT / "tests" / "fixtures" / "review-check"
 # The jobs that can get a credential on main at 7639d04, each with what it holds and its environment, read 2026-11-26,
 # and the jobs of review-probe.lock.yml: the six that gh-aw v1.4.8 generates declare review-runs, and key-read alone
