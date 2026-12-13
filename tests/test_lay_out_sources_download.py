@@ -10,7 +10,8 @@ other statuses that can pass, a connection reset, a body cut short, a host that 
 before TLS starts, a 404, a timeout, a certificate the build does not trust, bytes that are not the pinned ones, or a
 redirect, to https on another host name or to plain http. lay-out-sources sleeps between tries; the tests record each
 sleep instead of taking it, so they wait for nothing and check every wait.
-They need the cryptography package (the tests workflow installs it), and fail without it rather than skip.
+They need the cryptography package (uv run installs it; on CI the runner image has it), and fail without it rather than
+skip.
 """
 import collections
 import datetime
