@@ -41,7 +41,7 @@ A new toolchain image changes the bytes of each binary that it builds, and a pro
 * `uv run oss-verify check --lock` builds with the toolchain that the lock names. For a manifest, this is `builder.toolchain`. For a `harness.yaml` of oss-fuzz-theorems, it is the `build.builder` field of the `project.yaml` two directories above.
 * If you give more than one lock, the locks must name the same toolchain.
 * Without a lock, `oss-verify check` builds with the newest toolchain for the project's language: the last row that lists it. `--toolchain <image>` overrides the lock and the newest toolchain.
-* With no `--lock` and no `--toolchain`, `oss-verify check` builds a C, C++, Rust or Python project with frame pointers. The newest row for each of these languages is a frame-pointer row ([Frame pointers](#frame-pointers)).
+* With no `--lock` and no `--toolchain`, `oss-verify check` builds a C, C++, Rust or Python project with frame pointers. The newest row for each of these languages is a frame-pointer row ([Frame pointers](#frame-pointers)). A project with `programs` builds on that row too, but the builder adds no frame-pointer flag to its build ([The environment of a program's build](#the-environment-of-a-programs-build)).
 * The lock of a project pins its vintage. A project with published proofs stays on the toolchain that its lock names, so its binaries keep their bytes. A project with no lock, for example a seeded project in `seeds/`, uses the newest toolchain.
 
 We check builds ported from oss-fuzz-theorems against the release's binaries, on the release's toolchain. Their `harness.yaml` locks name it.
@@ -686,11 +686,13 @@ In the container, the image's own variables cannot be told from those that the b
 3. It writes the list to `program-env` in its work directory, each entry ended by a NUL byte. It mounts this file read-only in the container of the build, and names it in `OV_PROGRAM_ENV`.
 4. The builder's script [compile-program](../infra/base-builder/compile-program) runs in the container, in place of `compile`. It runs `build.sh` with `env -i`, with the list and with `SRC`, `WORK`, `OUT` and `HOME=/tmp`. It sets up no fuzz build, so nothing that `compile` sets gets to `build.sh`. It is a script of its own, and not a part of `compile`, because the key of [the prebuilt CPython runtime](#the-prebuilt-cpython-runtime) holds the SHA-256 of `compile` and not that of `compile-program`, so a change to the build of a program changes the key of no Python build.
 
-For the newest C and C++ toolchain on 2026-11-27, the row `oss-fuzz-theorems-2026.10` of [infra/toolchains.tsv](../infra/toolchains.tsv), `build.sh` gets these variables:
+For the newest C and C++ toolchain on 2026-12-13, the row `oss-fuzz-theorems-2026.10-frame-pointers` of [infra/toolchains.tsv](../infra/toolchains.tsv), `build.sh` gets these variables:
 
-* from the toolchain image: `PATH`, `MUSL_SYSROOT`, `ASAN_RESOURCE_DIR`, `PKG_CONFIG_LIBDIR`, an empty `PKG_CONFIG_PATH`, `OFT_DEP_CC`, `OFT_DEP_CFLAGS` and `OFT_DEP_CXX`;
+* from the toolchain image: `PATH`, `MUSL_SYSROOT`, `ASAN_RESOURCE_DIR`, `PKG_CONFIG_LIBDIR`, an empty `PKG_CONFIG_PATH`, `OFT_DEP_CC`, `OFT_DEP_CFLAGS`, `OFT_DEP_CXX` and `OFT_FRAME_POINTERS=1`;
 * from `compile-program`: `SRC`, `WORK` and `OUT`, which are `/src`, `/work` and `/out` as in each build, and `HOME=/tmp`;
 * from bash itself: `PWD`, `SHLVL` and `_`, and `OLDPWD` after a `cd`.
+
+`compile-program` adds no frame-pointer flag, so a program has frame pointers only when its own build asks for them.
 
 `build.sh` gets no other variable:
 
