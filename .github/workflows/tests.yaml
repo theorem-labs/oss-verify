@@ -421,9 +421,10 @@ jobs:
           - 5000:5000
     env:
       PYTHONPATH: ${{ github.workspace }}/src
-      # The Docker tests take each stable fixture's builder and project image from the public store when it holds a
-      # verified preparation of the same inputs (src/oss_verify/prepared.py), with no credential; else they build it.
-      OSS_VERIFY_PREPARED_STORE: us-west1-docker.pkg.dev/theorem-app-ossv-prepared/prepared
+      # 1 turns the public prepared-image store on: the Docker tests take each stable fixture's builder and project
+      # image from it when it holds a verified preparation of the same inputs (src/oss_verify/prepared.py), with no
+      # credential; else they build it.
+      OSS_VERIFY_PREPARED_STORE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)
         with:

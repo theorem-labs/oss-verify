@@ -14,8 +14,7 @@ on:
   push:
     branches: [main]
 
-permissions:
-  contents: read
+permissions: {}
 cache-mode: none
 
 concurrency:
@@ -31,7 +30,9 @@ jobs:
   prepare:
     if: github.repository_id == 1429568498
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    # An empty store has the whole inventory to prepare: on a GitHub-hosted ubuntu-24.04 runner its 14 images took
+    # 655 s, and their layouts held 45 MB. Later runs prepare only what the store lacks.
+    timeout-minutes: 45
     permissions:
       contents: read
     services:
@@ -44,7 +45,7 @@ jobs:
     env:
       PYTHONPATH: ${{ github.workspace }}/src
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -61,7 +62,7 @@ jobs:
       - name: Prepare the images that the store does not hold
         run: python3 -P -m oss_verify.prepared produce --registry localhost:5000 --out "$RUNNER_TEMP/prepared"
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (sha-pinned)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: prepared-images
           path: |

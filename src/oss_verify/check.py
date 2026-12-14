@@ -46,8 +46,9 @@ It runs these steps:
     3. Resolve repo#ref to a full commit id (git ls-remote), unless the ref is one. With --lock, the lock's commit.
     4. Prepare the builder image (infra/base-builder, FROM a toolchain image: the lock's, with --lock; else the newest
        for the project's language in infra/toolchains.tsv, docs/build-contract.md, "Toolchains"). With
-       OSS_VERIFY_PREPARED_STORE set, pull the store's image for the same inputs instead, by digest, once GitHub's
-       verifier and the record's inputs accept it (docs/build-contract.md, "Prepared images"); else build it here.
+       OSS_VERIFY_PREPARED_STORE=1, which turns the prepared-image store on, pull the store's image for the same
+       inputs instead, by digest, once GitHub's verifier and the record's inputs accept it (docs/build-contract.md,
+       "Prepared images"); else build it here.
     5. Prepare the project image the same way: from the store when it holds a verified preparation of the same inputs,
        else build the project's Dockerfile on the builder with --build-arg COMMIT=<commit> (and REPO, BASE_BUILDER).
        The network is available. The build context is projects/<name>/, or your repository at that commit if
@@ -204,12 +205,13 @@ def ubsan_settings(job, toolchain):
     return (list(checks), sorted(set(validate.TRAP_EXCEPTIONS) - set(checks)), c_left_out)
 
 
-def prepare(job, commit, work, toolchain, home, token=None):
+def prepare(job, commit, work, toolchain, token=None):
     """Prepare one project image, from the prepared-image store when it holds a trusted preparation of the same inputs
-    (src/oss_verify/prepared.py). Record its tag before building so failed builds remain eligible for cleanup."""
+    (src/oss_verify/prepared.py). Record its tag in the work directory before building so failed builds remain
+    eligible for cleanup."""
     builder = check_build.builder_tag(toolchain)
-    tag = check_build.project_tag(job, commit, builder, home)
-    check_build.record_image(home / check_build.IMAGES, tag)
+    tag = check_build.project_tag(job, commit, builder, work)
+    check_build.record_image(work / check_build.IMAGES, tag)
     prepared.prepare(job, commit, work, toolchain, tag, token=token)
     return builder, tag
 
@@ -412,7 +414,7 @@ def main(argv=None):
             commit = check_build.resolve(job.repo, job.ref, token)
             say(f"{job.ref or 'the default branch'} is {commit}")
         say(f"toolchain: {toolchain} ({why})")
-        builder, tag = prepare(job, commit, work, toolchain, work, token=token)
+        builder, tag = prepare(job, commit, work, toolchain, token=token)
         targets, entries = compile_all(
             job, tag, work, toolchain, work, record=bool(options.checks), layout=with_layout,
             base_layout=options.base_layout)

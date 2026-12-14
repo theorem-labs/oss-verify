@@ -18,6 +18,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,8 +29,8 @@ import uuid
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BUILDER_DIR = ROOT / "infra" / "base-builder"
 # Python's bytecode caches. An import writes one beside a module of a build context, so the hashes of a context leave
-# out each entry of this name (tree_hash, prepared.context_hash), and docker build gets a copy without them
-# (sent_context): a cache in the image would be code that no hash holds.
+# out each entry of this name (tree_hash), and docker build gets a copy without them (sent_context): a cache in the
+# image would be code that no hash holds.
 BYTECODE_CACHE = "__pycache__"
 CACHE = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or "~/.cache").expanduser() / "oss-verify-check"
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -449,8 +450,10 @@ def in_checkout(checkout, path):
 
 
 def tree_hash(directory):
-    """A hash of every file under `directory` (less Python's bytecode caches): its relative path, its mode and its
-    bytes. A symbolic link counts as the text of the link, not what it points to, as `docker build` sends it. Each
+    """A hash of what docker build gets of `directory` (sent_context): each entry's path, kind and permission bits, a
+    file's bytes and a link's text, ignore files included. A symbolic link counts as the text of the link, not what it
+    points to. Modification times are left out: a checkout sets each to the time of that checkout, so they would give
+    every runner a hash of its own. So are the entries named BYTECODE_CACHE, which docker build does not get. Each
     field goes in with its length in front, so no two trees give one stream (a file whose bytes look like the next
     file's path cannot pass for two files), and a file's bytes go in by their own SHA-256, read in chunks."""
     digest = hashlib.sha256()
@@ -458,28 +461,34 @@ def tree_hash(directory):
     def field(data):
         digest.update(len(data).to_bytes(8, "big") + data)
 
-    for path in sorted(directory.rglob("*")):
-        relative = path.relative_to(directory)
-        if BYTECODE_CACHE in relative.parts:
-            continue
-        if path.is_symlink():
-            for data in (b"link", os.fsencode(relative), os.fsencode(os.readlink(path))):
-                field(data)
-        elif path.is_file():
+    entries = []
+    for top, names, files in os.walk(directory, followlinks=False):
+        names[:] = sorted(name for name in names if name != BYTECODE_CACHE)
+        entries += [pathlib.Path(top, name) for name in names + files if name != BYTECODE_CACHE]
+    for path in sorted(entries):
+        mode = path.lstat().st_mode
+        fields = [os.fsencode(path.relative_to(directory)), f"{stat.S_IMODE(mode):o}".encode()]
+        if stat.S_ISLNK(mode):
+            fields = [b"link", *fields, os.fsencode(os.readlink(path))]
+        elif stat.S_ISDIR(mode):
+            fields = [b"directory", *fields]
+        elif stat.S_ISREG(mode):
             content = hashlib.sha256()
             with open(path, "rb") as handle:
                 while chunk := handle.read(1 << 20):
                     content.update(chunk)
-            for data in (b"file", os.fsencode(relative), f"{path.stat().st_mode & 0o111:o}".encode(),
-                         content.digest()):
-                field(data)
+            fields = [b"file", *fields, content.digest()]
+        else:
+            fields = [b"other", *fields]
+        for data in fields:
+            field(data)
     return digest.hexdigest()
 
 
 @contextlib.contextmanager
 def sent_context(directory, work):
     """A copy of the build context `directory` for docker build, without its BYTECODE_CACHE entries. The copy keeps
-    what prepared.context_hash hashes of the rest: each entry's path, kind and permission bits, a file's bytes, a
+    what tree_hash hashes of the rest: each entry's path, kind and permission bits, a file's bytes, a
     symbolic link as a link, and the ignore files. It is made in the run's directory `work`, whose files the run's
     docker commands already read, and not in the system's temporary directory: a Docker client with a private /tmp,
     as Docker's snap package has, cannot read a path there."""

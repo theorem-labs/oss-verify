@@ -23,9 +23,8 @@ from oss_verify import check_links
 from oss_verify import manifest
 from oss_verify import prepared
 from test_builder import (ONE_TARGET, RUN, at_once, check_twice, compile_builds, docker_ready, example_copy,
-                          remove_images)
+                          inventory_job, remove_images)
 
-FIXTURE = pathlib.Path(__file__).resolve().parent / "fixtures" / "example"
 TAG = f"oss-verify-test/example-records:{RUN}"
 QEMU = shutil.which("qemu-riscv64-static")
 BUILDS = ["plain", "ubsan", "asan"]
@@ -40,9 +39,8 @@ class TestRecords:
         cls.work = tmp_path_factory.mktemp("ov-test-records")
         # A finalizer runs when this fixture fails too, so a compile failure removes this process's image as well.
         request.addfinalizer(lambda: subprocess.run(["docker", "image", "rm", TAG], capture_output=True))
-        job = check_build.Job(name="example", directory=FIXTURE, repo="https://example.invalid/example", ref="",
-                              dockerfile="", builds=BUILDS, fuzz_targets=None)
-        prepared.prepare(job, "0" * 40, cls.work, check_build.newest_toolchain(), TAG)
+        job, commit = inventory_job("example", check_build.newest_toolchain(), builds=BUILDS)
+        prepared.prepare(job, commit, cls.work, check_build.newest_toolchain(), TAG)
         labels = check_build.work_label(cls.work)
         # The six compiles at once: the recorded and the unrecorded builds read nothing of each other.
         at_once(lambda kind: compile_builds(TAG, {build: cls.work / kind / build for build in BUILDS}, labels,

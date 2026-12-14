@@ -16,7 +16,6 @@ compilation, and nothing here writes to the store.
     python3 -P -m oss_verify.prepared produce --store STORE --registry localhost:5000 --out DIR
 """
 import argparse
-import dataclasses
 import gzip
 import hashlib
 import http.client
@@ -26,7 +25,6 @@ import json
 import os
 import pathlib
 import re
-import stat
 import subprocess
 import sys
 import tarfile
@@ -40,7 +38,8 @@ from . import check_build
 from .check_build import Failed, Job, say, step
 
 VERSION = 1
-# The consumer's choice of store: unset, a run reads no store and prepares every image itself.
+# The consumer's switch for the store: 1 reads STORE; unset or empty, a run reads no store and prepares every image
+# itself (chosen_store).
 STORE_ENV = "OSS_VERIFY_PREPARED_STORE"
 STORE = "us-west1-docker.pkg.dev/theorem-app-ossv-prepared/prepared"
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -49,6 +48,7 @@ FULL_COMMIT = check_build.FULL_COMMIT
 RECORD, BUNDLE = "preparation.json", "preparation.sigstore.json"
 SMALL = 1 << 20  # the most bytes of a manifest, a record or a bundle that a consumer reads
 TIMEOUT = 60  # the seconds that a consumer waits for each answer of the store
+PULL_SECONDS = 600  # the longest that a consumer waits for its pull of a prepared image before it prepares it itself
 MANIFEST_TYPES = ("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json")
 GZIP_LAYERS = ("application/vnd.oci.image.layer.v1.tar+gzip", "application/vnd.docker.image.rootfs.diff.tar.gzip")
 INVENTORY = check_build.ROOT / "infra" / "prepared-images.tsv"
@@ -62,63 +62,25 @@ class Missing(Rejected):
     """The store holds no record for an identity."""
 
 
-@dataclasses.dataclass(frozen=True)
-class Signer:
-    """Whose attestation a record needs: GitHub's verifier matches the repository by its name, so its immutable ids
-    are checked in the verified certificate too."""
-    repository: str
-    repository_id: str
-    owner_id: str
-    workflow: str
-    trigger: str
-
-
-PUBLISHER = Signer(
-    repository="theorem-labs/oss-verify", repository_id="1429568498", owner_id="212152656",
-    workflow="https://github.com/theorem-labs/oss-verify/.github/workflows/prepared-images-publish.yaml@refs/heads/main",
-    trigger="workflow_run")
+# The publisher whose attestation a record needs. GitHub's verifier matches the repository by its name, so its
+# immutable ids are checked in the verified certificate too.
+PUBLISHER_REPOSITORY, PUBLISHER_REPOSITORY_ID, PUBLISHER_OWNER_ID = "theorem-labs/oss-verify", "1429568498", "212152656"
+PUBLISHER_WORKFLOW = \
+    "https://github.com/theorem-labs/oss-verify/.github/workflows/prepared-images-publish.yaml@refs/heads/main"
+PUBLISHER_TRIGGER = "workflow_run"
 
 
 def context_hash(directory):
-    """What `docker build` gets of `directory` (check_build.sent_context): each entry's path, kind and permission bits,
-    a file's bytes and a link's text, ignore files included. Modification times are left out: a checkout sets each to
-    the time of that checkout, so they would give every runner its own identity. So are the entries named
-    check_build.BYTECODE_CACHE, which docker build does not get: Python writes them beside a module that a test or a
-    tool imports, so a checkout that ran one would get an identity of its own."""
-    directory = pathlib.Path(directory)
-    digest = hashlib.sha256()
-
-    def field(data):
-        digest.update(len(data).to_bytes(8, "big") + data)
-
-    entries = []
-    for top, names, files in os.walk(directory, followlinks=False):
-        names[:] = sorted(name for name in names if name != check_build.BYTECODE_CACHE)
-        entries += [pathlib.Path(top, name) for name in names + files if name != check_build.BYTECODE_CACHE]
-    for path in sorted(entries):
-        mode = path.lstat().st_mode
-        fields = [os.fsencode(path.relative_to(directory)), f"{stat.S_IMODE(mode):o}".encode()]
-        if stat.S_ISLNK(mode):
-            fields = [b"link", *fields, os.fsencode(os.readlink(path))]
-        elif stat.S_ISDIR(mode):
-            fields = [b"directory", *fields]
-        elif stat.S_ISREG(mode):
-            content = hashlib.sha256()
-            with open(path, "rb") as handle:
-                while chunk := handle.read(1 << 20):
-                    content.update(chunk)
-            fields = [b"file", *fields, content.digest()]
-        else:
-            fields = [b"other", *fields]
-        for data in fields:
-            field(data)
-    return "sha256:" + digest.hexdigest()
+    """The identity of the build context `directory`: check_build.tree_hash, which hashes what docker build gets."""
+    return "sha256:" + check_build.tree_hash(pathlib.Path(directory))
 
 
 def recipe():
-    """The source of the steps that build both images: a change to how an image is built changes its identity."""
+    """The source of the steps that make or rewrite a published image: a change to how an image is made changes its
+    identity. The producer's export rebases each image before the publisher pushes it."""
     steps = (check_build.builder_tag, check_build.build_builder, check_build.build_environment,
-             check_build.build_project, check_build.sent_context, check_build.clone, check_build.in_checkout)
+             check_build.build_project, check_build.sent_context, check_build.tree_hash, check_build.clone,
+             check_build.in_checkout, export)
     return "sha256:" + hashlib.sha256("\0".join(inspect.getsource(function) for function in steps).encode()).hexdigest()
 
 
@@ -147,7 +109,7 @@ def canonical(inputs):
 
 
 def key(inputs):
-    """The key of an identity: the SHA-256 of its canonical JSON, as the publisher also computes it."""
+    """The key of an identity: the SHA-256 of its canonical JSON."""
     return None if inputs is None else "sha256:" + hashlib.sha256(canonical(inputs)).hexdigest()
 
 
@@ -233,11 +195,11 @@ def read_record(store, identity):
     return files[RECORD], files[BUNDLE]
 
 
-def verify(record, bundle, signer):
-    """Check that `bundle` attests the file `record` from `signer`'s workflow on main, run on a GitHub-hosted runner.
-    Raise Rejected otherwise."""
-    command = ["gh", "attestation", "verify", str(record), "--bundle", str(bundle), "--repo", signer.repository,
-               "--cert-identity", signer.workflow, "--source-ref", "refs/heads/main", "--deny-self-hosted-runners",
+def verify(record, bundle):
+    """Check that `bundle` attests the file `record` from the publisher's workflow on main, run on a GitHub-hosted
+    runner. Raise Rejected otherwise."""
+    command = ["gh", "attestation", "verify", str(record), "--bundle", str(bundle), "--repo", PUBLISHER_REPOSITORY,
+               "--cert-identity", PUBLISHER_WORKFLOW, "--source-ref", "refs/heads/main", "--deny-self-hosted-runners",
                "--format", "json"]
     try:
         done = subprocess.run(command, capture_output=True, text=True, timeout=180, check=False)
@@ -248,16 +210,17 @@ def verify(record, bundle, signer):
     try:
         results = json.loads(done.stdout)
         certificates = [result["verificationResult"]["signature"]["certificate"] for result in results]
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, RecursionError):
         raise Rejected("gh attestation verify gave no certificate") from None
-    expected = {"sourceRepositoryIdentifier": signer.repository_id, "sourceRepositoryOwnerIdentifier": signer.owner_id,
-                "buildTrigger": signer.trigger, "runnerEnvironment": "github-hosted"}
-    if not certificates or any(str(certificate.get(name)) != value for certificate in certificates
-                               for name, value in expected.items()):
+    expected = {"sourceRepositoryIdentifier": PUBLISHER_REPOSITORY_ID,
+                "sourceRepositoryOwnerIdentifier": PUBLISHER_OWNER_ID, "buildTrigger": PUBLISHER_TRIGGER,
+                "runnerEnvironment": "github-hosted"}
+    if not certificates or any(not isinstance(certificate, dict) or str(certificate.get(name)) != value
+                               for certificate in certificates for name, value in expected.items()):
         raise Rejected("the attestation's certificate is not the publisher's")
 
 
-def accepted_image(record, identity, store, signer):
+def accepted_image(record, identity, store):
     """The image digest reference that a verified record gives `identity`, or Rejected."""
     try:
         data = json.loads(record)
@@ -270,58 +233,65 @@ def accepted_image(record, identity, store, signer):
         raise Rejected("the record is for other inputs")
     if not isinstance(image, str) or not re.fullmatch(re.escape(f"{store}/images@") + DIGEST.pattern, image):
         raise Rejected(f"the record's image {image!r} is not a digest in {store}/images")
-    if not isinstance(source, dict) or str(source.get("repository_id")) != signer.repository_id:
+    if not isinstance(source, dict) or str(source.get("repository_id")) != PUBLISHER_REPOSITORY_ID:
         raise Rejected("the record names no preparation of the publisher's repository")
     return image
 
 
-def lookup(identity, store, scratch, signer=PUBLISHER):
+def lookup(identity, store, scratch):
     """The verified image that the store holds for `identity`. Raise Missing or Rejected."""
-    if identity is None:
-        raise Missing("the inputs are not eligible")
     record, bundle = read_record(store, identity)
     paths = pathlib.Path(scratch) / RECORD, pathlib.Path(scratch) / BUNDLE
     paths[0].write_bytes(record)
     paths[1].write_bytes(bundle)
-    verify(*paths, signer)
-    return accepted_image(record, identity, store, signer)
+    verify(*paths)
+    return accepted_image(record, identity, store)
 
 
-def resolve(identity, tag, store, work, signer=PUBLISHER):
+def resolve(identity, tag, store, work):
     """Pull the store's verified image for `identity` and tag it `tag`. Return False, having changed nothing, when
-    the store holds none for it or this run does not accept the one it holds."""
-    if not store or identity is None:
+    there is no identity, the store holds no image for it, or this run does not accept the one it holds."""
+    if identity is None:
         return False
     try:
         with tempfile.TemporaryDirectory(dir=work) as scratch:
-            image = lookup(identity, store, scratch, signer)
+            image = lookup(identity, store, scratch)
     except Missing:
         say(f"no prepared {identity['kind']} image for {key(identity)}: preparing it here")
         return False
-    except (Rejected, OSError, ValueError, RecursionError, tarfile.TarError, urllib.error.URLError,
-            http.client.HTTPException) as error:
+    except (Rejected, OSError) as error:
         say(f"the prepared {identity['kind']} image for {key(identity)} is not used ({error}): preparing it here")
         return False
     step(f"pull the prepared {identity['kind']} image {image}")
     # The toolchain comes from its own registry first, so that the store sends only the layers above the toolchain's.
-    pulled = all(check_build.run("docker", "pull", reference) == 0 for reference in (identity["toolchain"], image))
+    # A pull of the store's image that hangs falls back too, as a refused one does.
+    pulled = check_build.run("docker", "pull", identity["toolchain"]) == 0 and \
+        check_build.run("timeout", str(PULL_SECONDS), "docker", "pull", image) == 0
     if not pulled or check_build.run("docker", "tag", image, tag) != 0:
         say(f"the prepared image {image} could not be pulled: preparing it here")
         return False
     return True
 
 
+def chosen_store():
+    """The store that this run reads: STORE when STORE_ENV is 1, none when it is unset or empty."""
+    value = os.environ.get(STORE_ENV, "")
+    if value not in ("", "1"):
+        raise Failed(f"{STORE_ENV} is {value!r}: set it to 1 to read the prepared-image store, or leave it unset")
+    return STORE if value == "1" else ""
+
+
 def prepare(job, commit, work, toolchain, tag, token=None, store=None):
-    """The builder image and `job`'s project image `tag` at `commit`, each from the store when it holds a trusted
-    preparation of the same inputs, else built here. Return the builder's tag."""
-    store = os.environ.get(STORE_ENV, "") if store is None else store
+    """The builder image and `job`'s project image `tag` at `commit`, each from `store` (chosen_store() when None)
+    when it holds a trusted preparation of the same inputs, else built here. Return the builder's tag."""
+    store = chosen_store() if store is None else store
     platform = docker_platform() if store else ""
     builder = check_build.builder_tag(toolchain)
     builder_identity = builder_inputs(toolchain, platform) if store else None
     if not resolve(builder_identity, builder, store, work):
         check_build.build_builder(toolchain, work=work)
     project_identity = project_inputs(job, commit=commit, toolchain=toolchain, builder=key(builder_identity),
-                                      platform=platform) if builder_identity else None
+                                      platform=platform)
     if not resolve(project_identity, tag, store, work):
         check_build.build_project(job, commit, builder, tag, work, token=token)
     return builder
@@ -352,21 +322,12 @@ def manifest_of(reference):
     return json.loads(check_build.output("crane", "manifest", reference))
 
 
-def base_layers_kept(image_manifest, base_manifest):
-    """Whether the image starts with every layer of the base, by digest and size: then a runner that pulled the base
-    from its own registry downloads only the image's other layers."""
-    layers, base = image_manifest.get("layers") or [], base_manifest.get("layers") or []
-    return 0 < len(base) < len(layers) and all(
-        (layer.get("digest"), layer.get("size")) == (old.get("digest"), old.get("size"))
-        and layer.get("mediaType") in GZIP_LAYERS and old.get("mediaType") in GZIP_LAYERS
-        for layer, old in zip(layers, base))
-
-
 def export(tag, toolchain, name, registry, layout):
     """Write the local image `tag` to the OCI layout `layout`, as the image whose first layers are the toolchain's own
-    blobs from its registry, and drop those blobs from the layout: the publisher copies them from that registry. Return
-    the image's manifest digest. The local registry `registry` holds docker's own push of the toolchain, whose layers
-    are recompressed, as the old base, and crane's copy of the toolchain's blobs, byte for byte, as the new one."""
+    blobs from its registry, and drop those blobs from the layout: the publisher copies them from that registry, and
+    refuses an image that does not start with them. Return the image's manifest digest. The local registry `registry`
+    holds docker's own push of the toolchain, whose layers are recompressed, as the old base, and crane's copy of the
+    toolchain's blobs, byte for byte, as the new one."""
     toolchain_hex = PINNED.fullmatch(toolchain)[1].removeprefix("sha256:")
     # The toolchain's copy has the name the publisher gives it in a store (base-<digest>), so a store on this same
     # registry, as in tests/test_prepared_docker.py, holds its blobs already and copies nothing from its registry again.
@@ -379,9 +340,7 @@ def export(tag, toolchain, name, registry, layout):
         raise Failed(f"crane copy {toolchain} failed")
     rebased = check_build.output("crane", "rebase", local, "--old_base", pushed, "--new_base", copied,
                                  "--tag", f"{registry}/prepared/image:{name}").strip()
-    image, toolchain_manifest = manifest_of(rebased), manifest_of(toolchain)
-    if not base_layers_kept(image, toolchain_manifest):
-        raise Failed(f"{rebased} does not start with the layers of {toolchain}")
+    toolchain_manifest = manifest_of(toolchain)
     if check_build.run("crane", "pull", "--format", "oci", rebased, str(layout)) != 0:
         raise Failed(f"crane pull {rebased} failed")
     for layer in toolchain_manifest["layers"]:
@@ -402,11 +361,12 @@ def produce(store, registry, out, entries):
                                           platform=platform)
         if project_identity is None:
             raise Failed(f"{job.name} is not eligible for the public store: a pinned toolchain and commit, public")
-        wanted = []
+        wanted, held = [], {}
         for identity in (builder_identity, project_identity):
             try:
                 with tempfile.TemporaryDirectory(dir=work) as scratch:
-                    say(f"{identity['kind']} {key(identity)}: held as {lookup(identity, store, scratch)}")
+                    held[identity["kind"]] = lookup(identity, store, scratch)
+                say(f"{identity['kind']} {key(identity)}: held as {held[identity['kind']]}")
             except Rejected as why:
                 if key(identity) not in made:
                     say(f"{identity['kind']} {key(identity)}: prepare ({why})")
@@ -415,7 +375,14 @@ def produce(store, registry, out, entries):
             continue
         if check_build.run("docker", "pull", toolchain) != 0:
             raise Failed(f"docker pull {toolchain} failed")
-        builder = check_build.build_builder(toolchain, work=work)
+        builder = check_build.builder_tag(toolchain)
+        if "builder" in held:
+            # The project image then holds the published builder's own layers, which a consumer pulls once for both.
+            if check_build.run("docker", "pull", held["builder"]) != 0 \
+                    or check_build.run("docker", "tag", held["builder"], builder) != 0:
+                raise Failed(f"docker pull {held['builder']} failed")
+        else:
+            check_build.build_builder(toolchain, work=work)
         tags = {"builder": builder}
         if project_identity in wanted:
             tags["project"] = f"oss-verify-prepared/{job.name}:{key(project_identity)[7:19]}"

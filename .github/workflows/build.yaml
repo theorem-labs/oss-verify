@@ -295,9 +295,10 @@ jobs:
         env:
           NAME: ${{ steps.project.outputs.name }}
           SHA: ${{ steps.project.outputs.sha }}
-          # The builder, and the project image when the store holds a verified preparation of the same inputs, come
-          # from the public store, read with no credential (src/oss_verify/prepared.py); this job writes nothing there.
-          OSS_VERIFY_PREPARED_STORE: us-west1-docker.pkg.dev/theorem-app-ossv-prepared/prepared
+          # 1 turns the public prepared-image store on: the builder, and the project image when the store holds a
+          # verified preparation of the same inputs, come from there, read with no credential
+          # (src/oss_verify/prepared.py); this job writes nothing there.
+          OSS_VERIFY_PREPARED_STORE: "1"
         run: |
           # Until the token is printed again, the runner reads none of the build's output as a workflow command.
           resume="$(openssl rand -hex 16)"

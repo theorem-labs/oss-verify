@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """What .github/scripts/prepared-images-publish fetch takes as the producer's handoff, with a stand-in gh: the one
 artifact prepared-images of the producer's run, commit and repository, unexpired, with the digest GitHub recorded. What
-stage accepts from that handoff, with a stand-in crane: the key that src/oss_verify/prepared.py computes, the layout's
-digest, and the toolchain's blobs at the start of the image. tests/test_prepared_docker.py runs stage on a real
-registry. Which commit .github/scripts/on-main, the publishers' first check, takes as one of main, with a stand-in gh.
+stage accepts from that handoff, with a stand-in crane: the layout's digest and the toolchain's blobs at the start of
+the image; what it does with a tag that a stopped run left, and with a registry read that fails. tests/test_prepared_docker.py
+runs stage on a real registry. Which commit .github/scripts/on-main, the publishers' first check, takes as one of main, with a stand-in gh.
 uv run pytest tests/test_prepared_publish.py"""
 import hashlib
 import json
@@ -27,16 +27,22 @@ GZIP = "application/vnd.oci.image.layer.v1.tar+gzip"
 BASE = [{"mediaType": GZIP, "digest": "sha256:" + "a" * 64, "size": 1000},
         {"mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip", "digest": "sha256:" + "b" * 64, "size": 2000}]
 NEW = {"mediaType": GZIP, "digest": "sha256:" + "c" * 64, "size": 30}
-# crane, as the script calls it: manifest and digest of a reference read from $FAKE_CRANE/<reference with / and : as _>,
-# and each call written to $FAKE_CRANE/calls. push prints the layout's one digest, as crane does.
+# crane, as the script calls it: manifest and digest of a reference read from $FAKE_CRANE/<reference with / : @ as _>,
+# failing as a registry answers a missing manifest (MANIFEST_UNKNOWN), or, where <that name>.unreadable exists, as one
+# that does not answer; each call written to $FAKE_CRANE/calls. push prints the reference by the layout's one digest,
+# as crane does, whether it pushed to a tag or to that digest.
 CRANE = r"""#!/usr/bin/env bash
 echo "$*" >> "$FAKE_CRANE/calls"
 file="$FAKE_CRANE/$(printf '%s' "$2" | tr '/:@' '___')"
+read() {
+  if [ -f "$file.unreadable" ]; then echo "Error: GET https://$2: TOOMANYREQUESTS: too many requests" >&2; exit 1; fi
+  if [ -f "$1" ]; then cat "$1"; else echo "Error: fetching manifest $2: MANIFEST_UNKNOWN: manifest unknown" >&2; exit 1; fi
+}
 case $1 in
-  manifest) [ -f "$file" ] && cat "$file" ;;
-  digest) [ -f "$file.digest" ] && cat "$file.digest" ;;
+  manifest) read "$file" "$2" ;;
+  digest) read "$file.digest" "$2" ;;
   copy) ;;
-  push) echo "$3@$(jq -r '.manifests[0].digest' "$2/index.json")" ;;
+  push) echo "${3%@*}@$(jq -r '.manifests[0].digest' "$2/index.json")" ;;
   *) exit 9 ;;
 esac
 """
@@ -53,7 +59,7 @@ def blob(directory, data):
 def handoff(tmp_path, monkeypatch):
     """(the handoff directory, its one entry, a function that runs stage) with the stand-in crane on PATH."""
     if shutil.which("jq") is None:
-        pytest.fail("jq is needed: the publisher runs it")
+        pytest.skip("jq is needed: the publisher runs it")
     fake = tmp_path / "crane"
     fake.mkdir()
     (fake / "crane").write_text(CRANE)
@@ -89,7 +95,7 @@ def test_a_valid_entry_is_pushed_by_digest_and_its_record_is_what_the_consumer_a
     assert f"copy {TOOLCHAIN} {STORE}/images:base-{'1' * 64}" in calls
     assert f"push {directory}/{entry['layout']} {STORE}/images:builder-{hex_}" in calls
     record = (records / hex_ / "preparation.json").read_bytes()
-    assert prepared.accepted_image(record, entry["inputs"], STORE, prepared.PUBLISHER) == \
+    assert prepared.accepted_image(record, entry["inputs"], STORE) == \
         f"{STORE}/images@{entry['digest']}"
     assert json.loads(record)["source"] == {"repository_id": "1429568498", "workflow":
                                             ".github/workflows/prepared-images.yaml", "commit": "f" * 40,
@@ -97,27 +103,25 @@ def test_a_valid_entry_is_pushed_by_digest_and_its_record_is_what_the_consumer_a
 
 
 @pytest.mark.parametrize("fault, said", [
-    ("inputs", "is not the key of its inputs"),
     ("digest", "the layout holds"),
     ("base", "does not start with the layers of"),
     ("index", "is no image with layers"),
-    ("moved", "holds sha256:"),
+    ("record-unread", "is not read: Error: GET"),
+    ("tag-unread", "is not read: Error: GET"),
 ])
 def test_a_handoff_that_breaks_a_rule_publishes_nothing(handoff, fault, said):
     directory, entry, stage, fake, records = handoff
     hex_ = entry["key"].removeprefix("sha256:")
     toolchain = fake / TOOLCHAIN.replace("/", "_").replace(":", "_").replace("@", "_")
-    if fault == "inputs":
-        entry = {**entry, "inputs": {**entry["inputs"], "platform": "linux/arm64"}}
-    elif fault == "digest":
+    if fault == "digest":
         entry = {**entry, "digest": "sha256:" + "9" * 64}
     elif fault == "base":
         toolchain.write_text(json.dumps({"layers": [{**BASE[0], "size": 999}, BASE[1]]}))
     elif fault == "index":
         toolchain.write_text(json.dumps({"manifests": [{"digest": "sha256:" + "8" * 64}]}))
     else:
-        name = f"{STORE}/images:builder-{hex_}".replace("/", "_").replace(":", "_")
-        (fake / f"{name}.digest").write_text("sha256:" + "7" * 64)
+        reference = f"{STORE}/records:{hex_}" if fault == "record-unread" else f"{STORE}/images:builder-{hex_}"
+        (fake / (reference.replace("/", "_").replace(":", "_") + ".unreadable")).touch()
     done, calls = stage(entry)
     assert done.returncode == 1
     assert said in done.stderr
@@ -125,10 +129,25 @@ def test_a_handoff_that_breaks_a_rule_publishes_nothing(handoff, fault, said):
     assert not (records / hex_).exists()
 
 
+def test_a_tag_that_a_stopped_run_left_stays_and_the_entry_is_published_by_its_digest(handoff):
+    # A run that stopped between stage and records left images:<kind>-<key> at another digest and no record.
+    directory, entry, stage, fake, records = handoff
+    hex_ = entry["key"].removeprefix("sha256:")
+    tag = f"{STORE}/images:builder-{hex_}"
+    (fake / (tag.replace("/", "_").replace(":", "_") + ".digest")).write_text("sha256:" + "7" * 64)
+    done, calls = stage(entry)
+    assert done.returncode == 0, done.stderr
+    assert f"push {directory}/{entry['layout']} {STORE}/images@{entry['digest']}" in calls
+    assert not any(call.startswith(f"push {directory}/{entry['layout']} {tag}") for call in calls)
+    assert "a stopped run left" in done.stdout
+    record = (records / hex_ / "preparation.json").read_bytes()
+    assert prepared.accepted_image(record, entry["inputs"], STORE) == f"{STORE}/images@{entry['digest']}"
+
+
 def test_an_entry_whose_record_the_store_holds_is_left_as_it_is(handoff):
     _, entry, stage, fake, records = handoff
     hex_ = entry["key"].removeprefix("sha256:")
-    (fake / f"{STORE}/records:{hex_}".replace("/", "_").replace(":", "_")).write_text("{}")
+    (fake / (f"{STORE}/records:{hex_}".replace("/", "_").replace(":", "_") + ".digest")).write_text("sha256:" + "6" * 64)
     done, calls = stage(entry)
     assert done.returncode == 0, done.stderr
     assert "the store holds its record" in done.stdout
@@ -158,7 +177,7 @@ exit 9
 @pytest.fixture
 def artifact(tmp_path, monkeypatch):
     if shutil.which("jq") is None:
-        pytest.fail("jq is needed: the publisher runs it")
+        pytest.skip("jq is needed: the publisher runs it")
     fake = tmp_path / "gh"
     fake.mkdir()
     (fake / "gh").write_text(GH)
@@ -243,7 +262,7 @@ MAIN, HEAD = "d" * 40, "f" * 40
 @pytest.fixture
 def on_main(tmp_path):
     if shutil.which("jq") is None:
-        pytest.fail("jq is needed: gh's --jq runs it")
+        pytest.skip("jq is needed: gh's --jq runs it")
     fake = tmp_path / "gh"
     fake.mkdir()
     (fake / "gh").write_text(ON_MAIN_GH)
@@ -280,6 +299,15 @@ def test_on_main_refuses_a_commit_that_main_does_not_hold(on_main, environment, 
 def test_the_publisher_checks_the_commit_before_it_reads_the_producer_s_run():
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "prepared-images-publish.yaml").read_text())
     steps = workflow["jobs"]["publish"]["steps"]
-    assert ".github/scripts/on-main" in steps[0]["with"]["sparse-checkout"].split()
-    assert "ref" not in steps[0]["with"]
-    assert steps[1]["run"] == ".github/scripts/on-main"
+
+    def where(chosen):
+        return [index for index, step in enumerate(steps) if chosen(step)]
+
+    [checkout] = where(lambda step: str(step.get("uses", "")).startswith("actions/checkout@"))
+    [check] = where(lambda step: step.get("run", "").strip() == ".github/scripts/on-main")
+    # Every other action, and the script's fetch of the producer's artifact, comes after the check.
+    later = where(lambda step: "prepared-images-publish fetch" in step.get("run", "")
+                  or ("uses" in step and not step["uses"].startswith("actions/checkout@")))
+    assert later and checkout < check < min(later)
+    assert ".github/scripts/on-main" in steps[checkout]["with"]["sparse-checkout"].split()
+    assert "ref" not in steps[checkout]["with"]

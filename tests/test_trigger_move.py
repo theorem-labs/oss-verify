@@ -1033,8 +1033,9 @@ match args:
             if name != "main-commit":
                 self.assertIn("main-commit", [needs] if isinstance(needs, str) else needs, f"the needs of {name}")
         steps = jobs["main-commit"]["steps"]
-        self.assertNotIn("ref", steps[0]["with"], "main-commit's checkout")
-        self.assertEqual(steps[1]["run"], ".github/scripts/on-main", "main-commit's check")
+        checkouts = [step for step in steps if str(step.get("uses", "")).startswith("actions/checkout@")]
+        self.assertEqual([("ref" in step.get("with", {})) for step in checkouts], [False], "main-commit's checkout")
+        self.assertIn(".github/scripts/on-main", [step.get("run", "").strip() for step in steps], "main-commit's check")
 
     def test_each_job_waits_for_the_check_that_the_built_commit_is_on_main(self):
         self.main_commit_case()

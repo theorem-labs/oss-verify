@@ -24,6 +24,7 @@ classes, on the images that it makes; toolchain-images.yaml's job compare-digest
 its job make.
 """
 import contextlib
+import dataclasses
 import io
 import os
 import pathlib
@@ -130,6 +131,16 @@ for t in example_fuzzer example_fuzzer_cc example_fuzzer_af example_fuzzer_cc_af
   done
 done
 """
+
+
+def inventory_job(name, toolchain, **fields):
+    """(job, commit) of infra/prepared-images.tsv's row `name` on the toolchain image `toolchain`, with `fields` of the
+    job changed: a Docker test prepares its fixture with the inputs that the producer publishes, so the two cannot drift
+    apart, and a fixture with no row fails here."""
+    for job, commit, image in prepared.inventory():
+        if job.name == name and image == toolchain:
+            return dataclasses.replace(job, **fields), commit
+    raise AssertionError(f"infra/prepared-images.tsv has no row {name} on {toolchain}")
 
 
 def docker_ready(image=None):
@@ -254,9 +265,8 @@ class Builder(unittest.TestCase):
         cls.addClassCleanup(cls.scratch.cleanup)
         cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", TAG], capture_output=True)
         cls.work = pathlib.Path(cls.scratch.name)
-        cls.job = check_build.Job(name="example", directory=FIXTURE, repo="https://example.invalid/example", ref="",
-                                  dockerfile="", builds=BUILDS, fuzz_targets=None)
-        cls.builder = prepared.prepare(cls.job, "0" * 40, cls.work, check_build.newest_toolchain(), TAG)
+        cls.job, commit = inventory_job("example", check_build.newest_toolchain(), builds=BUILDS)
+        cls.builder = prepared.prepare(cls.job, commit, cls.work, check_build.newest_toolchain(), TAG)
         cls.raw = {build: cls.work / "raw" / build for build in BUILDS}
         compile_builds(TAG, cls.raw, check_build.work_label(cls.work))
         cls.found = {build: manifest.discover(directory) for build, directory in cls.raw.items()}
@@ -466,10 +476,9 @@ class UbsanChecks(unittest.TestCase):
         tag = f"oss-verify-test/example-ubsan:{RUN}"
         with tempfile.TemporaryDirectory(prefix="ov-test-ubsan.") as scratch:
             work = pathlib.Path(scratch)
-            job = check_build.Job(name="example", directory=FIXTURE, repo="https://example.invalid/example", ref="",
-                                  dockerfile="", builds=["ubsan"], fuzz_targets=None)
+            job, commit = inventory_job("example", check_build.newest_toolchain(), builds=["ubsan"])
             try:
-                prepared.prepare(job, "0" * 40, work, check_build.newest_toolchain(), tag)
+                prepared.prepare(job, commit, work, check_build.newest_toolchain(), tag)
                 raw = work / "raw"
                 # null only: the null load traps, and the signed overflow, which the fixed flags catch, does not.
                 # The C compiles also leave out function, as a c++ project's do.
@@ -494,8 +503,7 @@ class UbsanChecks(unittest.TestCase):
         tag = f"oss-verify-test/example-flex:{RUN}"
         with tempfile.TemporaryDirectory(prefix="ov-test-flex.") as scratch:
             work = pathlib.Path(scratch)
-            job = check_build.Job(name="example", directory=FIXTURE, repo="https://example.invalid/example", ref="",
-                                  dockerfile="", builds=["ubsan", "asan-ubsan"], fuzz_targets=None)
+            job, commit = inventory_job("example", check_build.newest_toolchain(), builds=["ubsan", "asan-ubsan"])
             inputs = work / "in"
             inputs.mkdir()
             for case in "flm":
@@ -516,7 +524,7 @@ class UbsanChecks(unittest.TestCase):
                 return dict(line.split() for line in done.stdout.splitlines())
 
             try:
-                prepared.prepare(job, "0" * 40, work, check_build.newest_toolchain(), tag)
+                prepared.prepare(job, commit, work, check_build.newest_toolchain(), tag)
                 for (build, _, checks), found in zip(variants, at_once(compile_and_run, variants)):
                     results[build, checks[-1]] = found
             finally:
@@ -527,7 +535,6 @@ class UbsanChecks(unittest.TestCase):
                              build)
 
 
-PYTHON_FIXTURE = pathlib.Path(__file__).resolve().parent / "fixtures" / "python-example"
 PYTHON_TAG = f"oss-verify-test/python-example:{RUN}"
 # Payload first byte -> exit status in each build of the Python fixture (fixtures/python-example/pkg/example): an
 # uncaught exception exits 79, a MemoryError 2, a SystemExit 77. The same in all four builds.
@@ -555,10 +562,9 @@ class PythonBuilder(unittest.TestCase):
         cls.addClassCleanup(cls.scratch.cleanup)
         cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", PYTHON_TAG], capture_output=True)
         cls.work = pathlib.Path(cls.scratch.name)
-        job = check_build.Job(name="python-example", directory=PYTHON_FIXTURE,
-                              repo="https://example.invalid/python-example", ref="", dockerfile="", builds=BUILDS,
-                              fuzz_targets=["fuzz_example"], language="python")
-        prepared.prepare(job, "0" * 40, cls.work, check_build.newest_toolchain("python"), PYTHON_TAG)
+        job, commit = inventory_job("python-example", check_build.newest_toolchain("python"), builds=BUILDS,
+                                    fuzz_targets=["fuzz_example"], language="python")
+        prepared.prepare(job, commit, cls.work, check_build.newest_toolchain("python"), PYTHON_TAG)
         cls.raw = {build: cls.work / "raw" / build for build in BUILDS}
         compile_builds(PYTHON_TAG, cls.raw, check_build.work_label(cls.work))
         found = {build: manifest.discover(directory) for build, directory in cls.raw.items()}
@@ -774,7 +780,6 @@ class CheckoutModes(unittest.TestCase):
         self.assertEqual([line for line in after if line not in before], [f"meta {KEYED_SCRIPT} 640 0:0", after[-1]])
 
 
-RUST_FIXTURE = pathlib.Path(__file__).resolve().parent / "fixtures" / "rust-example"
 RUST_TAG = f"oss-verify-test/rust-example:{RUN}"
 # Payload first byte -> exit status in each build (plain, ubsan, asan, asan-ubsan) of the Rust fixture
 # (fixtures/rust-example/crate/src/lib.rs): a panic, a capacity overflow and a UB check exit 79; handle_alloc_error
@@ -803,9 +808,9 @@ class RustBuilder(unittest.TestCase):
         cls.addClassCleanup(cls.scratch.cleanup)
         cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", RUST_TAG], capture_output=True)
         cls.work = pathlib.Path(cls.scratch.name)
-        job = check_build.Job(name="rust-example", directory=RUST_FIXTURE, repo="https://example.invalid/rust-example",
-                              ref="", dockerfile="", builds=BUILDS, fuzz_targets=["example_fuzzer"], language="rust")
-        prepared.prepare(job, "0" * 40, cls.work, check_build.newest_toolchain("rust"), RUST_TAG)
+        job, commit = inventory_job("rust-example", check_build.newest_toolchain("rust"), builds=BUILDS,
+                                    fuzz_targets=["example_fuzzer"], language="rust")
+        prepared.prepare(job, commit, cls.work, check_build.newest_toolchain("rust"), RUST_TAG)
         cls.raw = {build: cls.work / "raw" / build for build in BUILDS}
         compile_builds(RUST_TAG, cls.raw, check_build.work_label(cls.work))
         found = {build: manifest.discover(directory) for build, directory in cls.raw.items()}
@@ -845,7 +850,6 @@ class RustBuilder(unittest.TestCase):
             self.assertEqual(results[(build, "printed")], "-1,", build)
 
 
-GO_FIXTURE = pathlib.Path(__file__).resolve().parent / "fixtures" / "go-example"
 GO_TAG = f"oss-verify-test/go-example:{RUN}"
 # Payload first byte -> exit status of the Go fixture's plain build (fixtures/go-example/example/fuzz.go): a panic, a
 # runtime error and a make() larger than the runtime's limit exit 79, a load through a nil pointer is a segmentation
@@ -865,9 +869,9 @@ class GoBuilder(unittest.TestCase):
         cls.addClassCleanup(cls.scratch.cleanup)
         cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", GO_TAG], capture_output=True)
         cls.work = pathlib.Path(cls.scratch.name)
-        job = check_build.Job(name="go-example", directory=GO_FIXTURE, repo="https://example.invalid/go-example",
-                              ref="", dockerfile="", builds=["plain"], fuzz_targets=["example_fuzzer"], language="go")
-        prepared.prepare(job, "0" * 40, cls.work, check_build.newest_toolchain("go"), GO_TAG)
+        job, commit = inventory_job("go-example", check_build.newest_toolchain("go"), builds=["plain"],
+                                    fuzz_targets=["example_fuzzer"], language="go")
+        prepared.prepare(job, commit, cls.work, check_build.newest_toolchain("go"), GO_TAG)
         cls.raw = {"plain": cls.work / "raw" / "plain"}
         check_build.compile_build(GO_TAG, "plain", "none", cls.raw["plain"], labels=check_build.work_label(cls.work))
         found = {build: manifest.discover(directory) for build, directory in cls.raw.items()}
@@ -911,10 +915,8 @@ class GoBuilder(unittest.TestCase):
         self.assertEqual(results["printed"], "-1,")
 
 
-CJSON = pathlib.Path(__file__).resolve().parent / "fixtures" / "cjson"
 CJSON_TAG = f"oss-verify-test/cjson:{RUN}"
 # cJSON 1.7.18, as the oss-fuzz-theorems 2026.10 release built it.
-CJSON_COMMIT = "acc76239bee01d8e9c858ae2cab296704e52d916"
 # That release's cjson_read_fuzzer binaries (its projects/cjson/cjson_read_fuzzer/harness.yaml).
 CJSON_RELEASE = {
     "plain": "b40ed189a37beb50da46f04a457ec144b05319a845fa3b0639d7a117ffd1696d",
@@ -961,9 +963,8 @@ class AllocationFailureOnCjson(unittest.TestCase):
         cls.addClassCleanup(cls.scratch.cleanup)
         cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", CJSON_TAG], capture_output=True)
         cls.work = pathlib.Path(cls.scratch.name)
-        job = check_build.Job(name="cjson", directory=CJSON, repo="https://github.com/DaveGamble/cJSON", ref="",
-                              dockerfile="", builds=BUILDS, fuzz_targets=None)
-        prepared.prepare(job, CJSON_COMMIT, cls.work, row_image(RELEASE_C_ROW), CJSON_TAG)
+        job, commit = inventory_job("cjson", row_image(RELEASE_C_ROW), builds=BUILDS)
+        prepared.prepare(job, commit, cls.work, row_image(RELEASE_C_ROW), CJSON_TAG)
         raw = {build: cls.work / "raw" / build for build in BUILDS}
         compile_builds(CJSON_TAG, raw, check_build.work_label(cls.work))
         found = {build: manifest.discover(directory) for build, directory in raw.items()}
@@ -1057,20 +1058,18 @@ class FramePointers:
         cls.addClassCleanup(cls.scratch.cleanup)
         cls.work = pathlib.Path(cls.scratch.name)
         cls.labels = check_build.work_label(cls.work)
-        if cls.language == "rust":
-            job = check_build.Job(name="rust-example", directory=RUST_FIXTURE,
-                                  repo="https://example.invalid/rust-example", ref="", dockerfile="", builds=["plain"],
-                                  fuzz_targets=["example_fuzzer"], language="rust")
-        else:
-            job = check_build.Job(name="example", directory=FIXTURE, repo="https://example.invalid/example", ref="",
-                                  dockerfile="", builds=["plain"], fuzz_targets=None)
         row, variable = FRAME_POINTER_IMAGES[cls.language]
+        if cls.language == "rust":
+            job, commit = inventory_job("rust-example", row_image(row), builds=["plain"],
+                                        fuzz_targets=["example_fuzzer"], language="rust")
+        else:
+            job, commit = inventory_job("example", row_image(row), builds=["plain"])
         # The project image of the fixture, on the base image ("base") and on the frame-pointer image ("fp").
         toolchains = {"base": row_image(row), "fp": os.environ[variable]}
         cls.tags = {kind: f"oss-verify-test/{job.name}-frame-pointers:{kind}-{RUN}" for kind in toolchains}
         for tag in cls.tags.values():
             cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", tag], capture_output=True)
-        at_once(lambda kind: prepared.prepare(job, "0" * 40, cls.work, toolchains[kind], cls.tags[kind]), toolchains)
+        at_once(lambda kind: prepared.prepare(job, commit, cls.work, toolchains[kind], cls.tags[kind]), toolchains)
         cls.results = dict(zip(cls.runs, at_once(cls.compile, cls.runs)))
 
     @classmethod

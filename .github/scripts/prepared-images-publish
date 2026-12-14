@@ -11,22 +11,39 @@
 #       the digest GitHub recorded for it. RUN_ID and HEAD_SHA name the run (the workflow_run event's), REPOSITORY its
 #       repository, and the artifact must name that run, that commit and REPOSITORY_ID.
 #   prepared-images-publish stage DIR STORE RECORDS
-#       For each entry of DIR/prepared.json that STORE holds no record for: check its key against its inputs, its
-#       layout against its digest, and the toolchain's layers against the start of the image; copy the toolchain to
-#       STORE/images, push the layout as STORE/images:<kind>-<key>, and write RECORDS/<key>/preparation.json, the record
-#       that the attestation signs. RUN_ID, RUN_ATTEMPT, HEAD_SHA and REPOSITORY_ID go into each record.
+#       For each entry of DIR/prepared.json that STORE holds no record for: check its layout against its digest and
+#       the toolchain's layers against the start of the image; copy the toolchain to STORE/images, push the layout as
+#       STORE/images:<kind>-<key>, and write RECORDS/<key>/preparation.json, the record that the attestation signs.
+#       RUN_ID, RUN_ATTEMPT, HEAD_SHA and REPOSITORY_ID go into each record.
 #   prepared-images-publish records RECORDS BUNDLE STORE
 #       Push each record with the attestation bundle BUNDLE as the image STORE/records:<key>, whose one layer holds the
 #       two files (src/oss_verify/prepared.py, read_record).
 #
-# A tag is where a consumer looks, never what it trusts: it trusts a record only after GitHub's verifier and its own
-# identity agree (src/oss_verify/prepared.py). Still no step moves a tag to other contents: an entry whose image tag
-# holds another digest stops the run.
+# A consumer finds a record by the key it computes itself and trusts it only after GitHub's verifier and its own
+# identity agree (src/oss_verify/prepared.py); it reads no image tag. Still no step moves a tag to other contents. A
+# run that stops after stage pushed an image and before records wrote its record leaves the tag with no record. The
+# producer then prepares that entry again, and its new image can have another digest (its configuration holds its
+# creation time): stage then pushes that layout by its digest alone, the tag stays, and the record names the digest.
+# A registry read that fails for another reason than a missing manifest stops the run, since it says nothing of what
+# the store holds.
 set -euo pipefail
 
 GZIP_LAYERS='["application/vnd.oci.image.layer.v1.tar+gzip","application/vnd.docker.image.rootfs.diff.tar.gzip"]'
 
 die() { echo "::error::$1" >&2; exit 1; }
+
+# held REF: the digest of the manifest REF names, or nothing when the registry holds no such manifest.
+held() {
+  local answer
+  if answer=$(crane digest "$1" 2>&1); then
+    printf '%s\n' "$answer"
+    return
+  fi
+  case $answer in
+    *MANIFEST_UNKNOWN*|*NAME_UNKNOWN*|*"404 Not Found"*) ;;
+    *) die "$1 is not read: $answer" ;;
+  esac
+}
 
 fetch() {
   local out=$1 artifacts id digest
@@ -48,8 +65,8 @@ fetch() {
 }
 
 stage() {
-  local dir=$1 store=$2 records=$3 entries entry key hex kind inputs toolchain digest layout index manifest held base \
-    pushed
+  local dir=$1 store=$2 records=$3 entries entry key hex kind inputs toolchain digest layout index manifest record \
+    tagged base target pushed
   entries=$(jq -c '.[]' "$dir/prepared.json") || die "$dir/prepared.json is no JSON list"
   mkdir -p "$records"
   while IFS= read -r entry; do
@@ -63,7 +80,6 @@ stage() {
     layout=$(jq -r .layout <<< "$entry")
     [[ $key =~ ^sha256:[0-9a-f]{64}$ && ( $kind == builder || $kind == project ) ]] \
       || die "an entry has the key $key and the kind $kind"
-    [ "sha256:$(jq -cjS . <<< "$inputs" | sha256sum | cut -d' ' -f1)" = "$key" ] || die "$key is not the key of its inputs"
     [[ $toolchain =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ && $toolchain == "$(jq -r .toolchain <<< "$inputs")" ]] \
       || die "$key: the toolchain $toolchain is not its inputs' pinned toolchain"
     [[ $digest =~ ^sha256:[0-9a-f]{64}$ && $layout == "layouts/$kind-$hex" ]] \
@@ -72,12 +88,19 @@ stage() {
     [ "$index" = "[\"$digest\"]" ] || die "$key: the layout holds $index, not $digest alone"
     manifest="$dir/$layout/blobs/sha256/${digest#sha256:}"
     [ "sha256:$(sha256sum < "$manifest" | cut -d' ' -f1)" = "$digest" ] || die "$key: the manifest is not $digest"
-    if crane manifest "$store/records:$hex" > /dev/null 2>&1; then
+    # Each read is an assignment of its own, so that a read that fails stops the run (set -e) and is never taken for
+    # an empty answer.
+    record=$(held "$store/records:$hex")
+    if [ -n "$record" ]; then
       echo "$kind $key: the store holds its record"
       continue
     fi
-    held=$(crane digest "$store/images:$kind-$hex" 2> /dev/null || true)
-    [ -z "$held" ] || [ "$held" = "$digest" ] || die "$key: $store/images:$kind-$hex holds $held, not $digest"
+    target="$store/images:$kind-$hex"
+    tagged=$(held "$target")
+    if [ -n "$tagged" ] && [ "$tagged" != "$digest" ]; then
+      echo "::warning::$target holds $tagged and no record, which a stopped run left: $digest is pushed by its digest"
+      target="$store/images@$digest"
+    fi
     base=$(crane manifest "$toolchain" | jq -c .layers)
     jq -e 'type == "array" and length > 0' <<< "$base" > /dev/null || die "$key: $toolchain is no image with layers"
     jq -e --argjson old "$base" --argjson gzip "$GZIP_LAYERS" '
@@ -86,7 +109,7 @@ stage() {
         and ($gzip | index($new[$i].mediaType)) != null and ($gzip | index($old[$i].mediaType)) != null)' \
       "$manifest" > /dev/null || die "$key: the image does not start with the layers of $toolchain"
     crane copy "$toolchain" "$store/images:base-${toolchain##*@sha256:}"
-    pushed=$(crane push "$dir/$layout" "$store/images:$kind-$hex")
+    pushed=$(crane push "$dir/$layout" "$target")
     [ "${pushed##*@}" = "$digest" ] || die "$key: the store took $pushed, not $digest"
     mkdir -p "$records/$hex"
     jq -n --argjson inputs "$inputs" --arg image "$store/images@$digest" --arg repo "$REPOSITORY_ID" \
@@ -99,15 +122,14 @@ stage() {
 }
 
 records() {
-  local records=$1 bundle=$2 store=$3 record directory hex
+  local records=$1 bundle=$2 store=$3 record directory hex written
   for record in "$records"/*/preparation.json; do
     [ -e "$record" ] || continue
     directory=$(dirname "$record")
     hex=$(basename "$directory")
     [[ $hex =~ ^[0-9a-f]{64}$ ]] || die "a record in $directory"
-    if crane manifest "$store/records:$hex" > /dev/null 2>&1; then
-      die "$store/records:$hex was written while this run published it"
-    fi
+    written=$(held "$store/records:$hex")
+    [ -z "$written" ] || die "$store/records:$hex was written while this run published it"
     cp -- "$bundle" "$directory/preparation.sigstore.json"
     tar -C "$directory" --owner=0 --group=0 --numeric-owner -cf "$directory.tar" preparation.json \
       preparation.sigstore.json

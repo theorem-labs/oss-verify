@@ -163,6 +163,8 @@ class TestTwice(Project):
         assert rebuild["result"] == "identical"
         assert rebuild["kind"] == "same-host"
         assert rebuild["builder"] == data["builder"]
+        # Two equal blocks, not one object written twice: a YAML alias would make each reader resolve it.
+        assert "&id" not in (self.work / "manifest.yaml").read_text()
         assert rebuild["builds"] == BUILDS
         assert rebuild["targets"] == data["targets"]
         assert re.search(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$", rebuild["at"])
@@ -679,7 +681,7 @@ class TestProjectTag:
             patch.setattr(check_build, "build_builder", lambda *args, work: self.BUILDER)
             patch.setattr(check_build, "build_project", build_project)
             with pytest.raises(check_build.Failed):
-                check_tool.prepare(job, self.COMMIT, home, TOOLCHAIN, home)
+                check_tool.prepare(job, self.COMMIT, home, TOOLCHAIN)
         assert seen == [[check_build.project_tag(job, self.COMMIT, check_build.builder_tag(TOOLCHAIN), home)]]
 
     def test_every_container_carries_the_work_label(self):

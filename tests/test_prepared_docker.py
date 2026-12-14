@@ -41,7 +41,7 @@ class TestPublication:
         builder = next(entry for entry in entries if entry["inputs"]["kind"] == "builder")
         cls.inputs, cls.digest = builder["inputs"], builder["digest"]
         cls.hex = builder["key"].removeprefix("sha256:")
-        cls.environment = {**os.environ, "REPOSITORY_ID": prepared.PUBLISHER.repository_id, "HEAD_SHA": "c" * 40,
+        cls.environment = {**os.environ, "REPOSITORY_ID": prepared.PUBLISHER_REPOSITORY_ID, "HEAD_SHA": "c" * 40,
                            "RUN_ID": "7", "RUN_ATTEMPT": "1"}
 
     def script(self, *arguments):
@@ -59,10 +59,10 @@ class TestPublication:
         record, read_bundle = prepared.read_record(STORE, self.inputs)
         assert read_bundle == bundle.read_bytes()
         assert record == (records / self.hex / "preparation.json").read_bytes()
-        image = prepared.accepted_image(record, self.inputs, STORE, prepared.PUBLISHER)
+        image = prepared.accepted_image(record, self.inputs, STORE)
         assert image == f"{STORE}/images@{self.digest}"
 
-        def verify(record, bundle_path, signer):
+        def verify(record, bundle_path):
             assert bundle_path.read_bytes() == bundle.read_bytes()
 
         monkeypatch.setattr(prepared, "verify", verify)
@@ -80,6 +80,30 @@ class TestPublication:
         assert again.returncode == 0, again.stderr
         assert "the store holds its record" in again.stdout
         assert not (self.work / "again" / self.hex).exists()
+
+    def test_a_tag_that_a_stopped_run_left_stays_and_the_image_is_pushed_by_its_digest(self):
+        # A run that stopped between stage and records left images:builder-<key> at another digest and no record.
+        store = f"{STORE}-stopped"
+        base = f"{STORE}/images:base-{self.toolchain.partition('@sha256:')[2]}"
+        tag = f"{store}/images:builder-{self.hex}"
+
+        def digest_of(reference):
+            done = subprocess.run(["crane", "digest", reference], capture_output=True, text=True, timeout=600)
+            return done.stdout.strip() if done.returncode == 0 else None
+
+        # Each copy stays in this registry, so it mounts the blobs that the producer's export left here.
+        for target in (base.replace(STORE, store, 1), tag):
+            assert subprocess.run(["crane", "copy", base, target], capture_output=True, timeout=600).returncode == 0
+        left = digest_of(tag)
+        assert left not in (None, self.digest)
+        records = self.work / "stopped"
+        staged = self.script("stage", self.handoff, store, records)
+        assert staged.returncode == 0, staged.stderr
+        assert "a stopped run left" in staged.stdout
+        assert digest_of(tag) == left
+        assert digest_of(f"{store}/images@{self.digest}") == self.digest
+        record = (records / self.hex / "preparation.json").read_bytes()
+        assert prepared.accepted_image(record, self.inputs, store) == f"{store}/images@{self.digest}"
 
     def test_an_image_that_does_not_start_with_the_toolchain_s_blobs_is_refused(self):
         # docker's own push of the builder: its first layers are the toolchain's, recompressed, so a consumer would

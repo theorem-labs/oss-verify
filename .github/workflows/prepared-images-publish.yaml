@@ -5,12 +5,14 @@ name: "Prepared images: publish"
 # us-west1-docker.pkg.dev/theorem-app-ossv-prepared/prepared, and attests for each one the record that maps its input
 # identity to its digest (src/oss_verify/prepared.py). GitHub runs main's copy of this file on workflow_run.
 #
-# The store's one writer is the account ossv-prepared-publisher@theorem-agent-root, through the workload-identity pool
-# ossv-prepared-publisher, whose provider admits a token of this file alone: repository and owner ids, refs/heads/main,
-# this file as workflow and job workflow, the event workflow_run, the environment prepared-images (main its one branch)
-# and a GitHub-hosted runner (theorem-labs/agent-infra's root/ and github/ programs). So no branch, pull request or other
-# workflow writes the store, whatever GITHUB_TOKEN permissions it asks for; the repository's GHCR package grant gives
-# nothing there.
+# The only writer whose records a consumer accepts is the account ossv-prepared-publisher@theorem-agent-root, through
+# the workload-identity pool ossv-prepared-publisher, whose provider admits a token of this file alone: repository and
+# owner ids, refs/heads/main, this file as workflow and job workflow, the event workflow_run, the environment
+# prepared-images (main its one branch) and a GitHub-hosted runner (theorem-labs/agent-infra's root/ and github/
+# programs). So no branch, pull request or other workflow of this repository writes the store, whatever GITHUB_TOKEN
+# permissions it asks for; the repository's GHCR package grant gives nothing there. A person with Artifact Registry
+# Admin on the store's project can push to it too, but no consumer takes what that push holds: a consumer pulls only a
+# digest that a record attested by this file names.
 #
 # The job runs no code of src/, no Dockerfile and no image. First .github/scripts/on-main stops it unless the producer
 # run's commit is on refs/heads/main: the if below also passes a push of a tag named main, at any commit. Then
@@ -19,7 +21,10 @@ name: "Prepared images: publish"
 # that passed. It refuses an image whose first layers are not the pinned toolchain's own blobs, so a consumer that
 # pulled the toolchain from its registry first downloads only the new layers, and it moves no tag to other contents. A
 # consumer trusts no tag: it verifies the record with GitHub's attestation verifier, pinned to this file on main, and
-# compares its inputs with its own.
+# compares its inputs with its own. A run that stops after it pushed an image and before it wrote that image's record
+# leaves a tag with no record, which no consumer uses. The next producer run prepares that image again, since the store
+# holds no record of it, and the next publisher run pushes it by its digest when the tag holds another one, and records
+# it. A registry read that fails for another reason than a missing image stops the run: it never reads as one.
 on:
   workflow_run:
     workflows: ["Prepared images"]
@@ -29,9 +34,11 @@ on:
 permissions: {}
 cache-mode: none
 
+# Each completed producer run is published in its turn: a third run waits rather than cancelling the second's.
 concurrency:
   group: prepared-images-publish
   cancel-in-progress: false
+  queue: max
 
 env:
   STORE: us-west1-docker.pkg.dev/theorem-app-ossv-prepared/prepared
@@ -65,7 +72,7 @@ jobs:
       RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
       HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: |
@@ -92,7 +99,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/prepared-images-publish fetch "$RUNNER_TEMP/handoff"
 
+      # The producer hands over only the images that the store held no record for. With none, this job asks for no
+      # writer token.
+      - name: The handoff's entries
+        id: handoff
+        run: |
+          set -euo pipefail
+          count=$(jq length "$RUNNER_TEMP/handoff/prepared.json")
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+
       - id: auth
+        if: steps.handoff.outputs.count != '0'
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
           workload_identity_provider: projects/844532188053/locations/global/workloadIdentityPools/ossv-prepared-publisher/providers/ossv-prepared-publisher
@@ -103,6 +120,7 @@ jobs:
 
       - name: Push each image that the store does not hold, and write its record
         id: stage
+        if: steps.handoff.outputs.count != '0'
         env:
           TOKEN: ${{ steps.auth.outputs.access_token }}
         run: |
@@ -115,13 +133,13 @@ jobs:
           echo "count=${#records[@]}" >> "$GITHUB_OUTPUT"
 
       - id: attest
-        if: steps.stage.outputs.count != '0'
+        if: steps.stage.outputs.count != '' && steps.stage.outputs.count != '0'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/records/*/preparation.json
 
       - name: Push each record with its attestation
-        if: steps.stage.outputs.count != '0'
+        if: steps.stage.outputs.count != '' && steps.stage.outputs.count != '0'
         env:
           BUNDLE: ${{ steps.attest.outputs.bundle-path }}
         run: |
