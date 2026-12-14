@@ -24,25 +24,28 @@
 # run that stops after stage pushed an image and before records wrote its record leaves the tag with no record. The
 # producer then prepares that entry again, and its new image can have another digest (its configuration holds its
 # creation time): stage then pushes that layout by its digest alone, the tag stays, and the record names the digest.
-# A registry read that fails for another reason than a missing manifest stops the run, since it says nothing of what
-# the store holds.
+# A registry read that fails for another reason than a missing manifest stops the run, and so does an answer that is no
+# image manifest, such as a page of HTML with status 200: neither says anything of what the store holds.
 set -euo pipefail
 
 GZIP_LAYERS='["application/vnd.oci.image.layer.v1.tar+gzip","application/vnd.docker.image.rootfs.diff.tar.gzip"]'
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
 
 die() { echo "::error::$1" >&2; exit 1; }
 
-# held REF: the digest of the manifest REF names, or nothing when the registry holds no such manifest.
+# held REF: the digest of the image manifest that REF names, or nothing when the registry holds no such manifest. The
+# digest is the SHA-256 of the bytes that the registry served, as the registry computes it.
 held() {
-  local answer
-  if answer=$(crane digest "$1" 2>&1); then
-    printf '%s\n' "$answer"
-    return
+  if ! crane manifest "$1" > "$scratch/manifest" 2> "$scratch/error"; then
+    case $(< "$scratch/error") in
+      *MANIFEST_UNKNOWN*|*NAME_UNKNOWN*|*"404 Not Found"*) return ;;
+      *) die "$1 is not read: $(< "$scratch/error")" ;;
+    esac
   fi
-  case $answer in
-    *MANIFEST_UNKNOWN*|*NAME_UNKNOWN*|*"404 Not Found"*) ;;
-    *) die "$1 is not read: $answer" ;;
-  esac
+  jq -e '.schemaVersion == 2 and (.config.digest | type) == "string" and (.layers | type) == "array"' \
+    "$scratch/manifest" > /dev/null 2>&1 || die "$1 answers no image manifest"
+  echo "sha256:$(sha256sum < "$scratch/manifest" | cut -d' ' -f1)"
 }
 
 fetch() {

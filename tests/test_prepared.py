@@ -463,7 +463,8 @@ def test_a_hit_for_a_repository_s_own_dockerfile_clones_and_builds_nothing(proje
     with contextlib.redirect_stdout(io.StringIO()):
         assert prepared.prepare(upstream, COMMIT, tmp_path, TOOLCHAIN, "project:tag", store=registry.store) == \
             check_build.builder_tag(TOOLCHAIN)
-    assert [command[0] for command in docker] == ["docker", "timeout", "docker"] * 2
+    assert [command[:command.index("docker") + 2] for command in docker] == [
+        ("docker", "pull"), ("timeout", str(prepared.PULL_SECONDS), "docker", "pull"), ("docker", "tag")] * 2
 
 
 def test_a_private_project_is_built_here_with_its_token(project, registry, docker, tmp_path, monkeypatch):
@@ -588,7 +589,10 @@ def test_produce_prepares_and_exports_what_the_store_does_not_hold(project, regi
     assert {layout["tag"] for layout in exported.values()} == set(images)
     assert_handoff(out, entries, exported)
     builder_tag = check_build.builder_tag(TOOLCHAIN)
-    assert {image["builder"] for image in images.values() if image["kind"] == "project"} <= {builder_tag}
+    assert sorted(images.values(), key=repr) == sorted(
+        [{"kind": "builder", "toolchain": TOOLCHAIN}] * ("builder" not in held) +
+        [{"kind": "project", "name": job.name, "repository": job.repo, "commit": COMMIT, "builder": builder_tag}
+         for job in jobs if "project" not in held], key=repr)
     if case == "builder-held":
         # The project image is built on the published builder, pulled, not on one built here.
         published = f"{registry.store}/images@{IMAGE_DIGEST}"

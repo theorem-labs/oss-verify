@@ -1033,9 +1033,10 @@ match args:
             if name != "main-commit":
                 self.assertIn("main-commit", [needs] if isinstance(needs, str) else needs, f"the needs of {name}")
         steps = jobs["main-commit"]["steps"]
-        checkouts = [step for step in steps if str(step.get("uses", "")).startswith("actions/checkout@")]
-        self.assertEqual([("ref" in step.get("with", {})) for step in checkouts], [False], "main-commit's checkout")
-        self.assertIn(".github/scripts/on-main", [step.get("run", "").strip() for step in steps], "main-commit's check")
+        checkouts = [i for i, step in enumerate(steps) if str(step.get("uses", "")).startswith("actions/checkout@")]
+        self.assertEqual([("ref" in steps[i].get("with", {})) for i in checkouts], [False], "main-commit's checkout")
+        runs = [step.get("run", "").strip() for step in steps]
+        self.assertIn(".github/scripts/on-main", runs[checkouts[0] + 1:], "main-commit's check, after its checkout")
 
     def test_each_job_waits_for_the_check_that_the_built_commit_is_on_main(self):
         self.main_commit_case()

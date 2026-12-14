@@ -24,7 +24,8 @@ name: "Prepared images: publish"
 # compares its inputs with its own. A run that stops after it pushed an image and before it wrote that image's record
 # leaves a tag with no record, which no consumer uses. The next producer run prepares that image again, since the store
 # holds no record of it, and the next publisher run pushes it by its digest when the tag holds another one, and records
-# it. A registry read that fails for another reason than a missing image stops the run: it never reads as one.
+# it. A registry read that fails for another reason than a missing image stops the run, and so does an answer that is
+# no image manifest: neither reads as a missing image or as a held one.
 on:
   workflow_run:
     workflows: ["Prepared images"]

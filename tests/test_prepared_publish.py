@@ -3,8 +3,9 @@
 """What .github/scripts/prepared-images-publish fetch takes as the producer's handoff, with a stand-in gh: the one
 artifact prepared-images of the producer's run, commit and repository, unexpired, with the digest GitHub recorded. What
 stage accepts from that handoff, with a stand-in crane: the layout's digest and the toolchain's blobs at the start of
-the image; what it does with a tag that a stopped run left, and with a registry read that fails. tests/test_prepared_docker.py
-runs stage on a real registry. Which commit .github/scripts/on-main, the publishers' first check, takes as one of main, with a stand-in gh.
+the image; what it does with a tag that a stopped run left, and with a registry read that fails or answers no manifest.
+tests/test_prepared_docker.py runs stage on a real registry. Which commit .github/scripts/on-main, the publishers' first
+check, takes as one of main, with a stand-in gh.
 uv run pytest tests/test_prepared_publish.py"""
 import hashlib
 import json
@@ -27,25 +28,30 @@ GZIP = "application/vnd.oci.image.layer.v1.tar+gzip"
 BASE = [{"mediaType": GZIP, "digest": "sha256:" + "a" * 64, "size": 1000},
         {"mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip", "digest": "sha256:" + "b" * 64, "size": 2000}]
 NEW = {"mediaType": GZIP, "digest": "sha256:" + "c" * 64, "size": 30}
-# crane, as the script calls it: manifest and digest of a reference read from $FAKE_CRANE/<reference with / : @ as _>,
-# failing as a registry answers a missing manifest (MANIFEST_UNKNOWN), or, where <that name>.unreadable exists, as one
-# that does not answer; each call written to $FAKE_CRANE/calls. push prints the reference by the layout's one digest,
-# as crane does, whether it pushed to a tag or to that digest.
+# crane, as the script calls it: the manifest of a reference read from stored(), failing as a registry answers a missing
+# manifest (MANIFEST_UNKNOWN), or, where <that file>.unreadable exists, as one that does not answer; each call written
+# to $FAKE_CRANE/calls. push prints the reference by the layout's one digest, as crane does, whether it pushed to a tag
+# or to that digest.
 CRANE = r"""#!/usr/bin/env bash
 echo "$*" >> "$FAKE_CRANE/calls"
 file="$FAKE_CRANE/$(printf '%s' "$2" | tr '/:@' '___')"
-read() {
-  if [ -f "$file.unreadable" ]; then echo "Error: GET https://$2: TOOMANYREQUESTS: too many requests" >&2; exit 1; fi
-  if [ -f "$1" ]; then cat "$1"; else echo "Error: fetching manifest $2: MANIFEST_UNKNOWN: manifest unknown" >&2; exit 1; fi
-}
 case $1 in
-  manifest) read "$file" "$2" ;;
-  digest) read "$file.digest" "$2" ;;
+  manifest)
+    if [ -f "$file.unreadable" ]; then echo "Error: GET https://$2: TOOMANYREQUESTS: too many requests" >&2; exit 1; fi
+    if [ -f "$file" ]; then cat "$file"
+    else echo "Error: fetching manifest $2: MANIFEST_UNKNOWN: manifest unknown" >&2; exit 1; fi ;;
   copy) ;;
   push) echo "${3%@*}@$(jq -r '.manifests[0].digest' "$2/index.json")" ;;
   *) exit 9 ;;
 esac
 """
+# An image manifest that the store holds under some reference: the script takes its digest from these bytes.
+HELD = json.dumps({"schemaVersion": 2, "config": {"digest": "sha256:" + "7" * 64}, "layers": [NEW]})
+
+
+def stored(fake, reference):
+    """The file from which the stand-in crane answers for `reference`."""
+    return fake / reference.replace("/", "_").replace(":", "_").replace("@", "_")
 
 
 def blob(directory, data):
@@ -64,7 +70,7 @@ def handoff(tmp_path, monkeypatch):
     fake.mkdir()
     (fake / "crane").write_text(CRANE)
     (fake / "crane").chmod(0o755)
-    (fake / TOOLCHAIN.replace("/", "_").replace(":", "_").replace("@", "_")).write_text(json.dumps({"layers": BASE}))
+    stored(fake, TOOLCHAIN).write_text(json.dumps({"layers": BASE}))
     inputs = {"version": 1, "kind": "builder", "platform": "linux/amd64", "toolchain": TOOLCHAIN,
               "context": "sha256:" + "d" * 64, "recipe": "sha256:" + "e" * 64, "name": "naïve"}
     hex_ = prepared.key(inputs).removeprefix("sha256:")
@@ -108,20 +114,25 @@ def test_a_valid_entry_is_pushed_by_digest_and_its_record_is_what_the_consumer_a
     ("index", "is no image with layers"),
     ("record-unread", "is not read: Error: GET"),
     ("tag-unread", "is not read: Error: GET"),
+    ("record-not-a-manifest", "answers no image manifest"),
 ])
 def test_a_handoff_that_breaks_a_rule_publishes_nothing(handoff, fault, said):
     directory, entry, stage, fake, records = handoff
     hex_ = entry["key"].removeprefix("sha256:")
-    toolchain = fake / TOOLCHAIN.replace("/", "_").replace(":", "_").replace("@", "_")
+    toolchain = stored(fake, TOOLCHAIN)
     if fault == "digest":
         entry = {**entry, "digest": "sha256:" + "9" * 64}
     elif fault == "base":
         toolchain.write_text(json.dumps({"layers": [{**BASE[0], "size": 999}, BASE[1]]}))
     elif fault == "index":
         toolchain.write_text(json.dumps({"manifests": [{"digest": "sha256:" + "8" * 64}]}))
+    elif fault == "record-not-a-manifest":
+        # A proxy or an error page can answer 200 with HTML: that says nothing of what the store holds.
+        stored(fake, f"{STORE}/records:{hex_}").write_text("<html><body>Sign in</body></html>\n")
     else:
         reference = f"{STORE}/records:{hex_}" if fault == "record-unread" else f"{STORE}/images:builder-{hex_}"
-        (fake / (reference.replace("/", "_").replace(":", "_") + ".unreadable")).touch()
+        path = stored(fake, reference)
+        path.with_name(path.name + ".unreadable").touch()
     done, calls = stage(entry)
     assert done.returncode == 1
     assert said in done.stderr
@@ -134,7 +145,7 @@ def test_a_tag_that_a_stopped_run_left_stays_and_the_entry_is_published_by_its_d
     directory, entry, stage, fake, records = handoff
     hex_ = entry["key"].removeprefix("sha256:")
     tag = f"{STORE}/images:builder-{hex_}"
-    (fake / (tag.replace("/", "_").replace(":", "_") + ".digest")).write_text("sha256:" + "7" * 64)
+    stored(fake, tag).write_text(HELD)
     done, calls = stage(entry)
     assert done.returncode == 0, done.stderr
     assert f"push {directory}/{entry['layout']} {STORE}/images@{entry['digest']}" in calls
@@ -147,7 +158,7 @@ def test_a_tag_that_a_stopped_run_left_stays_and_the_entry_is_published_by_its_d
 def test_an_entry_whose_record_the_store_holds_is_left_as_it_is(handoff):
     _, entry, stage, fake, records = handoff
     hex_ = entry["key"].removeprefix("sha256:")
-    (fake / (f"{STORE}/records:{hex_}".replace("/", "_").replace(":", "_") + ".digest")).write_text("sha256:" + "6" * 64)
+    stored(fake, f"{STORE}/records:{hex_}").write_text(HELD)
     done, calls = stage(entry)
     assert done.returncode == 0, done.stderr
     assert "the store holds its record" in done.stdout
