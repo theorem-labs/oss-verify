@@ -23,6 +23,8 @@ test skips. So does toolchain-images.yaml's job docker-tests (.github/workflows/
 classes, on the images that it makes; toolchain-images.yaml's job compare-digests fails unless they are the images of
 its job make.
 """
+import contextlib
+import io
 import os
 import pathlib
 import re
@@ -197,6 +199,51 @@ def compile_builds(tag, raw, labels, **options):
                                                     **options), raw)
 
 
+# A build.sh for a copy of the example fixture (example_copy) that builds its C fuzz target alone, with no cmake: each
+# test of oss-verify check --twice compiles twice, and one fuzz target is enough for it.
+ONE_TARGET = r'''
+$CC $CFLAGS -I. -c example.c -o "$WORK/example.o"
+$CC $CFLAGS -I. -c fuzz/example_fuzzer.c -o "$WORK/example_fuzzer.o"
+$CC $CFLAGS "$WORK/example_fuzzer.o" "$WORK/example.o" -o "$OUT/example_fuzzer" $LIB_FUZZING_ENGINE
+'''
+# The negative control of oss-verify check --twice. Both compilations run this one script in like containers, so it
+# makes them differ by random values: each compilation draws two. example_fuzzer links an object that holds the first,
+# which a constructor reads so that --gc-sections keeps it, and the second names a second fuzz target. So the second
+# compilation changes example_fuzzer's bytes, leaves out the first one's drawn_<value> and adds its own.
+DRAWN = r'''
+draw() { python3 -c 'import secrets; print(secrets.token_hex(8))'; }
+printf 'static const volatile char drawn[] = "%s";\n' "$(draw)" > "$WORK/drawn.c"
+printf '__attribute__((constructor)) static void keep(void) { (void)drawn[0]; }\n' >> "$WORK/drawn.c"
+$CC $CFLAGS -c "$WORK/drawn.c" -o "$WORK/drawn.o"
+$CC $CFLAGS -I. -c example.c -o "$WORK/example.o"
+$CC $CFLAGS -I. -c fuzz/example_fuzzer.c -o "$WORK/example_fuzzer.o"
+$CC $CFLAGS "$WORK/example_fuzzer.o" "$WORK/drawn.o" "$WORK/example.o" -o "$OUT/example_fuzzer" $LIB_FUZZING_ENGINE
+$CC $CFLAGS "$WORK/example_fuzzer.o" "$WORK/example.o" -o "$OUT/drawn_$(draw)" $LIB_FUZZING_ENGINE
+'''
+
+
+def example_copy(destination, script):
+    """A copy of tests/fixtures/example at `destination`, with `script` as its build.sh."""
+    shutil.copytree(FIXTURE, destination)
+    (destination / "build.sh").write_text(script)
+    return destination
+
+
+def check_twice(job, work, *options):
+    """oss-verify check --twice --no-shell of `job`, which load() returns, in the work directory `work`, FROM the newest
+    C toolchain, with `options`: its exit status."""
+    with mock.patch.object(check_tool, "load", return_value=job):
+        return check_tool.main(["--no-shell", "--twice", "--dir", str(work), "--toolchain",
+                                check_build.newest_toolchain(), *options, str(job.directory)])
+
+
+def remove_images(*works):
+    """Remove each project image that the oss-verify check runs in the work directories `works` recorded."""
+    for work in works:
+        for image in check_build.recorded_images(work / check_build.IMAGES):
+            subprocess.run(["docker", "image", "rm", image], capture_output=True)
+
+
 @unittest.skipUnless(os.environ.get("OV_DOCKER_TESTS") == "1" and docker_ready(),
                      "set OV_DOCKER_TESTS=1, with Docker and the toolchain image, to build the fixture")
 class Builder(unittest.TestCase):
@@ -265,29 +312,112 @@ class Builder(unittest.TestCase):
                 "test \"$(wc -l < /proc/net/route)\" -eq 1\n"
                 + script.read_text())
             job = check_build.Job(name="example", directory=project, repo=self.job.repo, ref="0" * 40,
-                                  dockerfile="", builds=["plain", "ubsan"], fuzz_targets=None, language="c++")
+                                  dockerfile="", builds=BUILDS, fuzz_targets=None, language="c++")
+            selected = ["plain", "ubsan"]
+            choice = [argument for build in selected for argument in ("--build", build)]
             tree, again = top / "layout", top / "again"
             try:
+                self.assertEqual(check_twice(job, work, *choice, "--layout-out", str(tree)), 0)
                 with mock.patch.object(check_tool, "load", return_value=job):
-                    result = check_tool.main(["--no-shell", "--twice", "--layout-out", str(tree), "--dir", str(work),
-                                              "--toolchain", check_build.newest_toolchain(), str(project)])
-                    self.assertEqual(result, 0)
                     locked = check_tool.main(["--no-shell", "--lock", str(work / "manifest.yaml"), "--dir", str(again),
-                                              str(project)])
+                                              *choice, str(project)])
                 self.assertEqual(locked, 0)
                 data = yaml.safe_load((work / "manifest.yaml").read_text())
+                self.assertEqual(data["builds"], selected)
+                self.assertEqual(data["rebuild"]["builds"], selected)
                 self.assertEqual(data["rebuild"]["result"], "identical")
                 self.assertEqual(data["rebuild"]["builder"], data["builder"])
-                self.assertEqual(sorted(path.name for path in tree.iterdir()), sorted(job.builds))
-                for build in job.builds:
+                self.assertEqual(sorted(path.name for path in tree.iterdir()), selected)
+                self.assertEqual(sorted(path.name for path in (work / "twice" / "raw").iterdir()), selected)
+                for build in selected:
                     first, second = work / "raw" / build, work / "twice" / "raw" / build
                     self.assertEqual((first / "preparation").read_bytes(), (second / "preparation").read_bytes())
                     self.assertNotEqual((first / "compilation").read_bytes(), (second / "compilation").read_bytes())
                     self.assertTrue((second / ".records").is_dir(), f"{build}: the second round recorded no link")
             finally:
-                for image in [*check_build.recorded_images(work / check_build.IMAGES),
-                              *check_build.recorded_images(again / check_build.IMAGES)]:
-                    subprocess.run(["docker", "image", "rm", image], capture_output=True)
+                remove_images(work, again)
+
+    def test_twice_reports_a_second_compilation_that_differs(self):
+        """The negative control: a second compilation that changes a published binary, leaves out a fuzz target and
+        adds another makes oss-verify check --twice exit 3, and its rebuild block and its report name each of them."""
+        with tempfile.TemporaryDirectory(prefix="twice-differs.", dir=self.work) as temporary:
+            top = pathlib.Path(temporary)
+            work = top / "work"
+            job = check_build.Job(name="example", directory=example_copy(top / "project", DRAWN), repo=self.job.repo,
+                                  ref="0" * 40, dockerfile="", builds=["plain"], fuzz_targets=None)
+            output = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(output):
+                    result = check_twice(job, work)
+            finally:
+                print(output.getvalue())
+                remove_images(work)
+            self.assertEqual(result, check_tool.DIFFERENT)
+            data = yaml.safe_load((work / "manifest.yaml").read_text())
+            rebuild = data["rebuild"]
+            self.assertEqual(rebuild["result"], "differs")
+            [removed] = set(data["targets"]) - {"example_fuzzer"}
+            [added] = set(rebuild["targets"]) - {"example_fuzzer"}
+            self.assertTrue(removed.startswith("drawn_") and added.startswith("drawn_"), (removed, added))
+            self.assertNotEqual(removed, added)
+            self.assertTrue((work / "out" / removed / f"{removed}.plain").is_file())
+            self.assertTrue((work / "twice" / "out" / added / f"{added}.plain").is_file())
+            first = data["targets"]["example_fuzzer"]["builds"]["plain"]["sha256"]
+            second = rebuild["targets"]["example_fuzzer"]["builds"]["plain"]["sha256"]
+            self.assertNotEqual(first, second)
+            self.assertEqual(manifest.sha256_of(work / "out" / "example_fuzzer" / "example_fuzzer.plain"), first)
+            self.assertEqual(manifest.sha256_of(work / "twice" / "out" / "example_fuzzer" / "example_fuzzer.plain"),
+                             second)
+            for line in (f"example_fuzzer.plain: sha256 {second}", f"{removed}.plain: in the lock, not in this build",
+                         f"{added}.plain: in this build, not in the lock"):
+                self.assertIn(line, output.getvalue())
+
+    def test_twice_prepares_a_repository_dockerfile_once(self):
+        """dockerfile: names a Dockerfile in the project's own repository. oss-verify check --twice clones the
+        repository and builds that Dockerfile once, in the first round, and compiles both rounds from that one project
+        image. Only the clone is replaced: it clones a local repository."""
+        with tempfile.TemporaryDirectory(prefix="twice-upstream.", dir=self.work) as temporary:
+            top = pathlib.Path(temporary)
+            upstream = example_copy(top / "upstream", 'cp /preparation "$OUT/preparation"\n' + ONE_TARGET)
+            (upstream / "project.yaml").unlink()
+            with (upstream / "Dockerfile").open("a") as handle:
+                handle.write("\nRUN python3 -c 'import uuid; print(uuid.uuid4())' > /preparation\n")
+            git = ["git", "-C", str(upstream), "-c", "init.defaultBranch=main", "-c", "user.name=test", "-c",
+                   "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
+            for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "upstream"]):
+                subprocess.run([*git, *args], check=True)
+            commit = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True,
+                                    check=True).stdout.strip()
+            project, work = top / "project", top / "work"
+            job = check_build.Job(name="upstream", directory=project, repo="https://example.invalid/upstream",
+                                  ref=commit, dockerfile="Dockerfile", builds=["plain"], fuzz_targets=None)
+            project.mkdir()
+            (project / "project.yaml").write_text(f"repo: {job.repo}\nprimary_contact: n/a\nlanguage: c\n"
+                                                  "dockerfile: Dockerfile\n")
+            clones = []
+
+            def clone(repo, commit, checkout, token=None):
+                clones.append(checkout)
+                subprocess.run(["git", "clone", "-q", "--no-checkout", str(upstream), str(checkout)], check=True)
+                subprocess.run(["git", "-C", str(checkout), "checkout", "-q", "--detach", commit], check=True)
+
+            try:
+                with mock.patch.object(check_build, "clone", clone):
+                    self.assertEqual(check_twice(job, work), 0)
+                self.assertEqual(clones, [work / "src"])
+                self.assertFalse((work / "twice" / "src").exists())
+                data = yaml.safe_load((work / "manifest.yaml").read_text())
+                # The repository at the commit was the build context: the image holds its checkout.
+                self.assertEqual(data["sources"], {"/src/example": commit})
+                [tag] = check_build.recorded_images(work / check_build.IMAGES)
+                self.assertEqual(data["builder"]["project_image"], check_build.image_id(tag))
+                self.assertEqual(data["rebuild"]["builder"], data["builder"])
+                self.assertEqual(data["rebuild"]["result"], "identical")
+                self.assertEqual(data["rebuild"]["targets"], data["targets"])
+                self.assertEqual((work / "raw" / "plain" / "preparation").read_bytes(),
+                                 (work / "twice" / "raw" / "plain" / "preparation").read_bytes())
+            finally:
+                remove_images(work)
 
     @unittest.skipUnless(QEMU, "no qemu-riscv64 on this machine")
     def test_exit_statuses(self):

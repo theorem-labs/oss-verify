@@ -1,7 +1,8 @@
 # Copyright 2026 Theorem Labs, PBC
 # SPDX-License-Identifier: Apache-2.0
 """Build tests/fixtures/example with the link records of oss-verify check --checks, and check what the records and the
-runs of the checks of the binaries give. Needs Docker and the toolchain image:
+runs of the checks of the binaries give; and run oss-verify check --twice --checks, whose checks of the binaries read
+the first compilation's records. Needs Docker and the toolchain image:
 
     OV_DOCKER_TESTS=1 uv run pytest
 
@@ -14,13 +15,15 @@ import shutil
 import subprocess
 
 import pytest
+import yaml
 
 from oss_verify import check_binaries
 from oss_verify import check_build
 from oss_verify import check_links
 from oss_verify import manifest
 from oss_verify import prepared
-from test_builder import RUN, at_once, compile_builds, docker_ready
+from test_builder import (ONE_TARGET, RUN, at_once, check_twice, compile_builds, docker_ready, example_copy,
+                          remove_images)
 
 FIXTURE = pathlib.Path(__file__).resolve().parent / "fixtures" / "example"
 TAG = f"oss-verify-test/example-records:{RUN}"
@@ -129,3 +132,32 @@ class TestRecords:
             if build == "asan":
                 # The AddressSanitizer runtime's shadow: a mapping of 4 GiB or more, which qemu's log cannot print.
                 assert any(int(fields[3], 16) >= 1 << 32 for fields in mmaps), mmaps[:5]
+
+
+@pytest.mark.skipif(os.environ.get("OV_DOCKER_TESTS") != "1" or not docker_ready(),
+                    reason="set OV_DOCKER_TESTS=1, with Docker and the toolchain image, to build the fixture")
+class TestTwiceWithChecks:
+    def test_the_checks_of_the_binaries_read_the_first_compilation(self, tmp_path):
+        """oss-verify check --twice --checks: the first compilation records its links and the second records none, the
+        two make the same bytes, and the checks of the binaries read the first one's records into manifest.yaml,
+        beside the rebuild block."""
+        job = check_build.Job(name="example", directory=example_copy(tmp_path / "project", ONE_TARGET),
+                              repo="https://example.invalid/example", ref="0" * 40, dockerfile="", builds=["plain"],
+                              fuzz_targets=None)
+        work, report = tmp_path / "work", tmp_path / "checks.md"
+        try:
+            code = check_twice(job, work, "--checks", str(report), "--checks-budget", "1")
+        finally:
+            remove_images(work)
+        assert code == 0
+        data = yaml.safe_load((work / "manifest.yaml").read_text())
+        assert data["rebuild"]["result"] == "identical"
+        assert (work / "raw" / "plain" / ".records").is_dir()
+        assert not (work / "twice" / "raw" / "plain" / ".records").exists()
+        instrumented = data["binary_checks"]["targets"]["example_fuzzer"]["plain"]["instrumented"]
+        assert instrumented["result"] == "plain", instrumented
+        listing = data["targets"]["example_fuzzer"]["builds"]["plain"]["uninstrumented"]
+        assert "libc" in {entry["kind"] for entry in listing}, listing
+        text = report.read_text()
+        assert "### The checks of the binaries" in text, text
+        assert "could not run them" not in text, text
