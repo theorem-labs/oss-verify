@@ -3687,7 +3687,8 @@ with open(os.environ["FAKE_PROBE_CALLS"], "a") as calls:
 
     def test_control_publish_prebuilt_does_not_wait_for_remake_prebuilt(self):
         caught = self.prebuilt_fails((f".github/workflows/{self.PUBLISH}", self.in_job(
-            "publish-prebuilt", "    needs: [rows, remake-prebuilt]\n", "    needs: rows\n")))
+            "publish-prebuilt", "    needs: [main-commit, rows, remake-prebuilt]\n",
+            "    needs: [main-commit, rows]\n")))
         self.assertIn("the jobs that publish-prebuilt waits for (needs)", caught)
 
     def test_control_publish_prebuilt_checks_out_main(self):
