@@ -404,6 +404,8 @@ def produce(store, registry, out, entries):
             published.append({"key": key(identity), "inputs": identity, "toolchain": toolchain, "digest": digest,
                               "layout": f"layouts/{name}"})
             made.add(key(identity))
+            size = sum(path.stat().st_size for path in (out / "layouts" / name / "blobs").rglob("*") if path.is_file())
+            say(f"{identity['kind']} {key(identity)}: {digest}, {size:,} bytes beside the toolchain's layers")
     (out / "prepared.json").write_text(json.dumps(published, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     say(f"{len(published)} image(s) to publish")
     return published
