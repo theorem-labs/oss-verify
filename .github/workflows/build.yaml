@@ -289,12 +289,15 @@ jobs:
           [[ $image == *@sha256:* ]] || { echo "::error::Unpinned toolchain image: $image"; exit 1; }
           docker pull "$image"
 
-      - name: Build the project twice with oss-verify check, and measure its checks
+      - name: Prepare the project image once, compile it twice with oss-verify check, and measure its checks
         id: build
         if: steps.project.outputs.name != ''
         env:
           NAME: ${{ steps.project.outputs.name }}
           SHA: ${{ steps.project.outputs.sha }}
+          # The builder, and the project image when the store holds a verified preparation of the same inputs, come
+          # from the public store, read with no credential (src/oss_verify/prepared.py); this job writes nothing there.
+          OSS_VERIFY_PREPARED_STORE: us-west1-docker.pkg.dev/theorem-app-ossv-prepared/prepared
         run: |
           # Until the token is printed again, the runner reads none of the build's output as a workflow command.
           resume="$(openssl rand -hex 16)"

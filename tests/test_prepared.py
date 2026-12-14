@@ -1,0 +1,331 @@
+# Copyright 2026 Theorem Labs, PBC
+# SPDX-License-Identifier: Apache-2.0
+"""The identities of prepared images, and the read-only resolver that takes one from the store only when a verified
+record names it for the same inputs:  uv run pytest tests/test_prepared.py
+
+The store here is an HTTP registry in this process. The tests that pass a record through stub the attestation check
+(verify); those that test it run GitHub's verifier on a forged bundle, and a stand-in gh for the certificate's ids. No
+test here is evidence that a production record is trusted: that is the after-merge check of a real publisher."""
+import contextlib
+import dataclasses
+import gzip
+import hashlib
+import http.server
+import io
+import json
+import os
+import shutil
+import tarfile
+import threading
+
+import pytest
+
+from oss_verify import check_build, prepared
+
+TOOLCHAIN = "example.org/toolchain@sha256:" + "1" * 64
+BUILDER = "sha256:" + "2" * 64
+COMMIT = "a" * 40
+PLATFORM = "linux/amd64"
+IMAGE_DIGEST = "sha256:" + "5" * 64
+
+
+@pytest.fixture
+def project(tmp_path):
+    directory = tmp_path / "project"
+    directory.mkdir()
+    (directory / "Dockerfile").write_text("ARG BASE_BUILDER\nFROM ${BASE_BUILDER}\nCOPY . /src\n")
+    (directory / "build.sh").write_text("#!/bin/sh\ntrue\n")
+    (directory / "build.sh").chmod(0o755)
+    return check_build.Job(name="demo", directory=directory, repo="https://example.org/demo", ref="main",
+                           dockerfile="", builds=["plain"], fuzz_targets=None, language="c")
+
+
+def identity(job, **changes):
+    options = dict(commit=COMMIT, toolchain=TOOLCHAIN, builder=BUILDER, platform=PLATFORM)
+    options.update(changes)
+    return prepared.project_inputs(job, **options)
+
+
+def test_context_identity_has_no_runner_paths(project, tmp_path):
+    other = tmp_path / "another-run" / "project"
+    shutil.copytree(project.directory, other)
+    assert identity(project) == identity(dataclasses.replace(project, directory=other))
+
+
+@pytest.mark.parametrize("change", ["bytes", "mode", "directory-mode", "ignore", "dockerfile-ignore", "symlink",
+                                    "bytecode"])
+def test_actual_context_changes_cannot_reuse_old_preparation(project, change):
+    before = identity(project)
+    if change == "bytes":
+        (project.directory / "build.sh").write_text("#!/bin/sh\nfalse\n")
+    elif change == "mode":
+        (project.directory / "build.sh").chmod(0o700)
+    elif change == "directory-mode":
+        (project.directory / "data").mkdir(mode=0o755)
+        before = identity(project)
+        (project.directory / "data").chmod(0o700)
+    elif change == "ignore":
+        (project.directory / ".dockerignore").write_text("build.sh\n")
+    elif change == "dockerfile-ignore":
+        (project.directory / "Dockerfile.dockerignore").write_text("build.sh\n")
+    elif change == "symlink":
+        (project.directory / "link").symlink_to("build.sh")
+        before = identity(project)
+        (project.directory / "link").unlink()
+        (project.directory / "link").symlink_to("Dockerfile")
+    else:
+        (project.directory / "__pycache__").mkdir()
+        (project.directory / "__pycache__" / "copied.pyc").write_bytes(b"image input")
+    assert identity(project) != before
+
+
+@pytest.mark.parametrize("changes", [
+    {"commit": "b" * 40}, {"toolchain": "example.org/toolchain@sha256:" + "3" * 64},
+    {"builder": "sha256:" + "4" * 64}, {"platform": "linux/arm64"},
+], ids=["source-pin", "toolchain", "builder", "platform"])
+def test_changed_effective_input_cannot_select_old_image(project, changes):
+    assert identity(project, **changes) != identity(project)
+
+
+def test_repository_and_selected_dockerfile_are_inputs(project):
+    upstream = dataclasses.replace(project, dockerfile="fuzz/Dockerfile")
+    assert identity(upstream) != identity(project)
+    assert identity(dataclasses.replace(upstream, dockerfile="other/Dockerfile")) != identity(upstream)
+    assert identity(dataclasses.replace(upstream, repo="https://example.org/other")) != identity(upstream)
+
+
+def test_upstream_lookup_needs_no_source_checkout(project, tmp_path):
+    upstream = dataclasses.replace(project, dockerfile="fuzz/Dockerfile", directory=tmp_path / "absent")
+    assert identity(upstream) == identity(dataclasses.replace(upstream, directory=project.directory))
+
+
+def test_compilation_selection_does_not_change_preparation(project):
+    assert identity(dataclasses.replace(project, builds=["ubsan", "asan"], fuzz_targets=["other"])) == identity(project)
+
+
+def test_unpinned_inputs_are_ineligible(project):
+    for changes in ({"commit": "main"}, {"toolchain": "example.org/toolchain:latest"}, {"builder": "local:tag"}):
+        assert identity(project, **changes) is None
+    assert prepared.builder_inputs("example.org/toolchain:latest", PLATFORM) is None
+
+
+def test_private_source_is_ineligible_even_with_no_token(project):
+    for repo in ("https://github.com/theorem-labs/model-gateway",
+                 "https://github.com/theorem-labs/theorem-cli-internal.git/"):
+        assert identity(dataclasses.replace(project, repo=repo)) is None
+
+
+def test_builder_and_recipe_changes_invalidate(project, tmp_path, monkeypatch):
+    builder = tmp_path / "builder"
+    builder.mkdir()
+    (builder / "Dockerfile").write_text("FROM toolchain\n")
+    monkeypatch.setattr(check_build, "BUILDER_DIR", builder)
+    before = prepared.builder_inputs(TOOLCHAIN, PLATFORM), identity(project)
+    (builder / "Dockerfile").write_text("FROM other\n")
+    assert prepared.builder_inputs(TOOLCHAIN, PLATFORM) != before[0]
+
+    def build_project(job, commit, builder, tag, work, token=None):
+        return check_build.run("docker", "build", "--no-cache", "-t", tag, str(job.directory))
+
+    monkeypatch.setattr(check_build, "build_project", build_project)
+    assert identity(project) != before[1]
+
+
+def test_each_inventory_row_is_a_public_pinned_preparation_of_a_directory_here():
+    rows = prepared.inventory()
+    assert rows
+    for job, commit, toolchain in rows:
+        assert job.directory.is_dir(), job.directory
+        assert prepared.project_inputs(job, commit=commit, toolchain=toolchain, builder=BUILDER,
+                                       platform=PLATFORM) is not None, job.name
+
+
+class Registry(http.server.ThreadingHTTPServer):
+    """An OCI registry's read side for `paths` ({/v2/... path: (content type, bytes)}), which asks each client for an
+    anonymous bearer token first, as Artifact Registry does."""
+
+    def __init__(self):
+        self.paths, self.requests = {}, []
+        super().__init__(("127.0.0.1", 0), Handler)
+
+    @property
+    def store(self):
+        return f"127.0.0.1:{self.server_address[1]}/prepared"
+
+    def add_record(self, files):
+        layer = io.BytesIO()
+        with tarfile.open(fileobj=layer, mode="w") as archive:
+            for name, data in files.items():
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+        blob = gzip.compress(layer.getvalue())
+        digest = "sha256:" + hashlib.sha256(blob).hexdigest()
+        return blob, digest
+
+    def hold(self, inputs, record, bundle=b"{}", extra=None):
+        blob, digest = self.add_record({prepared.RECORD: record, prepared.BUNDLE: bundle, **(extra or {})})
+        manifest = {"schemaVersion": 2, "mediaType": prepared.MANIFEST_TYPES[0],
+                    "layers": [{"mediaType": prepared.GZIP_LAYERS[0], "digest": digest, "size": len(blob)}]}
+        self.paths[f"/v2/prepared/records/manifests/{prepared.key(inputs)[7:]}"] = (
+            prepared.MANIFEST_TYPES[0], json.dumps(manifest).encode())
+        self.paths[f"/v2/prepared/records/blobs/{digest}"] = ("application/octet-stream", blob)
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.server.requests.append(self.path)
+        if self.path.startswith("/token"):
+            return self.answer(200, "application/json", b'{"token": "anonymous"}')
+        if self.headers.get("Authorization") != "Bearer anonymous":
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", f'Bearer realm="http://127.0.0.1:{self.server.server_address[1]}'
+                                                 '/token",service="test",scope="repository:prepared/records:pull"')
+            self.end_headers()
+            return
+        content_type, body = self.server.paths.get(self.path, (None, None))
+        if body is None:
+            return self.answer(404, "text/plain", b"not found")
+        self.answer(200, content_type, body)
+
+    def answer(self, status, content_type, body):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@pytest.fixture
+def registry():
+    server = Registry()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+def record_of(inputs, store, **changes):
+    record = {"version": prepared.VERSION, "inputs": inputs, "image": f"{store}/images@{IMAGE_DIGEST}",
+              "source": {"repository_id": prepared.PUBLISHER.repository_id, "commit": COMMIT}}
+    record.update(changes)
+    return json.dumps(record).encode()
+
+
+@pytest.fixture
+def docker(monkeypatch):
+    """The docker commands that check_build.run would run, with each answered 0; and no attestation check."""
+    commands = []
+    monkeypatch.setattr(check_build, "run", lambda *argv, **options: commands.append(argv) or 0)
+    monkeypatch.setattr(prepared, "verify", lambda record, bundle, signer: None)
+    return commands
+
+
+def test_a_verified_record_for_the_same_inputs_is_pulled_by_digest(project, registry, docker, tmp_path):
+    inputs = identity(project)
+    registry.hold(inputs, record_of(inputs, registry.store))
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert prepared.resolve(inputs, "local:tag", registry.store, tmp_path)
+    image = f"{registry.store}/images@{IMAGE_DIGEST}"
+    assert docker == [("docker", "pull", image), ("docker", "tag", image, "local:tag")]
+    assert "/token?service=test&scope=repository%3Aprepared%2Frecords%3Apull" in registry.requests
+
+
+@pytest.mark.parametrize("case", ["other-inputs", "outside-the-store", "a-tag", "other-repository", "extra-file",
+                                  "no-record"])
+def test_an_ineligible_or_missing_record_leaves_local_preparation(project, registry, docker, tmp_path, case):
+    inputs = identity(project)
+    other = identity(project, commit="b" * 40)
+    records = {
+        "other-inputs": record_of(other, registry.store),
+        "outside-the-store": record_of(inputs, registry.store, image=f"evil.example/prepared/images@{IMAGE_DIGEST}"),
+        "a-tag": record_of(inputs, registry.store, image=f"{registry.store}/images:latest"),
+        "other-repository": record_of(inputs, registry.store, source={"repository_id": "1", "commit": COMMIT}),
+    }
+    if case == "extra-file":
+        registry.hold(inputs, record_of(inputs, registry.store), extra={"run.sh": b"#!/bin/sh\n"})
+    elif case != "no-record":
+        registry.hold(inputs, records[case])
+    with contextlib.redirect_stdout(io.StringIO()) as said:
+        assert not prepared.resolve(inputs, "local:tag", registry.store, tmp_path)
+    assert docker == []
+    assert "preparing it here" in said.getvalue()
+
+
+def test_github_s_verifier_refuses_a_forged_bundle(project, registry, tmp_path):
+    if shutil.which("gh") is None:
+        pytest.fail("gh is needed: it is the verifier of every consumer")
+    inputs = identity(project)
+    registry.hold(inputs, record_of(inputs, registry.store), bundle=b'{"mediaType": "application/vnd.dev.sigstore'
+                                                                     b'.bundle.v0.3+json"}')
+    with pytest.raises(prepared.Rejected, match="gh attestation verify refused it"):
+        prepared.lookup(inputs, registry.store, tmp_path)
+
+
+@pytest.mark.parametrize("field, value", [("sourceRepositoryIdentifier", "1"), ("sourceRepositoryOwnerIdentifier", "2"),
+                                          ("buildTrigger", "pull_request"), ("runnerEnvironment", "self-hosted")])
+def test_a_certificate_of_another_repository_trigger_or_runner_is_refused(tmp_path, monkeypatch, field, value):
+    certificate = {"sourceRepositoryIdentifier": prepared.PUBLISHER.repository_id,
+                   "sourceRepositoryOwnerIdentifier": prepared.PUBLISHER.owner_id,
+                   "buildTrigger": prepared.PUBLISHER.trigger, "runnerEnvironment": "github-hosted"}
+    answers = [certificate, {**certificate, field: value}]
+    tool = tmp_path / "bin"
+    tool.mkdir()
+    gh = tool / "gh"
+    gh.write_text(f"#!/bin/sh\ncat {tmp_path / 'answer.json'}\n")
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tool}{os.pathsep}{os.environ['PATH']}")
+    for answer, accepted in zip(answers, (True, False)):
+        (tmp_path / "answer.json").write_text(json.dumps([{"verificationResult": {"signature": {
+            "certificate": answer}}}]))
+        if accepted:
+            prepared.verify(tmp_path / "r", tmp_path / "b", prepared.PUBLISHER)
+        else:
+            with pytest.raises(prepared.Rejected, match="not the publisher's"):
+                prepared.verify(tmp_path / "r", tmp_path / "b", prepared.PUBLISHER)
+
+
+def test_a_hit_for_a_repository_s_own_dockerfile_clones_and_builds_nothing(project, registry, docker, tmp_path,
+                                                                           monkeypatch):
+    upstream = dataclasses.replace(project, dockerfile="fuzz/Dockerfile", directory=tmp_path / "absent")
+    monkeypatch.setattr(prepared, "docker_platform", lambda: PLATFORM)
+    for name in ("clone", "build_builder", "build_project"):
+        monkeypatch.setattr(check_build, name, lambda *args, **kwargs: pytest.fail(f"{name} ran on a hit"))
+    builder_inputs = prepared.builder_inputs(TOOLCHAIN, PLATFORM)
+    project_inputs = prepared.project_inputs(upstream, commit=COMMIT, toolchain=TOOLCHAIN,
+                                             builder=prepared.key(builder_inputs), platform=PLATFORM)
+    for inputs in (builder_inputs, project_inputs):
+        registry.hold(inputs, record_of(inputs, registry.store))
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert prepared.prepare(upstream, COMMIT, tmp_path, TOOLCHAIN, "project:tag", store=registry.store) == \
+            check_build.builder_tag(TOOLCHAIN)
+    assert [command[:2] for command in docker] == [("docker", "pull"), ("docker", "tag")] * 2
+
+
+def test_a_private_project_is_built_here_with_its_token(project, registry, docker, tmp_path, monkeypatch):
+    private = dataclasses.replace(project, repo="https://github.com/theorem-labs/cjson-ossv267")
+    monkeypatch.setattr(prepared, "docker_platform", lambda: PLATFORM)
+    built = []
+    monkeypatch.setattr(check_build, "build_builder", lambda toolchain: built.append("builder"))
+    monkeypatch.setattr(check_build, "build_project",
+                        lambda job, commit, builder, tag, work, token=None: built.append(("project", token)))
+    with contextlib.redirect_stdout(io.StringIO()):
+        prepared.prepare(private, COMMIT, tmp_path, TOOLCHAIN, "project:tag", token="t0ken", store=registry.store)
+    assert built == ["builder", ("project", "t0ken")]
+    assert not any("/records/manifests/" in path and path.endswith(prepared.key(identity(project))[7:])
+                   for path in registry.requests)
+
+
+def test_with_no_store_nothing_is_read_and_both_images_are_built(project, tmp_path, monkeypatch):
+    monkeypatch.delenv(prepared.STORE_ENV, raising=False)
+    monkeypatch.setattr(prepared, "docker_platform", lambda: pytest.fail("docker was asked with no store"))
+    built = []
+    monkeypatch.setattr(check_build, "build_builder", lambda toolchain: built.append("builder"))
+    monkeypatch.setattr(check_build, "build_project",
+                        lambda job, commit, builder, tag, work, token=None: built.append("project"))
+    prepared.prepare(project, COMMIT, tmp_path, TOOLCHAIN, "project:tag")
+    assert built == ["builder", "project"]

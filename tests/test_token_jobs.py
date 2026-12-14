@@ -56,7 +56,8 @@ MODULE = re.compile(r"-m\s+([A-Za-z_][\w.]*)|^\s*from\s+([A-Za-z_][\w.]*)\s+impo
 # matrix.
 HOLDERS = {("enroll-dispatch.yml", "dispatch"), ("held-runs.yml", "held-runs"), ("review.yml", "screen"),
            ("review.yml", "review"), ("review.yml", "hold"), ("review.yml", "comment"), ("review.yml", "triage"),
-           ("toolchain-images-publish.yaml", "publish"), ("toolchain-images-publish.yaml", "publish-prebuilt")}
+           ("toolchain-images-publish.yaml", "publish"), ("toolchain-images-publish.yaml", "publish-prebuilt"),
+           ("prepared-images-publish.yaml", "publish")}
 FEEDERS = {("enroll-dispatch.yml", "decide"), ("review.yml", "route"), ("review.yml", "gather"),
            ("review.yml", "triage-gather"), ("toolchain-images-publish.yaml", "remake-prebuilt"),
            ("toolchain-images-publish.yaml", "rows")}

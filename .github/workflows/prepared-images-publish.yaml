@@ -1,0 +1,120 @@
+# Copyright 2026 Theorem Labs, PBC
+# SPDX-License-Identifier: Apache-2.0
+name: "Prepared images: publish"
+# Publishes the images that a run of prepared-images.yaml (Prepared images) on main prepared, to the public store
+# us-west1-docker.pkg.dev/theorem-app-ossv-prepared/prepared, and attests for each one the record that maps its input
+# identity to its digest (src/oss_verify/prepared.py). GitHub runs main's copy of this file on workflow_run.
+#
+# The store's one writer is the account ossv-prepared-publisher@theorem-agent-root, through the workload-identity pool
+# ossv-prepared-publisher, whose provider admits a token of this file alone: repository and owner ids, refs/heads/main,
+# this file as workflow and job workflow, the event workflow_run, the environment prepared-images (main its one branch)
+# and a GitHub-hosted runner (theorem-labs/agent-infra's root/ and github/ programs). So no branch, pull request or other
+# workflow writes the store, whatever GITHUB_TOKEN permissions it asks for; the repository's GHCR package grant gives
+# nothing there.
+#
+# The job runs no code of src/, no Dockerfile and no image: .github/scripts/prepared-images-publish runs gh, jq, crane,
+# sha256sum, tar and unzip on the producer's artifact, which it takes by its id and its SHA-256, after checking that the
+# artifact is of the producer's push run on main that passed. It refuses an image whose first layers are not the pinned
+# toolchain's own blobs, so a consumer that pulled the toolchain from its registry first downloads only the new layers,
+# and it moves no tag to other contents. A consumer trusts no tag: it verifies the record with GitHub's attestation
+# verifier, pinned to this file on main, and compares its inputs with its own.
+on:
+  workflow_run:
+    workflows: ["Prepared images"]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+cache-mode: none
+
+concurrency:
+  group: prepared-images-publish
+  cancel-in-progress: false
+
+env:
+  STORE: us-west1-docker.pkg.dev/theorem-app-ossv-prepared/prepared
+  CRANE_VERSION: v0.22.1
+  CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+  CRANE_ARCHIVE: go-containerregistry_Linux_x86_64.tar.gz
+
+jobs:
+  publish:
+    # A push run on main of this repository that passed, of the file prepared-images.yaml: branches above also starts
+    # this for a run of a fork's branch named main, and workflows finds the producer by its name alone.
+    if: >-
+      github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.head_branch == 'main'
+      && github.event.workflow_run.repository.id == 1429568498
+      && github.event.workflow_run.head_repository.id == 1429568498
+      && github.event.workflow_run.path == '.github/workflows/prepared-images.yaml'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: {name: prepared-images, deployment: false}
+    permissions:
+      contents: read      # this file's script, at this run's own commit
+      actions: read       # the producer run's artifact
+      id-token: write     # the store's writer, and the attestation's signature
+      attestations: write # attest-build-provenance stores the attestation on this repository
+    env:
+      REPOSITORY: ${{ github.repository }}
+      REPOSITORY_ID: ${{ github.event.workflow_run.repository.id }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/prepared-images-publish
+          sparse-checkout-cone-mode: false
+
+      - name: Install crane
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/$CRANE_ARCHIVE" \
+            "https://github.com/google/go-containerregistry/releases/download/$CRANE_VERSION/$CRANE_ARCHIVE"
+          echo "$CRANE_SHA256  $RUNNER_TEMP/$CRANE_ARCHIVE" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/$CRANE_ARCHIVE" -C "$RUNNER_TEMP/bin" crane
+
+      - name: The producer run's artifact, by its id and its SHA-256
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/prepared-images-publish fetch "$RUNNER_TEMP/handoff"
+
+      - id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: projects/844532188053/locations/global/workloadIdentityPools/ossv-prepared-publisher/providers/ossv-prepared-publisher
+          service_account: ossv-prepared-publisher@theorem-agent-root.iam.gserviceaccount.com
+          token_format: access_token
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Push each image that the store does not hold, and write its record
+        id: stage
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          set -euo pipefail
+          PATH="$RUNNER_TEMP/bin:$PATH"
+          crane auth login us-west1-docker.pkg.dev -u oauth2accesstoken --password-stdin <<< "$TOKEN"
+          .github/scripts/prepared-images-publish stage "$RUNNER_TEMP/handoff" "$STORE" "$RUNNER_TEMP/records"
+          shopt -s nullglob
+          records=("$RUNNER_TEMP"/records/*/preparation.json)
+          echo "count=${#records[@]}" >> "$GITHUB_OUTPUT"
+
+      - id: attest
+        if: steps.stage.outputs.count != '0'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/records/*/preparation.json
+
+      - name: Push each record with its attestation
+        if: steps.stage.outputs.count != '0'
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          PATH="$RUNNER_TEMP/bin:$PATH"
+          .github/scripts/prepared-images-publish records "$RUNNER_TEMP/records" "$BUNDLE" "$STORE"

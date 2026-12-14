@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Copyright 2026 Theorem Labs, PBC
+# SPDX-License-Identifier: Apache-2.0
+#
+# The steps of .github/workflows/prepared-images-publish.yaml that read the producer's handoff and write the store,
+# with pinned tools alone (gh, jq, crane, sha256sum, tar, unzip): no Dockerfile, image or code of this repository's
+# src/ runs here, since the job that runs this holds the store's writer.
+#
+#   prepared-images-publish fetch DIR
+#       Download the producer run's one artifact prepared-images into DIR, by its id, and check its SHA-256 against
+#       the digest GitHub recorded for it. RUN_ID and HEAD_SHA name the run (the workflow_run event's), REPOSITORY its
+#       repository, and the artifact must name that run, that commit and REPOSITORY_ID.
+#   prepared-images-publish stage DIR STORE RECORDS
+#       For each entry of DIR/prepared.json that STORE holds no record for: check its key against its inputs, its
+#       layout against its digest, and the toolchain's layers against the start of the image; copy the toolchain to
+#       STORE/images, push the layout as STORE/images:<kind>-<key>, and write RECORDS/<key>/preparation.json, the record
+#       that the attestation signs. RUN_ID, RUN_ATTEMPT, HEAD_SHA and REPOSITORY_ID go into each record.
+#   prepared-images-publish records RECORDS BUNDLE STORE
+#       Push each record with the attestation bundle BUNDLE as the image STORE/records:<key>, whose one layer holds the
+#       two files (src/oss_verify/prepared.py, read_record).
+#
+# A tag is where a consumer looks, never what it trusts: it trusts a record only after GitHub's verifier and its own
+# identity agree (src/oss_verify/prepared.py). Still no step moves a tag to other contents: an entry whose image tag
+# holds another digest stops the run.
+set -euo pipefail
+
+GZIP_LAYERS='["application/vnd.oci.image.layer.v1.tar+gzip","application/vnd.docker.image.rootfs.diff.tar.gzip"]'
+
+die() { echo "::error::$1" >&2; exit 1; }
+
+fetch() {
+  local out=$1 artifacts id digest
+  artifacts=$(gh api --paginate "repos/$REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
+    --jq '.artifacts[] | select(.name == "prepared-images")' | jq -s .)
+  [ "$(jq length <<< "$artifacts")" = 1 ] || die "run $RUN_ID has not exactly one artifact prepared-images"
+  jq -e --argjson run "$RUN_ID" --arg sha "$HEAD_SHA" --argjson repo "$REPOSITORY_ID" \
+    '.[0] | .expired == false and .workflow_run.id == $run and .workflow_run.head_sha == $sha
+     and .workflow_run.repository_id == $repo and (.digest | test("^sha256:[0-9a-f]{64}$"))' <<< "$artifacts" \
+    > /dev/null || die "the artifact prepared-images is not of run $RUN_ID at $HEAD_SHA of repository $REPOSITORY_ID"
+  id=$(jq -r '.[0].id' <<< "$artifacts")
+  digest=$(jq -r '.[0].digest' <<< "$artifacts")
+  mkdir -p "$out"
+  gh api "repos/$REPOSITORY/actions/artifacts/$id/zip" > "$out.zip"
+  [ "sha256:$(sha256sum < "$out.zip" | cut -d' ' -f1)" = "$digest" ] || die "the artifact $id does not have its digest"
+  unzip -q "$out.zip" -d "$out"
+  rm -f -- "$out.zip"
+  echo "artifact $id ($digest) of run $RUN_ID at $HEAD_SHA"
+}
+
+stage() {
+  local dir=$1 store=$2 records=$3 entries entry key hex kind inputs toolchain digest layout index manifest held base \
+    pushed
+  entries=$(jq -c '.[]' "$dir/prepared.json") || die "$dir/prepared.json is no JSON list"
+  mkdir -p "$records"
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    key=$(jq -r .key <<< "$entry")
+    hex=${key#sha256:}
+    inputs=$(jq -c .inputs <<< "$entry")
+    kind=$(jq -r .kind <<< "$inputs")
+    toolchain=$(jq -r .toolchain <<< "$entry")
+    digest=$(jq -r .digest <<< "$entry")
+    layout=$(jq -r .layout <<< "$entry")
+    [[ $key =~ ^sha256:[0-9a-f]{64}$ && ( $kind == builder || $kind == project ) ]] \
+      || die "an entry has the key $key and the kind $kind"
+    [ "sha256:$(jq -cjS . <<< "$inputs" | sha256sum | cut -d' ' -f1)" = "$key" ] || die "$key is not the key of its inputs"
+    [[ $toolchain =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ && $toolchain == "$(jq -r .toolchain <<< "$inputs")" ]] \
+      || die "$key: the toolchain $toolchain is not its inputs' pinned toolchain"
+    [[ $digest =~ ^sha256:[0-9a-f]{64}$ && $layout == "layouts/$kind-$hex" ]] \
+      || die "$key: the layout $layout, the digest $digest"
+    index=$(jq -c '[.manifests[].digest]' "$dir/$layout/index.json")
+    [ "$index" = "[\"$digest\"]" ] || die "$key: the layout holds $index, not $digest alone"
+    manifest="$dir/$layout/blobs/sha256/${digest#sha256:}"
+    [ "sha256:$(sha256sum < "$manifest" | cut -d' ' -f1)" = "$digest" ] || die "$key: the manifest is not $digest"
+    if crane manifest "$store/records:$hex" > /dev/null 2>&1; then
+      echo "$kind $key: the store holds its record"
+      continue
+    fi
+    held=$(crane digest "$store/images:$kind-$hex" 2> /dev/null || true)
+    [ -z "$held" ] || [ "$held" = "$digest" ] || die "$key: $store/images:$kind-$hex holds $held, not $digest"
+    base=$(crane manifest "$toolchain" | jq -c .layers)
+    jq -e --argjson old "$base" --argjson gzip "$GZIP_LAYERS" '
+      .layers as $new | ($new | length) > ($old | length) and all(range($old | length); . as $i |
+        $new[$i].digest == $old[$i].digest and $new[$i].size == $old[$i].size
+        and ($gzip | index($new[$i].mediaType)) != null and ($gzip | index($old[$i].mediaType)) != null)' \
+      "$manifest" > /dev/null || die "$key: the image does not start with the layers of $toolchain"
+    crane copy "$toolchain" "$store/images:base-${toolchain##*@sha256:}"
+    pushed=$(crane push "$dir/$layout" "$store/images:$kind-$hex")
+    [ "${pushed##*@}" = "$digest" ] || die "$key: the store took $pushed, not $digest"
+    mkdir -p "$records/$hex"
+    jq -n --argjson inputs "$inputs" --arg image "$store/images@$digest" --arg repo "$REPOSITORY_ID" \
+      --arg commit "$HEAD_SHA" --argjson run "$RUN_ID" --argjson attempt "$RUN_ATTEMPT" \
+      '{version: 1, inputs: $inputs, image: $image,
+        source: {repository_id: $repo, workflow: ".github/workflows/prepared-images.yaml", commit: $commit,
+                 run_id: $run, run_attempt: $attempt}}' > "$records/$hex/preparation.json"
+    echo "$kind $key: $store/images@$digest"
+  done <<< "$entries"
+}
+
+records() {
+  local records=$1 bundle=$2 store=$3 record directory hex
+  for record in "$records"/*/preparation.json; do
+    [ -e "$record" ] || continue
+    directory=$(dirname "$record")
+    hex=$(basename "$directory")
+    [[ $hex =~ ^[0-9a-f]{64}$ ]] || die "a record in $directory"
+    if crane manifest "$store/records:$hex" > /dev/null 2>&1; then
+      die "$store/records:$hex was written while this run published it"
+    fi
+    cp -- "$bundle" "$directory/preparation.sigstore.json"
+    tar -C "$directory" --owner=0 --group=0 --numeric-owner -cf "$directory.tar" preparation.json \
+      preparation.sigstore.json
+    crane append --oci-empty-base -f "$directory.tar" -t "$store/records:$hex"
+  done
+}
+
+case "${1:-}" in
+  fetch) fetch "$2" ;;
+  stage) stage "$2" "$3" "$4" ;;
+  records) records "$2" "$3" "$4" ;;
+  *) die "usage: prepared-images-publish fetch DIR | stage DIR STORE RECORDS | records RECORDS BUNDLE STORE" ;;
+esac

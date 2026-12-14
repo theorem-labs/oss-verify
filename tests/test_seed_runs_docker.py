@@ -27,6 +27,7 @@ import pytest
 from oss_verify import check_binaries
 from oss_verify import check_build
 from oss_verify import check_checks
+from oss_verify import prepared
 from oss_verify import validate
 from test_builder import RUN, docker_ready
 
@@ -72,7 +73,7 @@ class TestSeedRuns:
         cls.labels = check_build.work_label(cls.work)
         job = check_build.Job(name="example", directory=FIXTURE, repo="https://example.invalid/example", ref="",
                               dockerfile="", builds=[BUILD], fuzz_targets=None)
-        check_build.build_project(job, "0" * 40, check_build.build_builder(), TAG, cls.work)
+        prepared.prepare(job, "0" * 40, cls.work, check_build.newest_toolchain(), TAG)
         cls.raw = cls.work / "raw" / BUILD
         # As oss-verify check --checks compiles: with records, so that compile also makes the quiet twin. The records
         # change no byte of the binary (tests/test_binary_checks_docker.py, test_records_change_no_byte).

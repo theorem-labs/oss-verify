@@ -869,7 +869,9 @@ class GoogleIdentities(unittest.TestCase):
     # Each pool that a job can sign in through: the number of its project, its one provider, and the accounts that its
     # jobs can act as (any account of a project, as "*@<the project's domain>", or one account).
     POOLS = {"github": ("844532188053", "github-ossv", "*@theorem-agent-root.iam.gserviceaccount.com"),
-             "review-screen": ("805240912354", "github", "review-screen@theorem-agent-infra.iam.gserviceaccount.com")}
+             "review-screen": ("805240912354", "github", "review-screen@theorem-agent-infra.iam.gserviceaccount.com"),
+             "ossv-prepared-publisher": ("844532188053", "ossv-prepared-publisher",
+                                         "ossv-prepared-publisher@theorem-agent-root.iam.gserviceaccount.com")}
     PROVIDER = r"projects/([0-9]+)/locations/global/workloadIdentityPools/([^/]+)/providers/([^/]+)"
     # Where a job names a provider or an account: these environment variables, and these inputs of a step
     # (google-github-actions/auth's).
@@ -878,7 +880,8 @@ class GoogleIdentities(unittest.TestCase):
     INPUTS = {"workload_identity_provider": "provider", "service_account": "account"}
     # The jobs that sign in to Google, by file. The test must find each of them, so that it cannot pass on no job.
     JOBS = {("review.yml", "screen"), ("review.yml", "review"), ("review.yml", "hold"), ("review.yml", "comment"),
-            ("review.yml", "triage"), ("enroll-dispatch.yml", "dispatch"), ("required-checks.yml", "post")}
+            ("review.yml", "triage"), ("enroll-dispatch.yml", "dispatch"), ("required-checks.yml", "post"),
+            ("prepared-images-publish.yaml", "publish")}
 
     def identities(self):
         """The (file, job) pairs of the workflows of .github/workflows that name a provider or an account, and each way
@@ -3905,7 +3908,7 @@ def main_only_on_pull_request(path, job, holds):
     credential with `holds` and declares no environment."""
     where = f"{path}: the job {job} can get a credential ({holds})"
     return [f"{where} and declares no environment, so a run of any branch gets it: it must declare one of comment, "
-            "enroll-review, required-checks, review-screen, whose one deployment branch is main",
+            "enroll-review, prepared-images, required-checks, review-screen, whose one deployment branch is main",
             f"{where} and its workflow starts on pull_request, where it would run beside a pull request's code"]
 
 
@@ -4191,8 +4194,9 @@ class Owners(unittest.TestCase):
         # The workflows with a credential today: the check reads them, so it can fail.
         self.assertEqual(sorted(reads), [f".github/workflows/{name}" for name in (
             "codeql-actions.yml", "codeql-c-cpp.yml", "codeql-python.yml", "codeql.yml",
-            "enroll-dispatch.yml", "held-runs.yml", "required-checks.yml", "review.yml",
-            "toolchain-images-publish.yaml")])
+            "enroll-dispatch.yml", "held-runs.yml", "prepared-images-publish.yaml", "required-checks.yml",
+            "review.yml", "toolchain-images-publish.yaml")])
+        self.assertIn(".github/scripts/prepared-images-publish", reads[".github/workflows/prepared-images-publish.yaml"])
         self.assertIn(".github/scripts/review-gather", reads[".github/workflows/review.yml"])
         # The poster's post job reads the script that its read job ran, through its outputs: both owned.
         self.assertIn(".github/scripts/required-check", reads[".github/workflows/required-checks.yml"])
@@ -4712,8 +4716,9 @@ CREDENTIALED_JOBS = {
     (".github/workflows/review.yml", "triage", "comment"),
     (".github/workflows/enroll-dispatch.yml", "dispatch", "comment"),
     (".github/workflows/required-checks.yml", "post", "required-checks"),
+    (".github/workflows/prepared-images-publish.yaml", "publish", "prepared-images"),
 }
-MAIN_ONLY = "comment, enroll-review, required-checks, review-screen"
+MAIN_ONLY = "comment, enroll-review, prepared-images, required-checks, review-screen"
 NO_ENVIRONMENT = (" and declares no environment, so a run of any branch gets it: it must declare one of "
                   f"{MAIN_ONLY}, whose one deployment branch is main")
 # What (m) says of a run that can put other code than its run's own commit in the workspace.

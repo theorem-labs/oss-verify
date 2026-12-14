@@ -19,6 +19,7 @@ from oss_verify import check_binaries
 from oss_verify import check_build
 from oss_verify import check_links
 from oss_verify import manifest
+from oss_verify import prepared
 from test_builder import RUN, at_once, compile_builds, docker_ready
 
 FIXTURE = pathlib.Path(__file__).resolve().parent / "fixtures" / "example"
@@ -38,8 +39,7 @@ class TestRecords:
         request.addfinalizer(lambda: subprocess.run(["docker", "image", "rm", TAG], capture_output=True))
         job = check_build.Job(name="example", directory=FIXTURE, repo="https://example.invalid/example", ref="",
                               dockerfile="", builds=BUILDS, fuzz_targets=None)
-        builder = check_build.build_builder()
-        check_build.build_project(job, "0" * 40, builder, TAG, cls.work)
+        prepared.prepare(job, "0" * 40, cls.work, check_build.newest_toolchain(), TAG)
         labels = check_build.work_label(cls.work)
         # The six compiles at once: the recorded and the unrecorded builds read nothing of each other.
         at_once(lambda kind: compile_builds(TAG, {build: cls.work / kind / build for build in BUILDS}, labels,

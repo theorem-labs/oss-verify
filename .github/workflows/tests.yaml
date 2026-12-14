@@ -149,7 +149,7 @@ env:
   # there, and docker runs them. tests/test_routed_workflows.py checks that each test runs in one of the two jobs.
   DOCKER_TESTS: >-
     tests/test_builder.py tests/test_append_docker.py tests/test_binary_checks_docker.py tests/test_seed_runs_docker.py
-    tests/test_target_settings_docker.py
+    tests/test_target_settings_docker.py tests/test_prepared_docker.py
   # docker's crane: go-containerregistry's, pinned by version and by the SHA-256 of its release archive, the same as
   # toolchain-images.yaml's (tests/test_routed_workflows.py compares them).
   CRANE_VERSION: v0.22.1
@@ -400,6 +400,7 @@ jobs:
             tests: >-
               tests/test_builder.py::Builder tests/test_builder.py::UbsanChecks tests/test_builder.py::GoBuilder
               tests/test_builder.py::AllocationFailureOnCjson tests/test_builder.py::FramePointersC
+              tests/test_prepared_docker.py
           - shard: python-records
             workers: 3
             languages: python c
@@ -418,6 +419,9 @@ jobs:
           - 5000:5000
     env:
       PYTHONPATH: ${{ github.workspace }}/src
+      # The Docker tests take each stable fixture's builder and project image from the public store when it holds a
+      # verified preparation of the same inputs (src/oss_verify/prepared.py), with no credential; else they build it.
+      OSS_VERIFY_PREPARED_STORE: us-west1-docker.pkg.dev/theorem-app-ossv-prepared/prepared
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)
         with:

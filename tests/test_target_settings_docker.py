@@ -18,6 +18,7 @@ import pytest
 from oss_verify import check_binaries
 from oss_verify import check_build
 from oss_verify import check_links
+from oss_verify import prepared
 from oss_verify import validate
 from test_builder import RUN, compile_builds, docker_ready, each_build_at_once
 
@@ -45,8 +46,7 @@ class TestTargetSettings:
         job = check_build.Job(name="target-settings", directory=FIXTURE,
                               repo="https://example.invalid/target-settings", ref="", dockerfile="", builds=BUILDS,
                               fuzz_targets=None)
-        builder = check_build.build_builder()
-        check_build.build_project(job, "0" * 40, builder, TAG, work)
+        prepared.prepare(job, "0" * 40, work, check_build.newest_toolchain(), TAG)
         labels = check_build.work_label(work)
         cls.raw = {build: work / build for build in BUILDS}
         compile_builds(TAG, cls.raw, labels, record=True)

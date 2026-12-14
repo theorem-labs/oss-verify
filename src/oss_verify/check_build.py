@@ -559,6 +559,12 @@ def build_environment():
     return {**os.environ, "BUILDX_NO_DEFAULT_ATTESTATIONS": "1"}
 
 
+def builder_tag(image):
+    """The local tag of the builder made FROM the toolchain `image`: it names infra/base-builder's content and the
+    toolchain, so a run can look for a prepared builder before it builds one."""
+    return f"oss-verify-base-builder:{tree_hash(BUILDER_DIR)[:16]}-{toolchain_id(image)}"
+
+
 def build_builder(image=None):
     """Build the builder image from infra/base-builder, FROM the toolchain `image` (the newest for C if None). Return
     its tag. Two runs on this host that build the same builder at once take turns (cache_lock), and the second finds
@@ -566,7 +572,7 @@ def build_builder(image=None):
     "image ... already exists" (Docker 29's containerd image store). The turn is a courtesy to another run: where the
     cache directory cannot hold its lock (a read-only home), the build goes on without it."""
     image = image or newest_toolchain()
-    tag = f"oss-verify-base-builder:{tree_hash(BUILDER_DIR)[:16]}-{toolchain_id(image)}"
+    tag = builder_tag(image)
     require_buildkit()
     step(f"docker build: the builder ({tag}), FROM {image}")
     with contextlib.ExitStack() as turn:

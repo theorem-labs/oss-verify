@@ -21,6 +21,7 @@ import yaml
 from oss_verify import check as check_tool
 from oss_verify import check_build
 from oss_verify import manifest
+from oss_verify import prepared
 from oss_verify import validate
 from test_layout import layout as layout_script, out_tree
 from test_manifest import PT_DYNAMIC, PT_INTERP, PT_LOAD, elf
@@ -673,11 +674,12 @@ class TestProjectTag:
                               ref="", dockerfile="", builds=BUILDS, fuzz_targets=None, ubsan_checks=None,
                               language="c")
         with pytest.MonkeyPatch.context() as patch:
+            patch.delenv(prepared.STORE_ENV, raising=False)
             patch.setattr(check_build, "build_builder", lambda *args: self.BUILDER)
             patch.setattr(check_build, "build_project", build_project)
             with pytest.raises(check_build.Failed):
                 check_tool.prepare(job, self.COMMIT, home, TOOLCHAIN, home)
-        assert seen == [[check_build.project_tag(job, self.COMMIT, self.BUILDER, home)]]
+        assert seen == [[check_build.project_tag(job, self.COMMIT, check_build.builder_tag(TOOLCHAIN), home)]]
 
     def test_every_container_carries_the_work_label(self):
         label = check_build.work_label(self.HOME)

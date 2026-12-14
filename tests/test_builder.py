@@ -38,6 +38,7 @@ import yaml
 from oss_verify import check as check_tool
 from oss_verify import check_build
 from oss_verify import manifest
+from oss_verify import prepared
 from oss_verify import validate
 
 FIXTURE = pathlib.Path(__file__).resolve().parent / "fixtures" / "example"
@@ -208,8 +209,7 @@ class Builder(unittest.TestCase):
         cls.work = pathlib.Path(cls.scratch.name)
         cls.job = check_build.Job(name="example", directory=FIXTURE, repo="https://example.invalid/example", ref="",
                                   dockerfile="", builds=BUILDS, fuzz_targets=None)
-        cls.builder = check_build.build_builder()
-        check_build.build_project(cls.job, "0" * 40, cls.builder, TAG, cls.work)
+        cls.builder = prepared.prepare(cls.job, "0" * 40, cls.work, check_build.newest_toolchain(), TAG)
         cls.raw = {build: cls.work / "raw" / build for build in BUILDS}
         compile_builds(TAG, cls.raw, check_build.work_label(cls.work))
         cls.found = {build: manifest.discover(directory) for build, directory in cls.raw.items()}
@@ -233,14 +233,18 @@ class Builder(unittest.TestCase):
                 self.assertTrue(manifest.has_symbol_table(self.raw[build] / target))
 
     def test_identical_image_builds_keep_image_ids(self):
-        """A second build of the builder and of the project image, from the same inputs, gives each the image id it
-        had. Without the build environment's BUILDX_NO_DEFAULT_ATTESTATIONS (check_build.build_environment), an image
+        """A second local build of the builder and of the project image, from the same inputs, gives each the image id
+        it had. Without the build environment's BUILDX_NO_DEFAULT_ATTESTATIONS (check_build.build_environment), an image
         store that holds attestations, as the containerd image store does, gives each build a provenance attestation
-        with the build's own times, and so a new id. Docker's classic image store holds none."""
-        images = (self.builder, TAG)
+        with the build's own times, and so a new id. Docker's classic image store holds none. Both builds are local:
+        the class's own images can come from the prepared-image store."""
+        tag = f"{TAG}-local"
+        self.addCleanup(subprocess.run, ["docker", "image", "rm", tag], capture_output=True)
+        images = (check_build.build_builder(), tag)
+        check_build.build_project(self.job, "0" * 40, images[0], tag, self.work)
         before = [check_build.image_id(image) for image in images]
         check_build.build_builder()
-        check_build.build_project(self.job, "0" * 40, self.builder, TAG, self.work)
+        check_build.build_project(self.job, "0" * 40, images[0], tag, self.work)
         self.assertEqual([check_build.image_id(image) for image in images], before)
 
     def test_twice_keeps_preparation_but_not_compilation_state(self):
@@ -328,7 +332,7 @@ class UbsanChecks(unittest.TestCase):
             job = check_build.Job(name="example", directory=FIXTURE, repo="https://example.invalid/example", ref="",
                                   dockerfile="", builds=["ubsan"], fuzz_targets=None)
             try:
-                check_build.build_project(job, "0" * 40, check_build.build_builder(), tag, work)
+                prepared.prepare(job, "0" * 40, work, check_build.newest_toolchain(), tag)
                 raw = work / "raw"
                 # null only: the null load traps, and the signed overflow, which the fixed flags catch, does not.
                 # The C compiles also leave out function, as a c++ project's do.
@@ -375,7 +379,7 @@ class UbsanChecks(unittest.TestCase):
                 return dict(line.split() for line in done.stdout.splitlines())
 
             try:
-                check_build.build_project(job, "0" * 40, check_build.build_builder(), tag, work)
+                prepared.prepare(job, "0" * 40, work, check_build.newest_toolchain(), tag)
                 for (build, _, checks), found in zip(variants, at_once(compile_and_run, variants)):
                     results[build, checks[-1]] = found
             finally:
@@ -417,8 +421,7 @@ class PythonBuilder(unittest.TestCase):
         job = check_build.Job(name="python-example", directory=PYTHON_FIXTURE,
                               repo="https://example.invalid/python-example", ref="", dockerfile="", builds=BUILDS,
                               fuzz_targets=["fuzz_example"], language="python")
-        builder = check_build.build_builder(check_build.newest_toolchain("python"))
-        check_build.build_project(job, "0" * 40, builder, PYTHON_TAG, cls.work)
+        prepared.prepare(job, "0" * 40, cls.work, check_build.newest_toolchain("python"), PYTHON_TAG)
         cls.raw = {build: cls.work / "raw" / build for build in BUILDS}
         compile_builds(PYTHON_TAG, cls.raw, check_build.work_label(cls.work))
         found = {build: manifest.discover(directory) for build, directory in cls.raw.items()}
@@ -665,8 +668,7 @@ class RustBuilder(unittest.TestCase):
         cls.work = pathlib.Path(cls.scratch.name)
         job = check_build.Job(name="rust-example", directory=RUST_FIXTURE, repo="https://example.invalid/rust-example",
                               ref="", dockerfile="", builds=BUILDS, fuzz_targets=["example_fuzzer"], language="rust")
-        builder = check_build.build_builder(check_build.newest_toolchain("rust"))
-        check_build.build_project(job, "0" * 40, builder, RUST_TAG, cls.work)
+        prepared.prepare(job, "0" * 40, cls.work, check_build.newest_toolchain("rust"), RUST_TAG)
         cls.raw = {build: cls.work / "raw" / build for build in BUILDS}
         compile_builds(RUST_TAG, cls.raw, check_build.work_label(cls.work))
         found = {build: manifest.discover(directory) for build, directory in cls.raw.items()}
@@ -728,8 +730,7 @@ class GoBuilder(unittest.TestCase):
         cls.work = pathlib.Path(cls.scratch.name)
         job = check_build.Job(name="go-example", directory=GO_FIXTURE, repo="https://example.invalid/go-example",
                               ref="", dockerfile="", builds=["plain"], fuzz_targets=["example_fuzzer"], language="go")
-        builder = check_build.build_builder(check_build.newest_toolchain("go"))
-        check_build.build_project(job, "0" * 40, builder, GO_TAG, cls.work)
+        prepared.prepare(job, "0" * 40, cls.work, check_build.newest_toolchain("go"), GO_TAG)
         cls.raw = {"plain": cls.work / "raw" / "plain"}
         check_build.compile_build(GO_TAG, "plain", "none", cls.raw["plain"], labels=check_build.work_label(cls.work))
         found = {build: manifest.discover(directory) for build, directory in cls.raw.items()}
@@ -825,8 +826,7 @@ class AllocationFailureOnCjson(unittest.TestCase):
         cls.work = pathlib.Path(cls.scratch.name)
         job = check_build.Job(name="cjson", directory=CJSON, repo="https://github.com/DaveGamble/cJSON", ref="",
                               dockerfile="", builds=BUILDS, fuzz_targets=None)
-        builder = check_build.build_builder(row_image(RELEASE_C_ROW))
-        check_build.build_project(job, CJSON_COMMIT, builder, CJSON_TAG, cls.work)
+        prepared.prepare(job, CJSON_COMMIT, cls.work, row_image(RELEASE_C_ROW), CJSON_TAG)
         raw = {build: cls.work / "raw" / build for build in BUILDS}
         compile_builds(CJSON_TAG, raw, check_build.work_label(cls.work))
         found = {build: manifest.discover(directory) for build, directory in raw.items()}
@@ -933,8 +933,7 @@ class FramePointers:
         cls.tags = {kind: f"oss-verify-test/{job.name}-frame-pointers:{kind}-{RUN}" for kind in toolchains}
         for tag in cls.tags.values():
             cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", tag], capture_output=True)
-        at_once(lambda kind: check_build.build_project(job, "0" * 40, check_build.build_builder(toolchains[kind]),
-                                                       cls.tags[kind], cls.work), toolchains)
+        at_once(lambda kind: prepared.prepare(job, "0" * 40, cls.work, toolchains[kind], cls.tags[kind]), toolchains)
         cls.results = dict(zip(cls.runs, at_once(cls.compile, cls.runs)))
 
     @classmethod

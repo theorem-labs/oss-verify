@@ -113,6 +113,7 @@ from . import check_binaries
 from . import check_build
 from . import check_checks
 from . import manifest
+from . import prepared
 from . import validate
 from .check_build import Failed, Job, say, step
 
@@ -200,11 +201,12 @@ def ubsan_settings(job, toolchain):
 
 
 def prepare(job, commit, work, toolchain, home, token=None):
-    """Prepare one project image. Record its tag before building so failed builds remain eligible for cleanup."""
-    builder = check_build.build_builder(toolchain)
+    """Prepare one project image, from the prepared-image store when it holds a trusted preparation of the same inputs
+    (src/oss_verify/prepared.py). Record its tag before building so failed builds remain eligible for cleanup."""
+    builder = check_build.builder_tag(toolchain)
     tag = check_build.project_tag(job, commit, builder, home)
     check_build.record_image(home / check_build.IMAGES, tag)
-    check_build.build_project(job, commit, builder, tag, work, token=token)
+    prepared.prepare(job, commit, work, toolchain, tag, token=token)
     return builder, tag
 
 
