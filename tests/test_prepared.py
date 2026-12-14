@@ -16,6 +16,7 @@ import http.server
 import io
 import json
 import os
+import py_compile
 import shutil
 import tarfile
 import threading
@@ -54,8 +55,7 @@ def test_context_identity_has_no_runner_paths(project, tmp_path):
     assert identity(project) == identity(dataclasses.replace(project, directory=other))
 
 
-@pytest.mark.parametrize("change", ["bytes", "mode", "directory-mode", "ignore", "dockerfile-ignore", "symlink",
-                                    "bytecode"])
+@pytest.mark.parametrize("change", ["bytes", "mode", "directory-mode", "ignore", "dockerfile-ignore", "symlink"])
 def test_actual_context_changes_cannot_reuse_old_preparation(project, change):
     before = identity(project)
     if change == "bytes":
@@ -70,15 +70,29 @@ def test_actual_context_changes_cannot_reuse_old_preparation(project, change):
         (project.directory / ".dockerignore").write_text("build.sh\n")
     elif change == "dockerfile-ignore":
         (project.directory / "Dockerfile.dockerignore").write_text("build.sh\n")
-    elif change == "symlink":
+    else:
         (project.directory / "link").symlink_to("build.sh")
         before = identity(project)
         (project.directory / "link").unlink()
         (project.directory / "link").symlink_to("Dockerfile")
-    else:
-        (project.directory / "__pycache__").mkdir()
-        (project.directory / "__pycache__" / "copied.pyc").write_bytes(b"image input")
     assert identity(project) != before
+
+
+def test_an_import_of_a_module_of_the_context_keeps_its_identity(project):
+    module = project.directory / "tool" / "helper.py"
+    module.parent.mkdir()
+    module.write_text("VALUE = 1\n")
+    before = identity(project)
+    py_compile.compile(str(module), doraise=True)
+    assert (module.parent / "__pycache__").is_dir()
+    assert identity(project) == before
+    builder = prepared.builder_inputs(TOOLCHAIN, PLATFORM)
+    cache = check_build.BUILDER_DIR / "__pycache__" / f"layout.control-{os.getpid()}.pyc"
+    try:
+        py_compile.compile(str(check_build.BUILDER_DIR / "layout.py"), cfile=str(cache), doraise=True)
+        assert prepared.builder_inputs(TOOLCHAIN, PLATFORM) == builder
+    finally:
+        cache.unlink(missing_ok=True)
 
 
 @pytest.mark.parametrize("changes", [

@@ -77,9 +77,11 @@ PUBLISHER = Signer(
 
 
 def context_hash(directory):
-    """Everything `docker build` sends of `directory`: each entry's path, kind and permission bits, a file's bytes and a
-    link's text, ignore files and bytecode caches included. Modification times are left out: a checkout sets each to
-    the time of that checkout, so they would give every runner its own identity."""
+    """What `docker build` sends of `directory`: each entry's path, kind and permission bits, a file's bytes and a
+    link's text, ignore files included. Modification times are left out: a checkout sets each to the time of that
+    checkout, so they would give every runner its own identity. So are `__pycache__` directories: Python writes them
+    beside a module that a test or a tool imports, so a checkout that ran one would get an identity of its own, and
+    each is derived from a source file that the identity holds."""
     directory = pathlib.Path(directory)
     digest = hashlib.sha256()
 
@@ -88,7 +90,7 @@ def context_hash(directory):
 
     entries = []
     for top, names, files in os.walk(directory, followlinks=False):
-        names.sort()
+        names[:] = sorted(name for name in names if name != "__pycache__")
         entries += [pathlib.Path(top, name) for name in names + files]
     for path in sorted(entries):
         mode = path.lstat().st_mode
