@@ -253,7 +253,7 @@ def test_a_verified_record_for_the_same_inputs_is_pulled_by_digest(project, regi
 
 
 @pytest.mark.parametrize("case", ["other-inputs", "outside-the-store", "a-tag", "other-repository", "extra-file",
-                                  "no-record"])
+                                  "no-record", "layer-not-object", "corrupt-gzip"])
 def test_an_ineligible_or_missing_record_leaves_local_preparation(project, registry, docker, tmp_path, case):
     inputs = identity(project)
     other = identity(project, commit="b" * 40)
@@ -263,8 +263,17 @@ def test_an_ineligible_or_missing_record_leaves_local_preparation(project, regis
         "a-tag": record_of(inputs, registry.store, image=f"{registry.store}/images:latest"),
         "other-repository": record_of(inputs, registry.store, source={"repository_id": "1", "commit": COMMIT}),
     }
+    manifest_path = f"/v2/prepared/records/manifests/{prepared.key(inputs)[7:]}"
     if case == "extra-file":
         registry.hold(inputs, record_of(inputs, registry.store), extra={"run.sh": b"#!/bin/sh\n"})
+    elif case == "layer-not-object":
+        registry.paths[manifest_path] = (prepared.MANIFEST_TYPES[0], json.dumps({"layers": ["a layer"]}).encode())
+    elif case == "corrupt-gzip":
+        blob = gzip.compress(b"x" * 100)[:-12]
+        digest = "sha256:" + hashlib.sha256(blob).hexdigest()
+        registry.paths[manifest_path] = (prepared.MANIFEST_TYPES[0], json.dumps(
+            {"layers": [{"mediaType": prepared.GZIP_LAYERS[0], "digest": digest, "size": len(blob)}]}).encode())
+        registry.paths[f"/v2/prepared/records/blobs/{digest}"] = ("application/octet-stream", blob)
     elif case != "no-record":
         registry.hold(inputs, records[case])
     with contextlib.redirect_stdout(io.StringIO()) as said:

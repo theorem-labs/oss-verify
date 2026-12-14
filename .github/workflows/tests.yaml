@@ -123,7 +123,8 @@ name: "Tests"
 # No job gets a secret, cache, artifact or write permission. Never add one. The contents: read token goes to
 # actions/checkout and to suite's step that asks the API where the merge's first parent is, never to a step that runs
 # the branch's code. docker pulls only public images, and its registry, a service container on its runner, holds only
-# the frame-pointer images that it makes.
+# what the job makes: the frame-pointer images, and the images and records that tests/test_prepared_docker.py prepares
+# and publishes there. Nothing in it outlives the runner.
 #
 # There is no run by hand: no workflow that starts by hand builds code (tests/test_trigger_move.py, case (x)), and
 # docker builds the fixtures. Push a commit to a pull request to run it.
@@ -413,7 +414,8 @@ jobs:
     services:
       registry:
         # docker.io/library/registry:2, pinned by the digest of its image index, the image of toolchain-images.yaml's
-        # registry (tests/test_routed_workflows.py compares them). crane puts the frame-pointer images in it.
+        # registry (tests/test_routed_workflows.py compares them). crane puts the frame-pointer images in it, and
+        # tests/test_prepared_docker.py the producer's images and the publisher's images and records.
         image: registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
         ports:
           - 5000:5000

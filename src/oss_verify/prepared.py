@@ -33,6 +33,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 from . import check_build
 from .check_build import Failed, Job, say, step
@@ -197,22 +198,28 @@ def read_record(store, identity):
     """(record bytes, bundle bytes) of the record image <store>/records:<key>, whose one gzip tar layer holds the two
     files and nothing else."""
     host, name = split(f"{store}/records")
-    manifest = json.loads(fetch(host, f"{name}/manifests/{key(identity).removeprefix('sha256:')}", MANIFEST_TYPES,
-                                SMALL))
+    try:
+        manifest = json.loads(fetch(host, f"{name}/manifests/{key(identity).removeprefix('sha256:')}",
+                                    MANIFEST_TYPES, SMALL))
+    except (ValueError, RecursionError) as error:
+        raise Rejected(f"the record image's manifest is no JSON: {error}") from None
     layers = manifest.get("layers") if isinstance(manifest, dict) else None
-    if not isinstance(layers, list) or len(layers) != 1 or layers[0].get("mediaType") not in GZIP_LAYERS \
-            or not DIGEST.fullmatch(str(layers[0].get("digest"))):
+    if not isinstance(layers, list) or len(layers) != 1 or not isinstance(layers[0], dict) \
+            or layers[0].get("mediaType") not in GZIP_LAYERS or not DIGEST.fullmatch(str(layers[0].get("digest"))):
         raise Rejected("the record image is not one gzip tar layer")
     blob = fetch(host, f"{name}/blobs/{layers[0]['digest']}", None, SMALL)
     if "sha256:" + hashlib.sha256(blob).hexdigest() != layers[0]["digest"]:
         raise Rejected("the record layer does not have its digest")
     files = {}
-    with tarfile.open(fileobj=io.BytesIO(gzip.decompress(blob)), mode="r:") as archive:
-        for member in archive:
-            if not member.isfile() or member.name.removeprefix("./") not in (RECORD, BUNDLE) \
-                    or member.name.removeprefix("./") in files or member.size > SMALL:
-                raise Rejected(f"the record layer holds {member.name!r}")
-            files[member.name.removeprefix("./")] = archive.extractfile(member).read()
+    try:
+        with tarfile.open(fileobj=io.BytesIO(gzip.decompress(blob)), mode="r:") as archive:
+            for member in archive:
+                if not member.isfile() or member.name.removeprefix("./") not in (RECORD, BUNDLE) \
+                        or member.name.removeprefix("./") in files or member.size > SMALL:
+                    raise Rejected(f"the record layer holds {member.name!r}")
+                files[member.name.removeprefix("./")] = archive.extractfile(member).read()
+    except (OSError, EOFError, zlib.error, tarfile.TarError) as error:
+        raise Rejected(f"the record layer does not unpack: {error!r}") from None
     if set(files) != {RECORD, BUNDLE}:
         raise Rejected("the record layer lacks a file")
     return files[RECORD], files[BUNDLE]
@@ -246,7 +253,7 @@ def accepted_image(record, identity, store, signer):
     """The image digest reference that a verified record gives `identity`, or Rejected."""
     try:
         data = json.loads(record)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise Rejected("the record is no JSON") from None
     if not isinstance(data, dict):
         raise Rejected("the record is no JSON object")
