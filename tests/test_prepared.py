@@ -247,7 +247,8 @@ def test_a_verified_record_for_the_same_inputs_is_pulled_by_digest(project, regi
     with contextlib.redirect_stdout(io.StringIO()):
         assert prepared.resolve(inputs, "local:tag", registry.store, tmp_path)
     image = f"{registry.store}/images@{IMAGE_DIGEST}"
-    assert docker == [("docker", "pull", image), ("docker", "tag", image, "local:tag")]
+    assert docker == [("docker", "pull", inputs["toolchain"]), ("docker", "pull", image),
+                      ("docker", "tag", image, "local:tag")]
     assert "/token?service=test&scope=repository%3Aprepared%2Frecords%3Apull" in registry.requests
 
 
@@ -328,7 +329,7 @@ def test_a_hit_for_a_repository_s_own_dockerfile_clones_and_builds_nothing(proje
     with contextlib.redirect_stdout(io.StringIO()):
         assert prepared.prepare(upstream, COMMIT, tmp_path, TOOLCHAIN, "project:tag", store=registry.store) == \
             check_build.builder_tag(TOOLCHAIN)
-    assert [command[:2] for command in docker] == [("docker", "pull"), ("docker", "tag")] * 2
+    assert [command[:2] for command in docker] == [("docker", "pull"), ("docker", "pull"), ("docker", "tag")] * 2
 
 
 def test_a_private_project_is_built_here_with_its_token(project, registry, docker, tmp_path, monkeypatch):

@@ -287,7 +287,9 @@ def resolve(identity, tag, store, work, signer=PUBLISHER):
         say(f"the prepared {identity['kind']} image for {key(identity)} is not used ({error}): preparing it here")
         return False
     step(f"pull the prepared {identity['kind']} image {image}")
-    if check_build.run("docker", "pull", image) != 0 or check_build.run("docker", "tag", image, tag) != 0:
+    # The toolchain comes from its own registry first, so that the store sends only the layers above the toolchain's.
+    pulled = all(check_build.run("docker", "pull", reference) == 0 for reference in (identity["toolchain"], image))
+    if not pulled or check_build.run("docker", "tag", image, tag) != 0:
         say(f"the prepared image {image} could not be pulled: preparing it here")
         return False
     return True
