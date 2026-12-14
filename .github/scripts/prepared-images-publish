@@ -20,7 +20,7 @@
 #       two files (src/oss_verify/prepared.py, read_record).
 #
 # A consumer finds a record by the key it computes itself and trusts it only after GitHub's verifier and its own
-# identity agree (src/oss_verify/prepared.py); it reads no image tag. Still no step moves a tag to other contents. A
+# identity agree (src/oss_verify/prepared.py); it reads no images: tag. Still no step moves a tag to other contents. A
 # run that stops after stage pushed an image and before records wrote its record leaves the tag with no record. The
 # producer then prepares that entry again, and its new image can have another digest (its configuration holds its
 # creation time): stage then pushes that layout by its digest alone, the tag stays, and the record names the digest.

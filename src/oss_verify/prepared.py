@@ -188,7 +188,7 @@ def read_record(store, identity):
                         or member.name.removeprefix("./") in files or member.size > SMALL:
                     raise Rejected(f"the record layer holds {member.name!r}")
                 files[member.name.removeprefix("./")] = archive.extractfile(member).read()
-    except (OSError, EOFError, zlib.error, tarfile.TarError) as error:
+    except (OSError, EOFError, zlib.error, tarfile.TarError, ValueError) as error:
         raise Rejected(f"the record layer does not unpack: {error!r}") from None
     if set(files) != {RECORD, BUNDLE}:
         raise Rejected("the record layer lacks a file")
@@ -202,7 +202,7 @@ def verify(record, bundle):
                "--cert-identity", PUBLISHER_WORKFLOW, "--source-ref", "refs/heads/main", "--deny-self-hosted-runners",
                "--format", "json"]
     try:
-        done = subprocess.run(command, capture_output=True, text=True, timeout=180, check=False)
+        done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=180, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise Rejected(f"gh attestation verify did not run: {error}") from None
     if done.returncode != 0:
@@ -264,13 +264,17 @@ def resolve(identity, tag, store, work):
         return False
     step(f"pull the prepared {identity['kind']} image {image}")
     # The toolchain comes from its own registry first, so that the store sends only the layers above the toolchain's.
-    # A pull of the store's image that hangs falls back too, as a refused one does.
-    pulled = check_build.run("docker", "pull", identity["toolchain"]) == 0 and \
-        check_build.run("timeout", str(PULL_SECONDS), "docker", "pull", image) == 0
-    if not pulled or check_build.run("docker", "tag", image, tag) != 0:
+    if check_build.run("docker", "pull", identity["toolchain"]) != 0 or not pull_prepared(image, tag):
         say(f"the prepared image {image} could not be pulled: preparing it here")
         return False
     return True
+
+
+def pull_prepared(image, tag):
+    """Pull the store's image `image` and tag it `tag`; return whether both worked. A pull that hangs is stopped after
+    PULL_SECONDS and counts as refused, so that the caller prepares the image itself."""
+    return check_build.run("timeout", str(PULL_SECONDS), "docker", "pull", image) == 0 and \
+        check_build.run("docker", "tag", image, tag) == 0
 
 
 def chosen_store():
@@ -376,12 +380,12 @@ def produce(store, registry, out, entries):
         if check_build.run("docker", "pull", toolchain) != 0:
             raise Failed(f"docker pull {toolchain} failed")
         builder = check_build.builder_tag(toolchain)
-        if "builder" in held:
-            # The project image then holds the published builder's own layers, which a consumer pulls once for both.
-            if check_build.run("docker", "pull", held["builder"]) != 0 \
-                    or check_build.run("docker", "tag", held["builder"], builder) != 0:
-                raise Failed(f"docker pull {held['builder']} failed")
-        else:
+        # On the published builder, the project image holds that builder's own layers, which a consumer pulls once for
+        # both. A builder that the store holds but does not serve is built here, as a consumer would build it.
+        from_store = "builder" in held and pull_prepared(held["builder"], builder)
+        if "builder" in held and not from_store:
+            say(f"the prepared builder {held['builder']} could not be pulled: building it here")
+        if not from_store:
             check_build.build_builder(toolchain, work=work)
         tags = {"builder": builder}
         if project_identity in wanted:

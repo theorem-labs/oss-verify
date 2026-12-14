@@ -338,7 +338,7 @@ def test_a_verified_record_for_the_same_inputs_is_pulled_by_digest(project, regi
 
 
 @pytest.mark.parametrize("case", ["other-inputs", "outside-the-store", "a-tag", "other-repository", "extra-file",
-                                  "no-record", "layer-not-object", "corrupt-gzip"])
+                                  "no-record", "layer-not-object", "corrupt-gzip", "sparse-map-not-numbers"])
 def test_an_ineligible_or_missing_record_leaves_local_preparation(project, registry, docker, tmp_path, case):
     inputs = identity(project)
     other = identity(project, commit="b" * 40)
@@ -355,6 +355,14 @@ def test_an_ineligible_or_missing_record_leaves_local_preparation(project, regis
         registry.paths[manifest_path] = (prepared.MANIFEST_TYPES[0], json.dumps({"layers": ["a layer"]}).encode())
     elif case == "corrupt-gzip":
         registry.hold_blob(inputs, gzip.compress(b"x" * 100)[:-12])
+    elif case == "sparse-map-not-numbers":
+        # tarfile raises a bare ValueError, not a TarError, for a pax sparse map that holds no integers.
+        member = tarfile.TarInfo(prepared.RECORD)
+        member.size, member.pax_headers = 2, {"GNU.sparse.map": "a,b"}
+        layer = io.BytesIO()
+        with tarfile.open(fileobj=layer, mode="w", format=tarfile.PAX_FORMAT) as archive:
+            archive.addfile(member, io.BytesIO(b"{}"))
+        registry.hold_blob(inputs, gzip.compress(layer.getvalue()))
     elif case != "no-record":
         registry.hold(inputs, records[case])
     with contextlib.redirect_stdout(io.StringIO()) as said:
@@ -446,6 +454,12 @@ def test_a_certificate_of_another_repository_trigger_or_runner_is_refused(tmp_pa
     prepared.verify(tmp_path / "r", tmp_path / "b")
     publisher_certificate(**{field: value})
     with pytest.raises(prepared.Rejected, match="not the publisher's"):
+        prepared.verify(tmp_path / "r", tmp_path / "b")
+
+
+def test_an_answer_of_the_verifier_that_is_not_utf_8_is_refused(tmp_path, publisher_certificate):
+    (tmp_path / "answer.json").write_bytes(b"\xff\xfe[]")
+    with pytest.raises(prepared.Rejected, match="gave no certificate"):
         prepared.verify(tmp_path / "r", tmp_path / "b")
 
 
@@ -596,7 +610,28 @@ def test_produce_prepares_and_exports_what_the_store_does_not_hold(project, regi
     if case == "builder-held":
         # The project image is built on the published builder, pulled, not on one built here.
         published = f"{registry.store}/images@{IMAGE_DIGEST}"
-        assert ("docker", "pull", published) in commands and ("docker", "tag", published, builder_tag) in commands
+        assert ("timeout", str(prepared.PULL_SECONDS), "docker", "pull", published) in commands
+        assert ("docker", "tag", published, builder_tag) in commands
+
+
+def test_produce_builds_a_held_builder_that_the_store_does_not_serve(project, registry, producer,
+                                                                     publisher_certificate, tmp_path, monkeypatch,
+                                                                     capsys):
+    # A record can outlive its image (docs/build-contract.md, "The fallback"): the run goes on, as a consumer's does.
+    images, exported, commands = producer
+    builder = prepared.builder_inputs(TOOLCHAIN, PLATFORM)
+    registry.hold(builder, record_of(builder, registry.store))
+    refused = ("timeout", str(prepared.PULL_SECONDS), "docker", "pull", f"{registry.store}/images@{IMAGE_DIGEST}")
+    monkeypatch.setattr(check_build, "run", lambda *argv, **kwargs: commands.append(argv) or int(argv == refused))
+    entries = prepared.produce(registry.store, "localhost:5000", tmp_path / "out", [(project, COMMIT, TOOLCHAIN)])
+    assert refused in commands
+    assert "could not be pulled: building it here" in capsys.readouterr().out
+    assert [entry["inputs"]["kind"] for entry in entries] == ["project"]
+    builder_tag = check_build.builder_tag(TOOLCHAIN)
+    assert sorted(images.values(), key=repr) == sorted([
+        {"kind": "builder", "toolchain": TOOLCHAIN},
+        {"kind": "project", "name": project.name, "repository": project.repo, "commit": COMMIT,
+         "builder": builder_tag}], key=repr)
 
 
 @pytest.mark.parametrize("fault", ["unpinned-toolchain", "private-repository"])

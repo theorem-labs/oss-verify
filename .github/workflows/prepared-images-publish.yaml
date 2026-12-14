@@ -10,7 +10,7 @@ name: "Prepared images: publish"
 # owner ids, refs/heads/main, this file as workflow and job workflow, the event workflow_run, the environment
 # prepared-images (main its one branch) and a GitHub-hosted runner (theorem-labs/agent-infra's root/ and github/
 # programs). So no branch, pull request or other workflow of this repository writes the store, whatever GITHUB_TOKEN
-# permissions it asks for; the repository's GHCR package grant gives nothing there. A person with Artifact Registry
+# permissions it asks for; the repository's GHCR package grant gives nothing there. A holder of Artifact Registry
 # Admin on the store's project can push to it too, but no consumer takes what that push holds: a consumer pulls only a
 # digest that a record attested by this file names.
 #

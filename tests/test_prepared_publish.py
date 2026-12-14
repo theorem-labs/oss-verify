@@ -150,7 +150,9 @@ def test_a_tag_that_a_stopped_run_left_stays_and_the_entry_is_published_by_its_d
     assert done.returncode == 0, done.stderr
     assert f"push {directory}/{entry['layout']} {STORE}/images@{entry['digest']}" in calls
     assert not any(call.startswith(f"push {directory}/{entry['layout']} {tag}") for call in calls)
-    assert "a stopped run left" in done.stdout
+    # held's digest is that of the bytes the registry served, as a registry computes a manifest's digest.
+    left = "sha256:" + hashlib.sha256(HELD.encode()).hexdigest()
+    assert f"{tag} holds {left} and no record, which a stopped run left" in done.stdout
     record = (records / hex_ / "preparation.json").read_bytes()
     assert prepared.accepted_image(record, entry["inputs"], STORE) == f"{STORE}/images@{entry['digest']}"
 

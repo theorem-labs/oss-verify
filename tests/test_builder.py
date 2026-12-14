@@ -135,8 +135,8 @@ done
 
 def inventory_job(name, toolchain, **fields):
     """(job, commit) of infra/prepared-images.tsv's row `name` on the toolchain image `toolchain`, with `fields` of the
-    job changed: a Docker test prepares its fixture with the inputs that the producer publishes, so the two cannot drift
-    apart, and a fixture with no row fails here."""
+    job changed: the repository, commit and context of a Docker test's fixture are those that the producer publishes,
+    and a fixture with no row fails here. The caller passes the same toolchain to prepare, which this does not hold."""
     for job, commit, image in prepared.inventory():
         if job.name == name and image == toolchain:
             return dataclasses.replace(job, **fields), commit
