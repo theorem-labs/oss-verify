@@ -79,6 +79,7 @@ stage() {
     held=$(crane digest "$store/images:$kind-$hex" 2> /dev/null || true)
     [ -z "$held" ] || [ "$held" = "$digest" ] || die "$key: $store/images:$kind-$hex holds $held, not $digest"
     base=$(crane manifest "$toolchain" | jq -c .layers)
+    jq -e 'type == "array" and length > 0' <<< "$base" > /dev/null || die "$key: $toolchain is no image with layers"
     jq -e --argjson old "$base" --argjson gzip "$GZIP_LAYERS" '
       .layers as $new | ($new | length) > ($old | length) and all(range($old | length); . as $i |
         $new[$i].digest == $old[$i].digest and $new[$i].size == $old[$i].size

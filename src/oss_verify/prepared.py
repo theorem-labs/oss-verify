@@ -246,8 +246,9 @@ def accepted_image(record, identity, store, signer):
         data = json.loads(record)
     except ValueError:
         raise Rejected("the record is no JSON") from None
-    image = data.get("image") if isinstance(data, dict) else None
-    source = data.get("source") if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        raise Rejected("the record is no JSON object")
+    image, source = data.get("image"), data.get("source")
     if data.get("version") != VERSION or data.get("inputs") != identity:
         raise Rejected("the record is for other inputs")
     if not isinstance(image, str) or not re.fullmatch(re.escape(f"{store}/images@") + DIGEST.pattern, image):
@@ -335,7 +336,7 @@ def base_layers_kept(image_manifest, base_manifest):
     """Whether the image starts with every layer of the base, by digest and size: then a runner that pulled the base
     from its own registry downloads only the image's other layers."""
     layers, base = image_manifest.get("layers") or [], base_manifest.get("layers") or []
-    return len(layers) > len(base) and all(
+    return 0 < len(base) < len(layers) and all(
         (layer.get("digest"), layer.get("size")) == (old.get("digest"), old.get("size"))
         and layer.get("mediaType") in GZIP_LAYERS and old.get("mediaType") in GZIP_LAYERS
         for layer, old in zip(layers, base))

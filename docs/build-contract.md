@@ -720,6 +720,15 @@ We found that these items decide the bytes:
 * **The layout of the archives.** OSS-Fuzz links the object of the fuzz target before the archives of the library. The release linked one archive that holds the library and the fuzz target. The two layouts can make different programs. A port that must match the release's bytes links as the release did.
 * **Stripping at the link.** A strip after the link gives bytes that are different from `-Wl,--strip-all`.
 
+## Prepared images
+
+CI takes the builder image, and the project image of a stable test fixture, from a public store when the store holds a trusted preparation of the same inputs ([src/oss_verify/prepared.py](../src/oss_verify/prepared.py)). A run outside CI does so only when `OSS_VERIFY_PREPARED_STORE` names the store.
+
+* **The inputs.** An image's identity is the toolchain's digest, the bytes, paths and permission bits of the builder and project contexts (ignore files included), the repository and full commit, the selected Dockerfile, the build arguments, the platform and the steps that build the image. A change to any of them misses the store. Modification times, local tags, work directories and run ids are not inputs.
+* **The trust.** `.github/workflows/prepared-images.yaml` prepares [infra/prepared-images.tsv](../infra/prepared-images.tsv) on `main`, with no credential. `.github/workflows/prepared-images-publish.yaml`, the store's only writer, publishes each image by its digest and attests a record that maps the identity to that digest. A consumer verifies the record with `gh attestation verify`, pinned to the publisher on `main`, compares its inputs with its own and pulls only that digest. A tag alone is never trusted.
+* **The fallback.** With no record, an expired one (the store deletes images after 30 days) or one that fails a check, the run prepares the image itself. A prepared image never replaces a compilation or a test: `--twice` still compiles each build twice, and every check still runs.
+* **What is never published.** A library of [infra/private-libraries.tsv](../infra/private-libraries.tsv): its image holds its private checkout.
+
 ## Check a binary against a lock
 
 These steps rebuild a binary and compare it with its lock in the proofs repository.
