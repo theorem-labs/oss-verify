@@ -214,7 +214,15 @@ def test_builder_and_recipe_changes_invalidate(project, tmp_path, monkeypatch):
         return check_build.run("docker", "build", "--no-cache", "-t", tag, str(job.directory))
 
     monkeypatch.setattr(check_build, "build_project", build_project)
-    assert identity(project) != before[1]
+    rebuilt = identity(project)
+    assert rebuilt != before[1]
+
+    def export(tag, toolchain, name, registry, layout):
+        return "sha256:" + "0" * 64
+
+    # The producer's export rewrites each published image, so a change to it is a change of how the image is made.
+    monkeypatch.setattr(prepared, "export", export)
+    assert identity(project) != rebuilt
 
 
 def test_each_inventory_row_is_a_public_pinned_preparation_of_a_directory_here():
