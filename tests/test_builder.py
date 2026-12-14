@@ -31,7 +31,11 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
+import yaml
+
+from oss_verify import check as check_tool
 from oss_verify import check_build
 from oss_verify import manifest
 from oss_verify import validate
@@ -238,6 +242,41 @@ class Builder(unittest.TestCase):
         check_build.build_builder()
         check_build.build_project(self.job, "0" * 40, self.builder, TAG, self.work)
         self.assertEqual([check_build.image_id(image) for image in images], before)
+
+    def test_twice_keeps_preparation_but_not_compilation_state(self):
+        with tempfile.TemporaryDirectory(prefix="twice.", dir=self.work) as temporary:
+            top = pathlib.Path(temporary)
+            project, work = top / "project", top / "work"
+            shutil.copytree(FIXTURE, project)
+            with (project / "Dockerfile").open("a") as handle:
+                handle.write("\nRUN python3 -c 'import uuid; print(uuid.uuid4())' > /preparation\n")
+            script = project / "build.sh"
+            script.write_text(
+                "#!/bin/bash\nset -eu\n"
+                "test ! -e \"$WORK/compiled-before\"\n"
+                "touch \"$WORK/compiled-before\"\n"
+                "test -z \"$(ls -A \"$OUT\")\"\n"
+                "cp /preparation \"$OUT/preparation\"\n"
+                "python3 -c 'import uuid; print(uuid.uuid4())' > \"$OUT/compilation\"\n"
+                "test \"$(wc -l < /proc/net/route)\" -eq 1\n"
+                + script.read_text())
+            job = check_build.Job(name="example", directory=project, repo=self.job.repo, ref="0" * 40,
+                                  dockerfile="", builds=["plain", "ubsan"], fuzz_targets=None, language="c++")
+            try:
+                with mock.patch.object(check_tool, "load", return_value=job):
+                    result = check_tool.main(["--no-shell", "--twice", "--dir", str(work),
+                                              "--toolchain", check_build.newest_toolchain(), str(project)])
+                self.assertEqual(result, 0)
+                data = yaml.safe_load((work / "manifest.yaml").read_text())
+                self.assertEqual(data["rebuild"]["result"], "identical")
+                self.assertEqual(data["rebuild"]["builder"], data["builder"])
+                for build in job.builds:
+                    first, second = work / "raw" / build, work / "twice" / "raw" / build
+                    self.assertEqual((first / "preparation").read_bytes(), (second / "preparation").read_bytes())
+                    self.assertNotEqual((first / "compilation").read_bytes(), (second / "compilation").read_bytes())
+            finally:
+                for image in check_build.recorded_images(work / check_build.IMAGES):
+                    subprocess.run(["docker", "image", "rm", image], capture_output=True)
 
     @unittest.skipUnless(QEMU, "no qemu-riscv64 on this machine")
     def test_exit_statuses(self):
