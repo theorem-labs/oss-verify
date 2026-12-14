@@ -1012,8 +1012,9 @@ def test_each_class_of_a_docker_shard_finds_the_images_it_needs_there(tmp_path):
     Docker has only the images that the shard's IMAGES_STEP pulled, with its TESTS_STEP's env, no class of the shard,
     and no test of one, skips. Each class asks Docker for the images it needs in its own skipUnless or skipif, so this
     reads its need from there. The classes read are all that pytest collects of the shard. Controls: the shard
-    python-records without the Python image, and the shard c without its frame-pointer row, are found, and so is a step
-    that makes a frame-pointer image and does not pull it."""
+    python-records without the Python image, and the shard c without its frame-pointer row, the release's C row that
+    AllocationFailureOnCjson builds on too, are found, and so is a step that makes a frame-pointer image and does not
+    pull it."""
     for shard, _, tests in shards():
         skips = shard_skips(tmp_path / shard, shard)
         assert set(skips) == {"::".join(test.split("::")[:2]) for test in collected(*tests)}, (shard, skips)
@@ -1024,8 +1025,10 @@ def test_each_class_of_a_docker_shard_finds_the_images_it_needs_there(tmp_path):
     for name in python_classes:
         assert "the Python toolchain image" in python[name], python
     c = shard_skips(tmp_path / "c-without-frame-pointers", "c", frame_pointers="")
-    assert {name for name, why in c.items() if why} == {"tests/test_builder.py::FramePointersC"}, c
+    c_classes = {"tests/test_builder.py::FramePointersC", "tests/test_builder.py::AllocationFailureOnCjson"}
+    assert {name for name, why in c.items() if why} == c_classes, c
     assert "OV_FP_TOOLCHAIN_C" in c["tests/test_builder.py::FramePointersC"], c
+    assert "oss-fuzz-theorems-2026.10" in c["tests/test_builder.py::AllocationFailureOnCjson"], c
     with pytest.raises(AssertionError, match="a frame-pointer image not pulled"):
         shard_skips(tmp_path / "rust-made-not-pulled", "rust",
                     edit=lambda text: text.replace('docker pull --quiet "$ref" > /dev/null\n', ""))

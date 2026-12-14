@@ -2775,9 +2775,9 @@ with open(os.environ["FAKE_PROBE_CALLS"], "a") as calls:
 
     # The name of the message of prebuilt_case.
     PREBUILT_RUN = "prebuilt, remake-prebuilt and publish-prebuilt, on one table"
-    # The Python base row, its prebuilt row, and the prebuilt row of its frame-pointer image, which infra/toolchains.tsv
-    # does not have yet. The cases of prebuilt take their matrix from rows on the table with that row too
-    # (table_with_fp_prebuilt), so that prebuilt, remake-prebuilt and publish-prebuilt run on an entry of each kind.
+    # The Python base row, its prebuilt row, and the prebuilt row of its frame-pointer image: infra/toolchains.tsv has
+    # the three. The cases of prebuilt take their matrix from rows on that table (table_with_fp_prebuilt), so that
+    # prebuilt, remake-prebuilt and publish-prebuilt run on an entry of each kind.
     PYTHON_ROW = "oss-fuzz-theorems-2026.10-python"
     PREBUILT_ROW = f"{PYTHON_ROW}-prebuilt"
     FP_PREBUILT_ROW = f"{PYTHON_ROW}-frame-pointers-prebuilt"
@@ -2806,10 +2806,12 @@ with open(os.environ["FAKE_PROBE_CALLS"], "a") as calls:
     ROWS_STEP = "the prebuilt rows of infra/toolchains.tsv, each with the row that it starts from"
 
     def table_with_fp_prebuilt(self):
-        """This repository's infra/toolchains.tsv with the row FP_PREBUILT_ROW added."""
-        return (ROOT / "infra" / "toolchains.tsv").read_text() + (
-            f"{self.FP_PREBUILT_ROW}\t{self.OTHER}\tfixed\tpython\tthe frame-pointer image of the row "
-            f"{self.PYTHON_ROW} with the CPython runtime of each of the four builds\n")
+        """This repository's infra/toolchains.tsv, which must hold the row FP_PREBUILT_ROW once: with PREBUILT_ROW, a
+        prebuilt row of each kind."""
+        text = (ROOT / "infra" / "toolchains.tsv").read_text()
+        held = [line for line in text.splitlines() if line.split("\t")[0] == self.FP_PREBUILT_ROW]
+        self.assertEqual(len(held), 1, f"the lines of the row {self.FP_PREBUILT_ROW} in infra/toolchains.tsv: {held}")
+        return text
 
     def rows_job(self, workflow, text):
         """The job rows of `workflow` (run_job) in a checkout whose infra/toolchains.tsv is `text`: its outcome, its
@@ -3427,7 +3429,7 @@ with open(os.environ["FAKE_PROBE_CALLS"], "a") as calls:
         self.assertIn(f"\n  {self.PREBUILT_ROW}, older, push: refuses the row: no tag", caught)
 
     # The tables of rows_case (rows_table).
-    ROWS_TABLES = ("this repository's", "with a frame-pointer prebuilt row", "with no prebuilt row",
+    ROWS_TABLES = ("this repository's", "with a frame-pointer prebuilt row alone", "with no prebuilt row",
                    "with a prebuilt row whose base row is missing", "with a name that reads two ways")
     # The jobs of each file that run once for each entry of rows.
     ENTRY_JOBS = {IMAGES: ("prebuilt",), PUBLISH: ("remake-prebuilt", "publish-prebuilt")}
@@ -3435,21 +3437,22 @@ with open(os.environ["FAKE_PROBE_CALLS"], "a") as calls:
     ENTRIES = "${{ fromJSON(needs.rows.outputs.prebuilt) }}"
 
     def rows_table(self, table):
-        """The table `table` of ROWS_TABLES, a change of this repository's infra/toolchains.tsv, and what rows must give
-        on it: ("passes", its entries as (row, base, frame_pointers), its output any), or ("fails", its error)."""
-        text = (ROOT / "infra" / "toolchains.tsv").read_text()
-        plain = (self.PREBUILT_ROW, self.PYTHON_ROW, "")
+        """The table `table` of ROWS_TABLES, a change of this repository's infra/toolchains.tsv as
+        table_with_fp_prebuilt gives it, and what rows must give on it: ("passes", its entries as (row, base,
+        frame_pointers), its output any), or ("fails", its error)."""
+        text = self.table_with_fp_prebuilt()
+        plain, fp = (self.PREBUILT_ROW, self.PYTHON_ROW, ""), (self.FP_PREBUILT_ROW, self.PYTHON_ROW, "1")
         if table == "this repository's":
-            return text, ("passes", [plain], "true")
-        if table == "with a frame-pointer prebuilt row":
-            return self.table_with_fp_prebuilt(), ("passes", [plain, (self.FP_PREBUILT_ROW, self.PYTHON_ROW, "1")],
-                                                   "true")
+            return text, ("passes", [plain, fp], "true")
         if table == "with a name that reads two ways":
-            return (self.table_with_fp_prebuilt() + f"{self.PYTHON_ROW}-frame-pointers\t{self.OLD}\tfixed\tpython\tthe "
+            return (text + f"{self.PYTHON_ROW}-frame-pointers\t{self.OLD}\tfixed\tpython\tthe "
                     f"frame-pointer image of the row {self.PYTHON_ROW}\n",
                     ("fails", f"::error::infra/toolchains.tsv has the rows {self.PYTHON_ROW}-frame-pointers and "
                               f"{self.FP_PREBUILT_ROW}: the name {self.FP_PREBUILT_ROW} reads two ways"))
-        if table == "with no prebuilt row":
+        if table == "with a frame-pointer prebuilt row alone":
+            kept = "".join(line for line in text.splitlines(True) if line.split("\t")[0] != self.PREBUILT_ROW)
+            want = ("passes", [fp], "true")
+        elif table == "with no prebuilt row":
             kept = "".join(line for line in text.splitlines(True) if not line.split("\t")[0].endswith("-prebuilt"))
             want = ("passes", [], "false")
         elif table == "with a prebuilt row whose base row is missing":
@@ -3504,11 +3507,11 @@ with open(os.environ["FAKE_PROBE_CALLS"], "a") as calls:
                              f"{name} on the table {table}: the jobs that run once for each entry of rows: (they need "
                              "rows, their matrix include, they act)")
 
-    def test_rows_gives_the_prebuilt_row_of_this_repository_as_one_entry(self):
+    def test_rows_gives_the_two_prebuilt_rows_of_this_repository_as_two_entries(self):
         self.rows_case(table="this repository's")
 
     def test_rows_gives_frame_pointers_1_for_a_frame_pointers_prebuilt_row(self):
-        self.rows_case(table="with a frame-pointer prebuilt row")
+        self.rows_case(table="with a frame-pointer prebuilt row alone")
 
     def test_rows_gives_no_entry_and_no_job_acts_on_a_table_with_no_prebuilt_row(self):
         self.rows_case(table="with no prebuilt row")
@@ -3531,10 +3534,11 @@ with open(os.environ["FAKE_PROBE_CALLS"], "a") as calls:
     def test_control_rows_without_its_frame_pointer_branch(self):
         # The row <base>-frame-pointers-prebuilt is then the prebuilt row of <base>-frame-pointers, which the table
         # does not have.
-        caught = self.rows_fails("with a frame-pointer prebuilt row", (f".github/workflows/{self.IMAGES}", self.in_job(
-            "rows", "                if (base ~ /-frame-pointers$/) {\n", "                if (0) {\n")))
-        self.assertIn(f"rows of {self.IMAGES} on the table with a frame-pointer prebuilt row: (its outcome, its "
-                      "entries", caught)
+        change = (f".github/workflows/{self.IMAGES}", self.in_job(
+            "rows", "                if (base ~ /-frame-pointers$/) {\n", "                if (0) {\n"))
+        caught = self.rows_fails("with a frame-pointer prebuilt row alone", change)
+        self.assertIn(f"rows of {self.IMAGES} on the table with a frame-pointer prebuilt row alone: (its outcome, "
+                      "its entries", caught)
 
     def test_control_rows_any_stuck_at_true(self):
         caught = self.rows_fails("with no prebuilt row", (f".github/workflows/{self.PUBLISH}", self.in_job(
@@ -3701,15 +3705,17 @@ with open(os.environ["FAKE_PROBE_CALLS"], "a") as calls:
     TWO_ROWS_RUN = "prebuilt, remake-prebuilt and publish-prebuilt for two prebuilt rows of one language"
 
     def two_rows_case(self, tree=ROOT):
-        """Two Python base rows, each with its prebuilt row, which names its start image: this repository's table with
-        SECOND_ROW and SECOND_PREBUILT too. rows (of publish's file) gives an entry of each, of one kind
-        (frame_pointers empty). For each entry, prebuilt, remake-prebuilt and publish-prebuilt run in turn (run_job,
-        after_prebuilt), and the entries share one ghcr.io, where the first's publish-prebuilt runs before the second's,
-        as the jobs of a matrix do. The two images differ, all the jobs pass, each publish-prebuilt copies its row's
-        image to its own tag <row>-<commit> (prebuilt_tag), and ghcr.io ends with each tag naming its row's image."""
+        """Two Python base rows, each with its prebuilt row, which names its start image: this repository's table
+        without the row FP_PREBUILT_ROW, and with SECOND_ROW and SECOND_PREBUILT. rows (of publish's file) gives an
+        entry of each, of one kind (frame_pointers empty). For each entry, prebuilt, remake-prebuilt and
+        publish-prebuilt run in turn (run_job, after_prebuilt), and the entries share one ghcr.io, where the first's
+        publish-prebuilt runs before the second's, as the jobs of a matrix do. The two images differ, all the jobs
+        pass, each publish-prebuilt copies its row's image to its own tag <row>-<commit> (prebuilt_tag), and ghcr.io
+        ends with each tag naming its row's image."""
         publish, images = self.workflow(tree, self.PUBLISH), self.workflow(tree, self.IMAGES)
-        text = ((ROOT / "infra" / "toolchains.tsv").read_text()
-                + f"{self.SECOND_ROW}\t{self.SECOND_IMAGE}\tfixed\tpython\tanother Python toolchain\n")
+        text = "".join(line for line in (ROOT / "infra" / "toolchains.tsv").read_text().splitlines(True)
+                       if line.split("\t")[0] != self.FP_PREBUILT_ROW) + (
+            f"{self.SECOND_ROW}\t{self.SECOND_IMAGE}\tfixed\tpython\tanother Python toolchain\n")
         result, log, given = self.rows_job(publish, text + f"{self.SECOND_PREBUILT}\t{self.SECOND_IMAGE}\tfixed\t"
                                                           "python\tthe row above with the CPython runtime\n")
         self.assertEqual(result, "passes", f"{self.TWO_ROWS_RUN}: rows: {log}")

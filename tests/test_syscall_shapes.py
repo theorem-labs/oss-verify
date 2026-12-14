@@ -16,6 +16,7 @@ are its true ones, and the cases about cut arguments write their own.
 import os
 import pathlib
 import struct
+from types import SimpleNamespace
 
 import pytest
 
@@ -1537,6 +1538,31 @@ def test_an_unknown_syscall_number(model, image):
     assert "Unknown syscall 287" in why and "ENOSYS" not in why
 
 
+def no_arm(number):
+    """check_trace's reason for an `Unknown syscall` line whose number has no arm."""
+    return (f"syscall number {number} has no arm in spec_table (Sys/SyscallTable.v), and the model answers every other "
+            "number unmodeled (Specs.v syscall_spec)")
+
+
+@needs_model
+def test_an_unknown_syscall_line_with_a_negative_number(model, image):
+    # qemu v10.0.11 writes `Unknown syscall %d` of an int cut from register a7 (linux-user/strace.c:4598,
+    # linux-user/syscall.c:14263, linux-user/riscv/cpu_loop.c:55-57): a7 = 0xffffffff prints -1, and 0x80000000
+    # prints -2147483648. At ded353ab the minus sign kept the line from being read, and these runs passed.
+    for number in (-1, -2147483648):
+        result = check(model, image, f"1 Unknown syscall {number}\n" + EXIT)
+        assert one_why(result, f"syscall {number}") == no_arm(number)
+        assert result["calls"] == 2 and result["names"] == ["exit_group", f"syscall {number}"], result
+
+
+@needs_model
+def test_an_unknown_syscall_line_with_a_positive_number_and_no_arm(model, image):
+    # A number without a sign is read as it was at ded353ab, with the same reason.
+    result = check(model, image, "1 Unknown syscall 999\n" + EXIT)
+    assert one_why(result, "syscall 999") == no_arm(999)
+    assert result["calls"] == 2 and result["names"] == ["exit_group", "syscall 999"], result
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # The report
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1562,6 +1588,95 @@ def test_the_record_splitter():
     assert S.parse_ret(" = -1 errno=2 (No such file)") == -1 and S.parse_ret(" = 0x7fff7000") == 0x7FFF7000
     ((*_, closed),) = S.split_records('1 openat(AT_FDCWD,"a')
     assert not closed
+
+
+def test_unknown_record_in_quoted_path_is_ignored():
+    stub_model = SimpleNamespace(names={"openat", "exit_group"}, arms={}, brk_aslr_max=0)
+    # A blank before the task id: without the quote guard, UNKNOWN_RECORD reads this as a call (main does).
+    text = '1 openat(AT_FDCWD,"x 1 Unknown syscall 999",O_RDONLY) = -1 errno=2\n' + EXIT
+    result = S.check_trace(stub_model, text, stance="off", require_exit=True)
+    assert result["names"] == ["exit_group", "openat"], result
+    assert not result["unmodeled"], result
+
+
+def test_unknown_record_with_overlong_syscall_number_does_not_raise():
+    stub_model = SimpleNamespace(names={"openat", "exit_group"}, arms={}, brk_aslr_max=0)
+    text = f"1 Unknown syscall {'9' * 4500}\n" + EXIT
+    result = S.check_trace(stub_model, text, stance="off", require_exit=True)
+    assert result["verdict"] == "fail", result
+    assert result["unmodeled"], result
+
+
+@needs_model
+def test_an_unknown_syscall_line_inside_a_quoted_path_is_no_call(model, image):
+    # qemu's words inside a path, after a blank, are the guest's text: the run is the openat and its exit.
+    text = '1 openat(AT_FDCWD,"x 1 Unknown syscall 999",O_RDONLY) = -1 errno=2\n' + EXIT
+    result = check(model, image, text)
+    assert result["verdict"] == "pass", (result["unmodeled"], result["undecided"])
+    assert result["names"] == ["exit_group", "openat"] and result["calls"] == 2, result
+    # Only text between two quotes is skipped. qemu's own line ends its line (syscall_shapes._in_quotes), so no quote
+    # follows it: after a path that holds an odd number of quotes, it is still a call.
+    result = check(model, image, '1 openat(AT_FDCWD,"a"b",O_RDONLY)1 Unknown syscall 999\n' + EXIT)
+    assert "no arm in spec_table" in one_why(result, "syscall 999")
+
+
+def test_a_line_of_many_quoted_unknown_lines_is_read_in_linear_time():
+    # Each `1 Unknown syscall 1` here lies between two quotes of the path. At 51d73e4 each match was tested against
+    # every quoted span of the line, which takes time quadratic in the line's length.
+    stub_model = SimpleNamespace(names={"openat", "exit_group"}, arms={}, brk_aslr_max=0)
+    text = '1 openat(AT_FDCWD,"' + '"a" 1 Unknown syscall 1 ' * 50_000 + '",O_RDONLY) = -1 errno=2\n' + EXIT
+    result, took = _timed(lambda: S.check_trace(stub_model, text, stance="off"))
+    assert result["unmodeled"] == [] and result["calls"] == 2 and took < LINEAR_SECONDS, (result["unmodeled"], took)
+
+
+# A run of digits just past the 19 that syscall_shapes.NUMBER reads, and one past the 4,300 that int() reads. qemu
+# prints a task id, a syscall number and an errno with %d of a pid_t or an int (linux-user/strace.c:4578, 4598 and
+# 780 at v10.0.11), so neither is in a line qemu wrote. Each is refused for its length, never read as no number or as
+# the number its first 19 digits spell.
+LONG_RUNS = [20, 4500]
+
+
+@needs_model
+@pytest.mark.parametrize("digits", LONG_RUNS)
+def test_a_record_whose_task_id_is_longer_than_qemu_prints(model, image, digits):
+    tid = "7" * digits
+    assert [r[:2] for r in S.split_records(f"1 sched_yield(){tid} close(3) = 0")] == [(1, "sched_yield"),
+                                                                                        (None, "close")]
+    # At the head of a line, and after another record on the same line: the record is of no task of the run.
+    for text in (f"{tid} sched_yield() = 0\n", f"1 sched_yield(){tid} sched_yield() = 0\n"):
+        result = check(model, image, text + EXIT)
+        assert [u["call"] for u in result["unmodeled"]] == ["sched_yield"], (text[:40], result["unmodeled"])
+        assert "task id of more than 19 digits" in result["unmodeled"][0]["why"]
+
+
+@needs_model
+@pytest.mark.parametrize("digits", LONG_RUNS)
+def test_an_unknown_syscall_line_with_a_number_longer_than_qemu_prints(model, image, digits):
+    # The syscall number's first 19 digits spell 6, and the whole run 64, which is write.
+    for text, why in ((f"{'7' * digits} Unknown syscall 500\n", "task id of more than 19 digits"),
+                      (f"1 Unknown syscall {'0' * (digits - 2)}64\n", "syscall number of more than 19 digits")):
+        assert why in one_why(check(model, image, text + EXIT), "Unknown syscall")
+
+
+@needs_model
+@pytest.mark.parametrize("digits", LONG_RUNS)
+def test_a_negative_unknown_syscall_number_longer_than_qemu_prints(model, image, digits):
+    # The digits after a minus sign keep NUMBER's length rule: the run is refused, never read as -6 or -64.
+    text = f"1 Unknown syscall -{'0' * (digits - 2)}64\n"
+    assert "syscall number of more than 19 digits" in one_why(check(model, image, text + EXIT), "Unknown syscall")
+
+
+@needs_model
+@pytest.mark.parametrize("digits", LONG_RUNS)
+def test_an_errno_longer_than_qemu_prints(model, image, digits):
+    # The model answers this openat -ENOENT. The 20-digit errno's first 19 digits spell 2, and the whole run 21.
+    call = '1 openat(AT_FDCWD,"x",O_RDONLY)'
+    assert check(model, image, call + " = -1 errno=2\n" + EXIT, lengths="exec\n")["verdict"] == "pass"
+    errno = "0" * (digits - 2) + "21"
+    # The return on the record's line, and on a line of its own after it.
+    for text in (f"{call} = -1 errno={errno}\n", f"{call}\n = -1 errno={errno}\n"):
+        result = check(model, image, text + EXIT, lengths="exec\n")
+        assert "errno of more than 19 digits" in one_undecided(result, "openat")
 
 
 def test_the_32_bit_argument_reader():

@@ -497,7 +497,7 @@ class TestBuildkit:
     def builds(self, probe_status):
         self.calls = []
 
-        def run(*argv, quiet=False):
+        def run(*argv, quiet=False, env=None):
             self.calls.append(argv)
             return probe_status if argv == self.PROBE else 0
 
@@ -555,7 +555,7 @@ class TestBuilderTurns:
             with lock(entry):
                 yield
 
-        def run(*argv, quiet=False):
+        def run(*argv, quiet=False, env=None):
             if "--help" in argv:
                 return 0
             with changed:
@@ -599,7 +599,7 @@ class TestBuilderTurns:
         with --dir elsewhere) still builds the builder, with --no-cache too."""
         calls = []
 
-        def run(*argv, quiet=False):
+        def run(*argv, quiet=False, env=None):
             calls.append(argv)
             return 0
 
@@ -1123,14 +1123,26 @@ class TestToolchains:
 
     def test_the_newest_for_a_language(self):
         assert check_build.newest_toolchain() == check_build.newest_toolchain("c")
-        assert check_build.newest_toolchain("c") == check_build.newest_toolchain("c++")
-        assert "oss-fuzz-theorems-toolchain-rust@sha256:" in check_build.newest_toolchain("rust")
-        assert check_build.languages_of(check_build.newest_toolchain("rust")) == ("rust",)
-        # The newest Python toolchain is the prebuilt image, which publish-prebuilt puts in the package of the
-        # frame-pointer images (.github/workflows/toolchain-images-publish.yaml), not in the one of the row it is made
-        # from.
-        assert "oss-fuzz-theorems-toolchain@sha256:" in check_build.newest_toolchain("python")
-        assert check_build.languages_of(check_build.newest_toolchain("python")) == ("python",)
+        # The rows are taken by their name, so that a row moved, missing or listed twice fails here.
+        newest = {"c": "oss-fuzz-theorems-2026.10-frame-pointers",
+                  "c++": "oss-fuzz-theorems-2026.10-frame-pointers",
+                  "rust": "oss-fuzz-theorems-2026.10-rust-frame-pointers",
+                  "python": "oss-fuzz-theorems-2026.10-python-frame-pointers-prebuilt",
+                  "go": "oss-fuzz-theorems-2026.10-go"}
+        frame_pointers = {"oss-fuzz-theorems-2026.10-frame-pointers": ("c", "c++"),
+                          "oss-fuzz-theorems-2026.10-rust-frame-pointers": ("rust",),
+                          "oss-fuzz-theorems-2026.10-python-frame-pointers-prebuilt": ("python",)}
+        rows = check_build.toolchains()
+        names = [name for name, _, _, _ in rows]
+        for name in dict.fromkeys(newest.values()):
+            assert names.count(name) == 1, f"infra/toolchains.tsv has {names.count(name)} rows named {name}, not 1"
+        image = {name: listed for name, listed, _, _ in rows}
+        for language, name in newest.items():
+            assert check_build.newest_toolchain(language) == image[name], f"the newest for {language} is not {name}"
+        for name, languages in frame_pointers.items():
+            assert image[name].startswith("ghcr.io/theorem-labs/oss-fuzz-theorems-toolchain@sha256:"), name
+            assert check_build.ubsan_mode(image[name]) == "fixed", name
+            assert check_build.languages_of(image[name]) == languages, name
         assert check_build.languages_of("example.org/not-listed:1") is None
         with pytest.raises(check_build.Failed):
             check_build.newest_toolchain("javascript")
