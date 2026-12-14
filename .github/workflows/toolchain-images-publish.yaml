@@ -3,12 +3,14 @@
 name: "Toolchain images: publish"
 # toolchain-images-publish puts the frame-pointer toolchain images and the prebuilt Python toolchain images on ghcr.io.
 # toolchain-images.yaml (Toolchain images) makes them and checks them: its header says how. GitHub starts this workflow
-# each time a run of Toolchain images on the branch main completes. Its four jobs, rows, publish, remake-prebuilt and
-# publish-prebuilt, act only when that run was for a push to main of this repository, and passed: rows, make,
+# each time a run of Toolchain images on the branch main completes. Its jobs rows, publish, remake-prebuilt and
+# publish-prebuilt act only when that run was for a push to main of this repository, and passed: rows, make,
 # docker-tests and compare-digests passed, and prebuilt passed for each prebuilt row. For any other run, they are
 # skipped. docker-tests is the job of frame-pointer-tests.yaml that Toolchain images calls. A push to main that changes
 # only files that no image depends on (the tests, or src/oss_verify/check_build.py alone) runs no Toolchain images:
-# then nothing is published, and no run looks for the artifacts of make and prebuilt.
+# then nothing is published, and no run looks for the artifacts of make and prebuilt. The run's head_branch is main
+# for a push of a tag named main too, at any commit, so each of those jobs also needs main-commit, whose
+# .github/scripts/on-main passes only when the run's commit is on refs/heads/main.
 #
 # publish runs once for each base image (the matrix). It checks out infra/toolchains.tsv at the commit that the run of
 # Toolchain images built, and takes the digest that make made in that run from its artifact fp-digest-<base row>. It
@@ -152,9 +154,37 @@ env:
   FP_PACKAGE: ghcr.io/theorem-labs/oss-fuzz-theorems-toolchain
 
 jobs:
+  # main-commit: the commit that the run of Toolchain images built is on refs/heads/main. It checks out
+  # .github/scripts/on-main at this run's own commit, main's newest, and runs nothing of the commit that the run built.
+  main-commit:
+    # publish's if: a push run on main of this repository that passed, of the file toolchain-images.yaml.
+    if: >-
+      github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.head_branch == 'main'
+      && github.event.workflow_run.head_repository.full_name == github.repository
+      && github.event.workflow_run.path == '.github/workflows/toolchain-images.yaml'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read  # the script, and the compare of main with the commit that the run of Toolchain images built
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/on-main
+          sparse-checkout-cone-mode: false
+
+      - name: the commit that the run of Toolchain images built is on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: .github/scripts/on-main
+
   # rows: the prebuilt rows of infra/toolchains.tsv at the commit that the run of Toolchain images built, as the matrix
   # of remake-prebuilt and publish-prebuilt (the header). It reads that one file, and runs only awk and jq on it.
   rows:
+    needs: main-commit
     # publish's if: a push run on main of this repository that passed, of the file toolchain-images.yaml.
     if: >-
       github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success'
@@ -225,6 +255,7 @@ jobs:
           echo "the prebuilt rows of infra/toolchains.tsv: \`$prebuilt\`" | tee -a "$GITHUB_STEP_SUMMARY"
 
   publish:
+    needs: main-commit
     # A push run on main of this repository that passed, of the file toolchain-images.yaml. The branch alone does not
     # say so: branches above also lets GitHub start this for a run of a pull request whose head is a branch named main,
     # of a fork too. workflows above finds the workflow by its name alone, so a run of another file with the name
@@ -344,7 +375,7 @@ jobs:
   # again here from the commit that that run built, and handed to publish-prebuilt as an artifact only when its digest
   # is prebuilt's (the header). It runs docker and that commit's code, so its token can only read.
   remake-prebuilt:
-    needs: rows
+    needs: [main-commit, rows]
     # publish's if: a push run on main of this repository that passed, of the file toolchain-images.yaml. And a
     # prebuilt row: with none, rows gives no entry, and a matrix of no entry is an error.
     if: >-
@@ -503,8 +534,8 @@ jobs:
   # or, when ghcr.io holds that digest, a tag of it (the header). It holds packages: write, and runs only pinned actions
   # and crane.
   publish-prebuilt:
-    # rows for the matrix, and remake-prebuilt for the artifact of the image.
-    needs: [rows, remake-prebuilt]
+    # main-commit, rows for the matrix, and remake-prebuilt for the artifact of the image.
+    needs: [main-commit, rows, remake-prebuilt]
     # publish's if: a push run on main of this repository that passed, of the file toolchain-images.yaml. And a
     # prebuilt row, as remake-prebuilt's if.
     if: >-

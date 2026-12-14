@@ -4,7 +4,8 @@
 artifact prepared-images of the producer's run, commit and repository, unexpired, with the digest GitHub recorded. What
 stage accepts from that handoff, with a stand-in crane: the key that src/oss_verify/prepared.py computes, the layout's
 digest, and the toolchain's blobs at the start of the image. tests/test_prepared_docker.py runs stage on a real
-registry.  uv run pytest tests/test_prepared_publish.py"""
+registry. Which commit .github/scripts/on-main, the publishers' first check, takes as one of main, with a stand-in gh.
+uv run pytest tests/test_prepared_publish.py"""
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ import subprocess
 import zipfile
 
 import pytest
+import yaml
 
 from oss_verify import prepared
 
@@ -220,3 +222,64 @@ def test_fetch_refuses_an_artifact_that_is_not_the_authenticated_handoff(artifac
     assert done.returncode == 1
     assert said in done.stderr
     assert not (directory / "prepared.json").exists()
+
+
+# gh, as on-main calls it: main's commit is $FAKE_MAIN, read by refs/heads/main alone, and the compare of that commit
+# with HEAD_SHA answers $FAKE_STATUS. An unset value, and any other call, fails.
+ON_MAIN_GH = r"""#!/usr/bin/env bash
+set -o pipefail
+[ "$#" = 4 ] && [ "$1" = api ] && [ "$3" = --jq ] || exit 9
+case $2 in
+  "repos/$REPOSITORY/git/ref/heads/main") [ -n "${FAKE_MAIN:-}" ] || exit 1
+    printf '{"ref": "refs/heads/main", "object": {"type": "commit", "sha": "%s"}}' "$FAKE_MAIN" ;;
+  "repos/$REPOSITORY/compare/${FAKE_MAIN:-}...$HEAD_SHA") [ -n "${FAKE_STATUS:-}" ] || exit 1
+    printf '{"status": "%s"}' "$FAKE_STATUS" ;;
+  *) exit 9 ;;
+esac | jq -r "$4"
+"""
+MAIN, HEAD = "d" * 40, "f" * 40
+
+
+@pytest.fixture
+def on_main(tmp_path):
+    if shutil.which("jq") is None:
+        pytest.fail("jq is needed: gh's --jq runs it")
+    fake = tmp_path / "gh"
+    fake.mkdir()
+    (fake / "gh").write_text(ON_MAIN_GH)
+    (fake / "gh").chmod(0o755)
+
+    def run(**environment):
+        environment = {**os.environ, "PATH": f"{fake}{os.pathsep}{os.environ['PATH']}",
+                       "REPOSITORY": "theorem-labs/oss-verify", "HEAD_SHA": HEAD, "FAKE_MAIN": MAIN, **environment}
+        return subprocess.run([str(SCRIPT.parent / "on-main")], env=environment, capture_output=True, text=True)
+
+    return run
+
+
+@pytest.mark.parametrize("status", ["identical", "behind"])
+def test_on_main_passes_main_s_commit_and_each_commit_before_it(on_main, status):
+    done = on_main(FAKE_STATUS=status)
+    assert done.returncode == 0, done.stderr
+    assert f"{HEAD} is on refs/heads/main" in done.stdout
+
+
+@pytest.mark.parametrize("environment, said", [
+    ({"FAKE_STATUS": "ahead"}, "is not on refs/heads/main"),
+    ({"FAKE_STATUS": "diverged"}, "is not on refs/heads/main"),
+    ({"FAKE_STATUS": ""}, "is not compared with main"),
+    ({"FAKE_STATUS": "behind", "FAKE_MAIN": ""}, "refs/heads/main of theorem-labs/oss-verify is not read"),
+    ({"FAKE_STATUS": "behind", "HEAD_SHA": "main"}, "is not a full commit id"),
+], ids=["a-commit-after-main", "a-commit-beside-main", "no-compare", "no-main", "a-name"])
+def test_on_main_refuses_a_commit_that_main_does_not_hold(on_main, environment, said):
+    done = on_main(**environment)
+    assert done.returncode == 1
+    assert said in done.stderr
+
+
+def test_the_publisher_checks_the_commit_before_it_reads_the_producer_s_run():
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "prepared-images-publish.yaml").read_text())
+    steps = workflow["jobs"]["publish"]["steps"]
+    assert ".github/scripts/on-main" in steps[0]["with"]["sparse-checkout"].split()
+    assert "ref" not in steps[0]["with"]
+    assert steps[1]["run"] == ".github/scripts/on-main"

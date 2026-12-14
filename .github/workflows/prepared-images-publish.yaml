@@ -12,12 +12,14 @@ name: "Prepared images: publish"
 # workflow writes the store, whatever GITHUB_TOKEN permissions it asks for; the repository's GHCR package grant gives
 # nothing there.
 #
-# The job runs no code of src/, no Dockerfile and no image: .github/scripts/prepared-images-publish runs gh, jq, crane,
-# sha256sum, tar and unzip on the producer's artifact, which it takes by its id and its SHA-256, after checking that the
-# artifact is of the producer's push run on main that passed. It refuses an image whose first layers are not the pinned
-# toolchain's own blobs, so a consumer that pulled the toolchain from its registry first downloads only the new layers,
-# and it moves no tag to other contents. A consumer trusts no tag: it verifies the record with GitHub's attestation
-# verifier, pinned to this file on main, and compares its inputs with its own.
+# The job runs no code of src/, no Dockerfile and no image. First .github/scripts/on-main stops it unless the producer
+# run's commit is on refs/heads/main: the if below also passes a push of a tag named main, at any commit. Then
+# .github/scripts/prepared-images-publish runs gh, jq, crane, sha256sum, tar and unzip on the producer's artifact,
+# which it takes by its id and its SHA-256, after checking that the artifact is of the producer's push run on main
+# that passed. It refuses an image whose first layers are not the pinned toolchain's own blobs, so a consumer that
+# pulled the toolchain from its registry first downloads only the new layers, and it moves no tag to other contents. A
+# consumer trusts no tag: it verifies the record with GitHub's attestation verifier, pinned to this file on main, and
+# compares its inputs with its own.
 on:
   workflow_run:
     workflows: ["Prepared images"]
@@ -40,7 +42,8 @@ env:
 jobs:
   publish:
     # A push run on main of this repository that passed, of the file prepared-images.yaml: branches above also starts
-    # this for a run of a fork's branch named main, and workflows finds the producer by its name alone.
+    # this for a run of a fork's branch named main, and workflows finds the producer by its name alone. head_branch is
+    # main for a pushed tag named main too, so on-main checks the commit before any other step.
     if: >-
       github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success'
       && github.event.workflow_run.head_branch == 'main'
@@ -65,8 +68,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)
         with:
           persist-credentials: false
-          sparse-checkout: .github/scripts/prepared-images-publish
+          sparse-checkout: |
+            .github/scripts/on-main
+            .github/scripts/prepared-images-publish
           sparse-checkout-cone-mode: false
+
+      - name: The producer run's commit is on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/on-main
 
       - name: Install crane
         run: |

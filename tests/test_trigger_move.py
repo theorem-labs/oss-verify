@@ -743,11 +743,12 @@ class ToolchainPublish(Stand):
     infra/toolchains.tsv, as toolchain-images.yaml's rows does. remake-prebuilt, whose token can only read, makes the
     images of toolchain-images.yaml's job prebuilt again, one for each of those rows, and hands each over as an
     artifact. publish-prebuilt, which has packages: write too, runs only pinned actions and crane: it copies the image
-    of that artifact to the same package, only when its digest is the one that prebuilt made (INFRA-5359)."""
+    of that artifact to the same package, only when its digest is the one that prebuilt made (INFRA-5359). Each of
+    them needs main-commit, which passes only when the run's commit is on refs/heads/main (.github/scripts/on-main)."""
 
     PUBLISH, IMAGES = "toolchain-images-publish.yaml", "toolchain-images.yaml"
     # The jobs of publish's file: each acts only on the runs that publish acts on. Of them, the jobs that install crane.
-    JOBS = ("rows", "publish", "remake-prebuilt", "publish-prebuilt")
+    JOBS = ("main-commit", "rows", "publish", "remake-prebuilt", "publish-prebuilt")
     CRANE_JOBS = ("publish", "remake-prebuilt", "publish-prebuilt")
     # The run of Toolchain images that completed: its event, its conclusion, its head branch, its head repository and
     # its workflow file. A pull request from a fork, or from this repository, can have a head branch named main.
@@ -1022,6 +1023,29 @@ match args:
         with self.assertRaises(AssertionError) as caught:
             self.case(changed)
         self.assertIn(f"the jobs of {self.PUBLISH}", str(caught.exception))
+
+    def main_commit_case(self, tree=ROOT):
+        """Each job of publish's file but main-commit needs main-commit, which runs .github/scripts/on-main from a
+        checkout of this run's own commit: head_branch is main for a pushed tag named main too, at any commit."""
+        jobs = self.workflow(tree, self.PUBLISH)["jobs"]
+        for name in self.JOBS:
+            needs = jobs[name].get("needs", [])
+            if name != "main-commit":
+                self.assertIn("main-commit", [needs] if isinstance(needs, str) else needs, f"the needs of {name}")
+        steps = jobs["main-commit"]["steps"]
+        self.assertNotIn("ref", steps[0]["with"], "main-commit's checkout")
+        self.assertEqual(steps[1]["run"], ".github/scripts/on-main", "main-commit's check")
+
+    def test_each_job_waits_for_the_check_that_the_built_commit_is_on_main(self):
+        self.main_commit_case()
+
+    def test_control_publish_prebuilt_without_main_commit(self):
+        self.passes_unchanged(self.main_commit_case)
+        changed = self.copy_tree("changed", [(f".github/workflows/{self.PUBLISH}", self.in_job(
+            "publish-prebuilt", "needs: [main-commit, rows, remake-prebuilt]", "needs: [rows, remake-prebuilt]"))])
+        with self.assertRaises(AssertionError) as caught:
+            self.main_commit_case(changed)
+        self.assertIn("the needs of publish-prebuilt", str(caught.exception))
 
     @staticmethod
     def digest_of(value):

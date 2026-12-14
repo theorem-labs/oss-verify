@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Copyright 2026 Theorem Labs, PBC
+# SPDX-License-Identifier: Apache-2.0
+#
+# on-main: exit 0 only when HEAD_SHA, the commit of the workflow_run that started this run, is on refs/heads/main of
+# REPOSITORY, with gh authenticated by GH_TOKEN (contents: read). A publisher that starts on workflow_run gets
+# head_branch main for a push of the branch main and also for a push of a tag named main, whose commit can be any
+# commit, with a workflow file that no review read. So this reads main's commit by its full ref (a bare name main
+# resolves to such a tag first) and asks GitHub to compare that commit with HEAD_SHA: HEAD_SHA is on main only when the
+# answer is identical or behind. Any other answer, and a read that fails, stops the job.
+set -euo pipefail
+
+die() { echo "::error::$1" >&2; exit 1; }
+
+[[ ${HEAD_SHA:-} =~ ^[0-9a-f]{40}$ ]] || die "HEAD_SHA '${HEAD_SHA:-}' is not a full commit id"
+main=$(gh api "repos/$REPOSITORY/git/ref/heads/main" --jq .object.sha) || die "refs/heads/main of $REPOSITORY is not read"
+[[ $main =~ ^[0-9a-f]{40}$ ]] || die "refs/heads/main of $REPOSITORY reads as '$main'"
+status=$(gh api "repos/$REPOSITORY/compare/$main...$HEAD_SHA" --jq .status) || die "$HEAD_SHA is not compared with main"
+case $status in
+  identical|behind) echo "$HEAD_SHA is on refs/heads/main of $REPOSITORY (main is $main: $status)" ;;
+  *) die "$HEAD_SHA is not on refs/heads/main of $REPOSITORY: compared with main's $main, it is '$status'" ;;
+esac

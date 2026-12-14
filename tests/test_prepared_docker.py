@@ -1,6 +1,7 @@
 # Copyright 2026 Theorem Labs, PBC
 # SPDX-License-Identifier: Apache-2.0
-"""The producer's handoff and the publisher's script, on a registry of this machine, as far as a consumer reads them:
+"""The producer's handoff and the publisher's script, on a registry of this machine, as far as a consumer reads them,
+and the build context that docker build gets:
 
     OV_DOCKER_TESTS=1 uv run pytest tests/test_prepared_docker.py
 
@@ -96,3 +97,28 @@ class TestPublication:
         assert "does not start with the layers of" in refused.stderr
         assert subprocess.run(["crane", "digest", f"{STORE}-refused/images:builder-{self.hex}"],
                               capture_output=True).returncode != 0
+
+
+@pytest.mark.skipif(os.environ.get("OV_DOCKER_TESTS") != "1" or not docker_ready(),
+                    reason="set OV_DOCKER_TESTS=1, with Docker and the toolchain image")
+def test_a_bytecode_cache_of_the_context_is_in_neither_the_identity_nor_the_image(tmp_path):
+    directory = tmp_path / "project"
+    (directory / "tool").mkdir(parents=True)
+    (directory / "Dockerfile").write_text("ARG BASE_BUILDER\nFROM ${BASE_BUILDER}\nCOPY . /context/\n")
+    (directory / "tool" / "helper.py").write_text("VALUE = 1\n")
+    clean = prepared.context_hash(directory)
+    (directory / "tool" / "__pycache__").mkdir()
+    (directory / "tool" / "__pycache__" / "helper.cpython-312.pyc").write_bytes(b"code that no hash holds")
+    assert prepared.context_hash(directory) == clean
+    job = check_build.Job(name="bytecode", directory=directory, repo="https://example.org/bytecode", ref="main",
+                          dockerfile="", builds=["plain"], fuzz_targets=None, language="c")
+    tag = f"oss-verify-test/bytecode:{os.getpid()}"
+    try:
+        check_build.build_project(job, "a" * 40, check_build.newest_toolchain(), tag, tmp_path / "work")
+        listed = subprocess.run(["docker", "run", "--rm", "--network=none", "--entrypoint", "find", tag, "/context"],
+                                capture_output=True, text=True, timeout=600)
+        assert listed.returncode == 0, listed.stderr
+        assert "/context/tool/helper.py" in listed.stdout.split()
+        assert "__pycache__" not in listed.stdout
+    finally:
+        subprocess.run(["docker", "image", "rm", "--force", tag], capture_output=True, timeout=600)

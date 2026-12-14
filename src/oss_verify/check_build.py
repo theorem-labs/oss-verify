@@ -20,12 +20,17 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BUILDER_DIR = ROOT / "infra" / "base-builder"
+# Python's bytecode caches. An import writes one beside a module of a build context, so the hashes of a context leave
+# out each entry of this name (tree_hash, prepared.context_hash), and docker build gets a copy without them
+# (sent_context): a cache in the image would be code that no hash holds.
+BYTECODE_CACHE = "__pycache__"
 CACHE = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or "~/.cache").expanduser() / "oss-verify-check"
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 TOOLCHAINS = ROOT / "infra" / "toolchains.tsv"
@@ -455,7 +460,7 @@ def tree_hash(directory):
 
     for path in sorted(directory.rglob("*")):
         relative = path.relative_to(directory)
-        if "__pycache__" in relative.parts:
+        if BYTECODE_CACHE in relative.parts:
             continue
         if path.is_symlink():
             for data in (b"link", os.fsencode(relative), os.fsencode(os.readlink(path))):
@@ -469,6 +474,18 @@ def tree_hash(directory):
                          content.digest()):
                 field(data)
     return digest.hexdigest()
+
+
+@contextlib.contextmanager
+def sent_context(directory):
+    """A copy of the build context `directory` for docker build, without its BYTECODE_CACHE entries. The copy keeps
+    what prepared.context_hash hashes of the rest: each entry's path, kind and permission bits, a file's bytes, a
+    symbolic link as a link, and the ignore files."""
+    with tempfile.TemporaryDirectory(prefix="oss-verify-context-") as scratch:
+        copy = pathlib.Path(scratch) / "context"
+        shutil.copytree(directory, copy, symlinks=True,
+                        ignore=lambda _, names: [name for name in names if name == BYTECODE_CACHE])
+        yield copy
 
 
 @contextlib.contextmanager
@@ -580,8 +597,9 @@ def build_builder(image=None):
             turn.enter_context(cache_lock(CACHE / "builders" / tag))
         except OSError as error:
             say(f"note: no turn for the builder: {error}. Another run that builds it at the same time can fail.")
+        context = turn.enter_context(sent_context(BUILDER_DIR))
         if run("docker", "build", "--progress=plain", "--build-arg", f"TOOLCHAIN={image}", "-t", tag,
-               str(BUILDER_DIR), env=build_environment()) != 0:
+               str(context), env=build_environment()) != 0:
             raise Failed("the builder image does not build (is the toolchain image available?)")
     return tag
 
@@ -1031,26 +1049,28 @@ def build_project(job, commit, builder, tag, work, token=None):
     if token:
         args += ["--secret", f"id={GIT_TOKEN_SECRET},env={GIT_TOKEN_ENV}"]
         environment[GIT_TOKEN_ENV] = token
-    if job.dockerfile:
-        checkout = work / "src"
-        step(f"clone {job.repo} at {commit}")
-        clone(job.repo, commit, checkout, token)
-        dockerfile = in_checkout(checkout, job.dockerfile)
-        if not dockerfile.is_file():
-            raise Failed(f"no Dockerfile at {job.dockerfile} in the repository")
-        if not (dockerfile.parent / "build.sh").is_file():
-            say(f"note: no build.sh beside {job.dockerfile}: the Dockerfile must create $SRC/build.sh itself")
-        where = ["-f", str(dockerfile), str(checkout)]
-        say(f"Dockerfile: the repository's own, {job.dockerfile}; the build context is the repository")
-    else:
-        dockerfile = job.directory / "Dockerfile"
-        where = ["-f", str(dockerfile), str(job.directory)]
-        say(f"Dockerfile: the one beside project.yaml; the build context is projects/{job.name}/")
-    check_secret_mount(dockerfile, dockerfile.read_text(encoding="utf-8", errors="replace"), token, job.repo)
-    step(f"docker build: the project ({tag}); the network is available")
-    if run("docker", "build", "--progress=plain", *args, "-t", tag, *where,
-           env=environment, token=token) != 0:
-        raise Failed("docker build of the project's Dockerfile failed")
+    with contextlib.ExitStack() as stack:
+        if job.dockerfile:
+            checkout = work / "src"
+            step(f"clone {job.repo} at {commit}")
+            clone(job.repo, commit, checkout, token)
+            dockerfile = in_checkout(checkout, job.dockerfile)
+            if not dockerfile.is_file():
+                raise Failed(f"no Dockerfile at {job.dockerfile} in the repository")
+            if not (dockerfile.parent / "build.sh").is_file():
+                say(f"note: no build.sh beside {job.dockerfile}: the Dockerfile must create $SRC/build.sh itself")
+            where = ["-f", str(dockerfile), str(checkout)]
+            say(f"Dockerfile: the repository's own, {job.dockerfile}; the build context is the repository")
+        else:
+            dockerfile = job.directory / "Dockerfile"
+            context = stack.enter_context(sent_context(job.directory))
+            where = ["-f", str(context / "Dockerfile"), str(context)]
+            say(f"Dockerfile: the one beside project.yaml; the build context is projects/{job.name}/")
+        check_secret_mount(dockerfile, dockerfile.read_text(encoding="utf-8", errors="replace"), token, job.repo)
+        step(f"docker build: the project ({tag}); the network is available")
+        if run("docker", "build", "--progress=plain", *args, "-t", tag, *where,
+               env=environment, token=token) != 0:
+            raise Failed("docker build of the project's Dockerfile failed")
 
 
 def sources(tag, *, labels):

@@ -19,6 +19,7 @@ import argparse
 import dataclasses
 import gzip
 import hashlib
+import http.client
 import inspect
 import io
 import json
@@ -47,6 +48,7 @@ PINNED = re.compile(r"[^\s@]+@(sha256:[0-9a-f]{64})")
 FULL_COMMIT = check_build.FULL_COMMIT
 RECORD, BUNDLE = "preparation.json", "preparation.sigstore.json"
 SMALL = 1 << 20  # the most bytes of a manifest, a record or a bundle that a consumer reads
+TIMEOUT = 60  # the seconds that a consumer waits for each answer of the store
 MANIFEST_TYPES = ("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json")
 GZIP_LAYERS = ("application/vnd.oci.image.layer.v1.tar+gzip", "application/vnd.docker.image.rootfs.diff.tar.gzip")
 INVENTORY = check_build.ROOT / "infra" / "prepared-images.tsv"
@@ -78,11 +80,11 @@ PUBLISHER = Signer(
 
 
 def context_hash(directory):
-    """What `docker build` sends of `directory`: each entry's path, kind and permission bits, a file's bytes and a
-    link's text, ignore files included. Modification times are left out: a checkout sets each to the time of that
-    checkout, so they would give every runner its own identity. So are `__pycache__` directories: Python writes them
-    beside a module that a test or a tool imports, so a checkout that ran one would get an identity of its own, and
-    each is derived from a source file that the identity holds."""
+    """What `docker build` gets of `directory` (check_build.sent_context): each entry's path, kind and permission bits,
+    a file's bytes and a link's text, ignore files included. Modification times are left out: a checkout sets each to
+    the time of that checkout, so they would give every runner its own identity. So are the entries named
+    check_build.BYTECODE_CACHE, which docker build does not get: Python writes them beside a module that a test or a
+    tool imports, so a checkout that ran one would get an identity of its own."""
     directory = pathlib.Path(directory)
     digest = hashlib.sha256()
 
@@ -91,8 +93,8 @@ def context_hash(directory):
 
     entries = []
     for top, names, files in os.walk(directory, followlinks=False):
-        names[:] = sorted(name for name in names if name != "__pycache__")
-        entries += [pathlib.Path(top, name) for name in names + files]
+        names[:] = sorted(name for name in names if name != check_build.BYTECODE_CACHE)
+        entries += [pathlib.Path(top, name) for name in names + files if name != check_build.BYTECODE_CACHE]
     for path in sorted(entries):
         mode = path.lstat().st_mode
         fields = [os.fsencode(path.relative_to(directory)), f"{stat.S_IMODE(mode):o}".encode()]
@@ -116,7 +118,7 @@ def context_hash(directory):
 def recipe():
     """The source of the steps that build both images: a change to how an image is built changes its identity."""
     steps = (check_build.builder_tag, check_build.build_builder, check_build.build_environment,
-             check_build.build_project, check_build.clone, check_build.in_checkout)
+             check_build.build_project, check_build.sent_context, check_build.clone, check_build.in_checkout)
     return "sha256:" + hashlib.sha256("\0".join(inspect.getsource(function) for function in steps).encode()).hexdigest()
 
 
@@ -171,7 +173,7 @@ def fetch(host, path, accept, limit):
     try:
         for attempt in range(2):
             try:
-                with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as response:
+                with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=TIMEOUT) as response:
                     data = response.read(limit + 1)
                 break
             except urllib.error.HTTPError as error:
@@ -184,10 +186,11 @@ def fetch(host, path, accept, limit):
                 if "realm" not in fields:
                     raise Rejected(f"{url}: a bearer challenge with no realm") from None
                 query = urllib.parse.urlencode({name: fields[name] for name in ("service", "scope") if name in fields})
-                with urllib.request.urlopen(f"{fields['realm']}?{query}", timeout=60) as response:
+                with urllib.request.urlopen(f"{fields['realm']}?{query}", timeout=TIMEOUT) as response:
                     answer = json.loads(response.read(SMALL))
                 headers["Authorization"] = f"Bearer {answer.get('token') or answer.get('access_token') or ''}"
-    except (urllib.error.URLError, OSError, ValueError, AttributeError) as error:
+    except (urllib.error.URLError, OSError, ValueError, AttributeError, RecursionError,
+            http.client.HTTPException) as error:
         raise Rejected(f"{url}: {error}") from None
     if data is None or len(data) > limit:
         raise Rejected(f"{url}: no answer of at most {limit} bytes")
@@ -212,7 +215,12 @@ def read_record(store, identity):
         raise Rejected("the record layer does not have its digest")
     files = {}
     try:
-        with tarfile.open(fileobj=io.BytesIO(gzip.decompress(blob)), mode="r:") as archive:
+        # A gzip stream of 1 MiB can unpack to gigabytes: read no more of it than a record layer may hold.
+        with gzip.GzipFile(fileobj=io.BytesIO(blob)) as layer:
+            unpacked = layer.read(SMALL + 1)
+        if len(unpacked) > SMALL:
+            raise Rejected(f"the record layer unpacks to more than {SMALL} bytes")
+        with tarfile.open(fileobj=io.BytesIO(unpacked), mode="r:") as archive:
             for member in archive:
                 if not member.isfile() or member.name.removeprefix("./") not in (RECORD, BUNDLE) \
                         or member.name.removeprefix("./") in files or member.size > SMALL:
@@ -290,7 +298,8 @@ def resolve(identity, tag, store, work, signer=PUBLISHER):
     except Missing:
         say(f"no prepared {identity['kind']} image for {key(identity)}: preparing it here")
         return False
-    except (Rejected, OSError, ValueError, tarfile.TarError, urllib.error.URLError) as error:
+    except (Rejected, OSError, ValueError, RecursionError, tarfile.TarError, urllib.error.URLError,
+            http.client.HTTPException) as error:
         say(f"the prepared {identity['kind']} image for {key(identity)} is not used ({error}): preparing it here")
         return False
     step(f"pull the prepared {identity['kind']} image {image}")

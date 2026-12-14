@@ -16,10 +16,15 @@ import http.server
 import io
 import json
 import os
+import pathlib
 import py_compile
 import shutil
+import stat
 import tarfile
 import threading
+import time
+import tracemalloc
+import zlib
 
 import pytest
 
@@ -95,6 +100,64 @@ def test_an_import_of_a_module_of_the_context_keeps_its_identity(project):
         cache.unlink(missing_ok=True)
 
 
+def listing(directory):
+    """{relative path: (kind, permission bits, bytes or link text)} of each entry under `directory`."""
+    entries = {}
+    for path in sorted(pathlib.Path(directory).rglob("*")):
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            what = ("link", os.readlink(path))
+        elif stat.S_ISDIR(mode):
+            what = ("directory", None)
+        else:
+            what = ("file", path.read_bytes())
+        entries[str(path.relative_to(directory))] = (what[0], stat.S_IMODE(mode), what[1])
+    return entries
+
+
+@pytest.mark.parametrize("build", ["builder", "project"])
+def test_docker_build_gets_the_hashed_context_and_no_bytecode_cache(project, tmp_path, monkeypatch, build):
+    context = project.directory
+    (context / "build.sh").chmod(0o750)
+    (context / "data").mkdir(mode=0o700)
+    (context / "data" / "seed").write_bytes(b"\0\1")
+    (context / "link").symlink_to("build.sh")
+    (context / ".dockerignore").write_text("data/ignored\n")
+    (context / "Dockerfile.dockerignore").write_text("data/ignored\n")
+    module = context / "tool" / "helper.py"
+    module.parent.mkdir()
+    module.write_text("VALUE = 1\n")
+    py_compile.compile(str(module), doraise=True)
+    (context / "__pycache__").mkdir()
+    (context / "__pycache__" / "stray.pyc").write_bytes(b"code that no hash holds")
+    hashed = prepared.context_hash(context)
+    without = {path: entry for path, entry in listing(context).items()
+               if "__pycache__" not in pathlib.Path(path).parts}
+    assert len(without) < len(listing(context))
+    sent = []
+
+    def run(*argv, **options):
+        directory = pathlib.Path(argv[-1])
+        sent.append((prepared.context_hash(directory), listing(directory), argv))
+        return 0
+
+    monkeypatch.setattr(check_build, "run", run)
+    with contextlib.redirect_stdout(io.StringIO()):
+        if build == "builder":
+            monkeypatch.setattr(check_build, "BUILDER_DIR", context)
+            monkeypatch.setattr(check_build, "CACHE", tmp_path / "cache")
+            monkeypatch.setattr(check_build, "require_buildkit", lambda: None)
+            check_build.build_builder(TOOLCHAIN)
+        else:
+            check_build.build_project(project, COMMIT, BUILDER, "local:tag", tmp_path / "work")
+    [(sent_hash, sent_listing, argv)] = sent
+    assert sent_hash == hashed
+    assert sent_listing == without
+    assert pathlib.Path(argv[-1]) != context
+    if build == "project":
+        assert argv[argv.index("-f") + 1] == str(pathlib.Path(argv[-1]) / "Dockerfile")
+
+
 @pytest.mark.parametrize("changes", [
     {"commit": "b" * 40}, {"toolchain": "example.org/toolchain@sha256:" + "3" * 64},
     {"builder": "sha256:" + "4" * 64}, {"platform": "linux/arm64"},
@@ -158,29 +221,31 @@ def test_each_inventory_row_is_a_public_pinned_preparation_of_a_directory_here()
 
 class Registry(http.server.ThreadingHTTPServer):
     """An OCI registry's read side for `paths` ({/v2/... path: (content type, bytes)}), which asks each client for an
-    anonymous bearer token first, as Artifact Registry does."""
+    anonymous bearer token first, as Artifact Registry does. A broken registry: `raw` gives a path these bytes as its
+    whole answer, `delay` makes a path wait these seconds before it answers, and `tokens` are the token answers that
+    come first, one a request, before the good one."""
 
     def __init__(self):
-        self.paths, self.requests = {}, []
+        self.paths, self.requests, self.raw, self.delay = {}, [], {}, {}
+        self.tokens = []
         super().__init__(("127.0.0.1", 0), Handler)
 
     @property
     def store(self):
         return f"127.0.0.1:{self.server_address[1]}/prepared"
 
-    def add_record(self, files):
+    def hold(self, inputs, record, bundle=b"{}", extra=None):
         layer = io.BytesIO()
         with tarfile.open(fileobj=layer, mode="w") as archive:
-            for name, data in files.items():
+            for name, data in {prepared.RECORD: record, prepared.BUNDLE: bundle, **(extra or {})}.items():
                 member = tarfile.TarInfo(name)
                 member.size = len(data)
                 archive.addfile(member, io.BytesIO(data))
-        blob = gzip.compress(layer.getvalue())
-        digest = "sha256:" + hashlib.sha256(blob).hexdigest()
-        return blob, digest
+        self.hold_blob(inputs, gzip.compress(layer.getvalue()))
 
-    def hold(self, inputs, record, bundle=b"{}", extra=None):
-        blob, digest = self.add_record({prepared.RECORD: record, prepared.BUNDLE: bundle, **(extra or {})})
+    def hold_blob(self, inputs, blob):
+        """Hold `blob`, whatever its bytes, as the one gzip tar layer of the record of `inputs`."""
+        digest = "sha256:" + hashlib.sha256(blob).hexdigest()
         manifest = {"schemaVersion": 2, "mediaType": prepared.MANIFEST_TYPES[0],
                     "layers": [{"mediaType": prepared.GZIP_LAYERS[0], "digest": digest, "size": len(blob)}]}
         self.paths[f"/v2/prepared/records/manifests/{prepared.key(inputs)[7:]}"] = (
@@ -195,13 +260,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.requests.append(self.path)
         if self.path.startswith("/token"):
-            return self.answer(200, "application/json", b'{"token": "anonymous"}')
+            return self.answer(200, "application/json",
+                               self.server.tokens.pop(0) if self.server.tokens else b'{"token": "anonymous"}')
         if self.headers.get("Authorization") != "Bearer anonymous":
             self.send_response(401)
             self.send_header("WWW-Authenticate", f'Bearer realm="http://127.0.0.1:{self.server.server_address[1]}'
                                                  '/token",service="test",scope="repository:prepared/records:pull"')
             self.end_headers()
             return
+        time.sleep(self.server.delay.get(self.path, 0))
+        if self.path in self.server.raw:
+            self.close_connection = True
+            return self.wfile.write(self.server.raw[self.path])
         content_type, body = self.server.paths.get(self.path, (None, None))
         if body is None:
             return self.answer(404, "text/plain", b"not found")
@@ -269,17 +339,57 @@ def test_an_ineligible_or_missing_record_leaves_local_preparation(project, regis
     elif case == "layer-not-object":
         registry.paths[manifest_path] = (prepared.MANIFEST_TYPES[0], json.dumps({"layers": ["a layer"]}).encode())
     elif case == "corrupt-gzip":
-        blob = gzip.compress(b"x" * 100)[:-12]
-        digest = "sha256:" + hashlib.sha256(blob).hexdigest()
-        registry.paths[manifest_path] = (prepared.MANIFEST_TYPES[0], json.dumps(
-            {"layers": [{"mediaType": prepared.GZIP_LAYERS[0], "digest": digest, "size": len(blob)}]}).encode())
-        registry.paths[f"/v2/prepared/records/blobs/{digest}"] = ("application/octet-stream", blob)
+        registry.hold_blob(inputs, gzip.compress(b"x" * 100)[:-12])
     elif case != "no-record":
         registry.hold(inputs, records[case])
     with contextlib.redirect_stdout(io.StringIO()) as said:
         assert not prepared.resolve(inputs, "local:tag", registry.store, tmp_path)
     assert docker == []
     assert "preparing it here" in said.getvalue()
+
+
+@pytest.mark.parametrize("fault", ["truncated-chunked-answer", "malformed-status-line", "nested-token-answer",
+                                   "no-answer-in-time"])
+def test_a_broken_answer_of_the_store_leaves_local_preparation(project, registry, docker, tmp_path, monkeypatch,
+                                                               fault):
+    inputs = identity(project)
+    registry.hold(inputs, record_of(inputs, registry.store))
+    manifest_path = f"/v2/prepared/records/manifests/{prepared.key(inputs)[7:]}"
+    if fault == "truncated-chunked-answer":
+        registry.raw[manifest_path] = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                       b"Transfer-Encoding: chunked\r\n\r\n40\r\n{\"layers\": ")
+    elif fault == "malformed-status-line":
+        registry.raw[manifest_path] = b"HTTP/1.1 2x0 OK\r\n\r\n"
+    elif fault == "nested-token-answer":
+        # The manifest's read gets a good token, and the layer's read a token answer too deep for json to decode.
+        registry.tokens = [b'{"token": "anonymous"}', b"[" * 100_000]
+    else:
+        monkeypatch.setattr(prepared, "TIMEOUT", 0.2)
+        registry.delay[manifest_path] = 1
+    with contextlib.redirect_stdout(io.StringIO()) as said:
+        assert not prepared.resolve(inputs, "local:tag", registry.store, tmp_path)
+    assert docker == []
+    assert "is not used" in said.getvalue()
+
+
+def test_a_record_layer_is_unpacked_no_further_than_its_limit(project, registry, tmp_path):
+    inputs = identity(project)
+    member = tarfile.TarInfo(prepared.RECORD)
+    member.size = 64 * prepared.SMALL
+    packer = zlib.compressobj(wbits=31)
+    chunks = [packer.compress(member.tobuf())]
+    chunks += [packer.compress(bytes(prepared.SMALL)) for _ in range(64)]
+    blob = b"".join(chunks) + packer.flush()
+    assert len(blob) < prepared.SMALL
+    registry.hold_blob(inputs, blob)
+    tracemalloc.start()
+    try:
+        with pytest.raises(prepared.Rejected, match="unpacks to more than"):
+            prepared.read_record(registry.store, inputs)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 8 * prepared.SMALL
 
 
 def test_github_s_verifier_refuses_a_forged_bundle(project, registry, tmp_path):
