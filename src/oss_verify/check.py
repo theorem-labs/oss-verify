@@ -44,12 +44,16 @@ It runs these steps:
        repository and this one build (infra/github-read-token, or OSS_VERIFY_GIT_TOKEN_COMMAND). Every other
        library is read with no credential at all, as it always has been.
     3. Resolve repo#ref to a full commit id (git ls-remote), unless the ref is one. With --lock, the lock's commit.
-    4. Build the builder image from infra/base-builder, FROM a toolchain image: the lock's, with --lock; else the newest
-       for the project's language in infra/toolchains.tsv (docs/build-contract.md, "Toolchains").
-    5. Build the project's Dockerfile on it with --build-arg COMMIT=<commit> (and REPO, BASE_BUILDER). The network
-       is available. The build context is projects/<name>/, or your repository at that commit if dockerfile: is set.
-       A private library's token goes with it as the BuildKit secret oss-verify-git-token, which its Dockerfile
-       mounts on the fetch step; it is in no build argument, no layer and no log.
+    4. Prepare the builder image (infra/base-builder, FROM a toolchain image: the lock's, with --lock; else the newest
+       for the project's language in infra/toolchains.tsv, docs/build-contract.md, "Toolchains"). With
+       OSS_VERIFY_PREPARED_STORE set, pull the store's image for the same inputs instead, by digest, once GitHub's
+       verifier and the record's inputs accept it (docs/build-contract.md, "Prepared images"); else build it here.
+    5. Prepare the project image the same way: from the store when it holds a verified preparation of the same inputs,
+       else build the project's Dockerfile on the builder with --build-arg COMMIT=<commit> (and REPO, BASE_BUILDER).
+       The network is available. The build context is projects/<name>/, or your repository at that commit if
+       dockerfile: is set. A private library is never taken from the store: its token goes with the build as the
+       BuildKit secret oss-verify-git-token, which its Dockerfile mounts on the fetch step; it is in no build argument,
+       no layer and no log.
     6. Run `compile` once per build, each in a fresh container with no network (docker run --network=none). With
        --checks, the first build also records each fuzz target's link (infra/base-builder/link-fuzz-target). With
        --layout-out, each build records them, with the functions each link wraps (OV_LAYOUT=1). With --base-layout,

@@ -172,9 +172,9 @@ jobs:
     needs: route
     if: needs.route.outputs.build == 'true'
     runs-on: ubuntu-24.04
-    # oss-verify check has no time limit of its own: this one is the runner's, the most it allows, for two builds and
-    # --checks (at most 30 minutes of runs for the checks of the binaries, 2 x 20 minutes of seed runs on the unchanged
-    # code, and the 45-minute budget of the breakages).
+    # oss-verify check has no time limit of its own: this one is the runner's, the most it allows, for one image
+    # preparation, two compilations from it and --checks (at most 30 minutes of runs for the checks of the binaries,
+    # 2 x 20 minutes of seed runs on the unchanged code, and the 45-minute budget of the breakages).
     timeout-minutes: 360
     permissions:
       contents: read
