@@ -22,10 +22,10 @@ The workflow gives you these values. If one is missing, get it with the command.
 | `DIR` | `projects/<name>/` as the pull request has it | `git fetch origin "pull/$PR/head" && git archive FETCH_HEAD "projects/$NAME" \| tar -x -C "$WORK"`, then `DIR=$WORK/projects/$NAME` |
 | `pr.json`, `pr.diff` | the pull request and its diff | `gh pr view "$PR" --json number,title,author,isDraft,createdAt,body,headRefOid,files,commits,comments,reviews,statusCheckRollup > pr.json` and `gh pr diff "$PR" > pr.diff` |
 | the triage comment | the comment that starts with `<!-- oss-verify-triage -->` | `jq -r '.comments[].body \| select(startswith("<!-- oss-verify-triage -->"))' pr.json` |
-| the build output | the log of `uv run oss-verify check --no-shell --twice`, its step summary, `manifest.yaml`, and `out/<target>/<target>.<build>` if the workflow keeps it | the log: `gh run view <run> --log`, from the `build` row of `statusCheckRollup` (the `project-builds` row collects the build, the record and the results) |
+| the build output | the log of `uv run oss-verify check --no-shell --twice` (two fresh compilations from one prepared project image), its step summary, `manifest.yaml`, and `out/<target>/<target>.<build>` if the workflow keeps it | the log: `gh run view <run> --log`, from the `build` row of `statusCheckRollup` (the `project-builds` row collects the build, the record and the results) |
 
 Where the build output gives each binary's file size, `.text` size, linkage and sha256:
-- the log: one line per binary, `out/<target>/<file>  N bytes  M .text  static  sha256 ...`; the commit in its `<ref> is <commit>` line, and the second build's result in its last line;
+- the log: one line per binary, `out/<target>/<file>  N bytes  M .text  static  sha256 ...`; the commit in its `<ref> is <commit>` line, and the second fresh compilation's result in its last line. This compares neither image preparation, its downloads nor Dockerfile reproducibility;
 - the Build check's step summary: a table of target, build, file bytes, `.text` bytes and static;
 - `manifest.yaml`: `targets.<target>.builds.<build>.bytes`, `layout.<target>.<build>.text_bytes` and `.static`, and `repo`, `ref`, `commit` (the commit the build fetched) and `rebuild.result`.
 

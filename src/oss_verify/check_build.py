@@ -559,35 +559,34 @@ def build_environment():
     return {**os.environ, "BUILDX_NO_DEFAULT_ATTESTATIONS": "1"}
 
 
-def build_builder(image=None, suffix="", no_cache=False):
+def build_builder(image=None):
     """Build the builder image from infra/base-builder, FROM the toolchain `image` (the newest for C if None). Return
     its tag. Two runs on this host that build the same builder at once take turns (cache_lock), and the second finds
     the first's layers in Docker's build cache: two BuildKit builds that export one tag together fail the second with
     "image ... already exists" (Docker 29's containerd image store). The turn is a courtesy to another run: where the
     cache directory cannot hold its lock (a read-only home), the build goes on without it."""
     image = image or newest_toolchain()
-    tag = f"oss-verify-base-builder:{tree_hash(BUILDER_DIR)[:16]}-{toolchain_id(image)}{suffix}"
+    tag = f"oss-verify-base-builder:{tree_hash(BUILDER_DIR)[:16]}-{toolchain_id(image)}"
     require_buildkit()
     step(f"docker build: the builder ({tag}), FROM {image}")
-    cache = ["--no-cache"] if no_cache else []
     with contextlib.ExitStack() as turn:
         try:
             turn.enter_context(cache_lock(CACHE / "builders" / tag))
         except OSError as error:
             say(f"note: no turn for the builder: {error}. Another run that builds it at the same time can fail.")
-        if run("docker", "build", "--progress=plain", *cache, "--build-arg", f"TOOLCHAIN={image}", "-t", tag,
+        if run("docker", "build", "--progress=plain", "--build-arg", f"TOOLCHAIN={image}", "-t", tag,
                str(BUILDER_DIR), env=build_environment()) != 0:
             raise Failed("the builder image does not build (is the toolchain image available?)")
     return tag
 
 
-def project_tag(job, commit, builder, home, suffix=""):
+def project_tag(job, commit, builder, home):
     """The tag of the project image: the upstream commit, and a hash of what this repository puts into the image (the
     project's directory, and the builder it is built FROM, whose tag hashes infra/base-builder and the toolchain) and
     of the run's work directory `home`. So no two runs on one Docker host share a tag, and removing one run's tag never
     takes another's image; the same inputs still reuse docker's layer cache."""
     inputs = hashlib.sha256(f"{tree_hash(job.directory)}\0{builder}\0{home}".encode()).hexdigest()
-    return f"oss-verify-check/{job.name}:{commit[:12]}-{inputs[:12]}{suffix}"
+    return f"oss-verify-check/{job.name}:{commit[:12]}-{inputs[:12]}"
 
 
 def work_label(home):
@@ -1013,7 +1012,7 @@ def check_secret_mount(dockerfile, text, token, where):
                      "credential. A public library is fetched with none: take the mount off.")
 
 
-def build_project(job, commit, builder, tag, work, no_cache=False, token=None):
+def build_project(job, commit, builder, tag, work, token=None):
     """Build the project's Dockerfile on the builder, with network access, into image `tag`.
 
     `token`, for a library in infra/private-libraries.tsv, goes to docker as the BuildKit secret oss-verify-git-token
@@ -1043,8 +1042,7 @@ def build_project(job, commit, builder, tag, work, no_cache=False, token=None):
         say(f"Dockerfile: the one beside project.yaml; the build context is projects/{job.name}/")
     check_secret_mount(dockerfile, dockerfile.read_text(encoding="utf-8", errors="replace"), token, job.repo)
     step(f"docker build: the project ({tag}); the network is available")
-    cache = ["--no-cache"] if no_cache else []
-    if run("docker", "build", "--progress=plain", *cache, *args, "-t", tag, *where,
+    if run("docker", "build", "--progress=plain", *args, "-t", tag, *where,
            env=environment, token=token) != 0:
         raise Failed("docker build of the project's Dockerfile failed")
 

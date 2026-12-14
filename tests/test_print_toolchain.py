@@ -47,11 +47,11 @@ def built_from(directory, monkeypatch):
     """The toolchain `oss-verify check --no-shell <directory>` builds FROM, or None if it stops before building."""
     chosen = []
 
-    def build_all(job, commit, work, toolchain, *args, **kwargs):
+    def prepare(job, commit, work, toolchain, *args, **kwargs):
         chosen.append(toolchain)
         raise Stop
 
-    monkeypatch.setattr(check_tool, "build_all", build_all)
+    monkeypatch.setattr(check_tool, "prepare", prepare)
     monkeypatch.setattr(check_build, "resolve", lambda repo, ref, token=None: "a" * 40)
     monkeypatch.setattr(sys, "argv", ["oss-verify", "--no-shell", "--dir", str(directory.parent / "work"),
                                       str(directory)])

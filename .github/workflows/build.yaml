@@ -3,9 +3,10 @@
 # exit codes, accepts OSS Verify's file names, measures the fuzz targets' checks, adds the review and its comment,
 # and then moves them to .github/workflows/review.yml and this file to the trigger pull_request.
 name: "Build"
-# Builds the project an enrollment pull request adds or changes with oss-verify check --twice: everything is built a
-# second time from scratch, and the two builds must have the same bytes, as they must before we pin a binary. The output
-# is in the run's log; the step summary also has one row for each binary: its target, build, file size, .text size and
+# Builds the project an enrollment pull request adds or changes with oss-verify check --twice: two fresh compilations
+# from one prepared project image must produce identical published binaries before we pin them. This compares neither
+# image preparation, its downloads nor Dockerfile reproducibility. The output is in the run's log; the step summary
+# also has one row for each binary: its target, build, file size, .text size and
 # whether it is statically linked. With --checks, oss-verify check also measures what the fuzz targets' checks catch on
 # their seed inputs (docs/build-contract.md, "The checks of a fuzz target"), and does four checks on each binary: its
 # instructions, its system calls against the process model of the published proofs, its quiet twin, and the code it
@@ -310,10 +311,10 @@ jobs:
           echo "::$resume::"
 
           case $code in
-            0) result="builds, and a second build from scratch has the same bytes" ;;
+            0) result="builds, and two fresh compilations from one prepared project image produced identical published binaries" ;;
             1) result="does not build (the log says which step failed)" ;;
             2) result="breaks the enrollment rules (the log lists them)" ;;
-            3) result="builds, but a second build from scratch has different bytes (the log says which)" ;;
+            3) result="builds, but two fresh compilations from one prepared project image produced different published binaries (the log says which)" ;;
             *) result="could not be checked: oss-verify check exited $code" ;;
           esac
           echo "\`projects/$NAME/\` at \`${SHA:0:7}\` $result." >> "$GITHUB_STEP_SUMMARY"

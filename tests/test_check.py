@@ -112,14 +112,16 @@ class Project:
         (self.project / "build.sh").write_text("#!/bin/bash\n")
         self.work = tmp_path / "work"
 
-    def main(self, options, build_all):
-        """Run oss-verify check with these options and build_all in place of the builds: (exit code, output, errors)."""
+    def main(self, options, compile_all):
+        """Run oss-verify check with these options, one prepared project image and compile_all in place of the
+        compilations: (exit code, output, errors)."""
         argv = ["oss-verify", "--no-shell", "--toolchain", TOOLCHAIN, "--dir", str(self.work), *options,
                 str(self.project)]
         with contextlib.ExitStack() as stack:
             patch = stack.enter_context(pytest.MonkeyPatch.context())
             patch.setattr(sys, "argv", argv)
-            patch.setattr(check_tool, "build_all", build_all)
+            patch.setattr(check_tool, "prepare", lambda *args, **kwargs: ("builder", "project"))
+            patch.setattr(check_tool, "compile_all", compile_all)
             patch.setattr(check_build, "resolve", lambda repo, ref, token=None: COMMIT)
             patch.setattr(check_build, "image_id", lambda tag: f"sha256:{tag}")
             patch.setattr(check_build, "sources", lambda tag, *, labels: {})
@@ -137,16 +139,16 @@ class TestTwice(Project):
     def check(self, second):
         calls = []
 
-        def build_all(*args, **kwargs):
+        def compile_all(*args, **kwargs):
             calls.append(yaml.safe_load((self.work / "manifest.yaml").read_text()) if calls else None)
             if len(calls) == 1:
                 binaries(self.work / "out", FIRST)
-                return "builder", "project", ["demo_fuzzer"], FIRST
+                return ["demo_fuzzer"], FIRST
             binaries(self.work / "twice" / "out", second)
-            return "builder-twice", "project-twice", ["demo_fuzzer"], second
+            return ["demo_fuzzer"], second
 
-        code, _, _ = self.main(["--twice"], build_all)
-        # While the second build ran, the manifest had no rebuild block yet.
+        code, _, _ = self.main(["--twice"], compile_all)
+        # While the second round ran, the manifest had no rebuild block yet.
         assert len(calls) == 2
         assert "rebuild" not in calls[1]
         data = yaml.safe_load((self.work / "manifest.yaml").read_text())
@@ -159,8 +161,7 @@ class TestTwice(Project):
         rebuild = data["rebuild"]
         assert rebuild["result"] == "identical"
         assert rebuild["kind"] == "same-host"
-        assert rebuild["builder"] == {"toolchain": TOOLCHAIN, "image": "sha256:builder-twice",
-                                      "project_image": "sha256:project-twice"}
+        assert rebuild["builder"] == data["builder"]
         assert rebuild["builds"] == BUILDS
         assert rebuild["targets"] == data["targets"]
         assert re.search(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$", rebuild["at"])
@@ -193,11 +194,11 @@ class TestBinaries(Project):
     def check(self, segments, published=None):
         summary = self.work.parent / "summary.md"
 
-        def build_all(*args, **kwargs):
+        def compile_all(*args, **kwargs):
             binaries(self.work / "out", FIRST, segments, published)
-            return "builder", "project", ["demo_fuzzer"], FIRST
+            return ["demo_fuzzer"], FIRST
 
-        code, output, errors = self.main(["--summary", str(summary)], build_all)
+        code, output, errors = self.main(["--summary", str(summary)], compile_all)
         rows = [line.split("|")[1:-1] for line in summary.read_text().splitlines()[2:]]
         data = yaml.safe_load((self.work / "manifest.yaml").read_text())
         return code, output, errors, [[cell.strip() for cell in row] for row in rows], data
@@ -255,13 +256,13 @@ class TestLayoutOptions(Project):
         self.base.mkdir()
 
     def check(self, options, damage=None):
-        """Run oss-verify check with `options`, each build_all leaving raw/<build>/ for each build of the run as compile
-        does with link records (test_layout.out_tree; the second one's with a placement.tsv), with `damage` done to
-        the first one's plain record: (exit code, output, record, layout and base_layout of each build_all, with
-        build_all's default for one it is not given, and the layout tree's files when the second build ran)."""
+        """Run oss-verify check with `options`, each compile_all leaving raw/<build>/ for each build of the run as
+        compile does with link records (test_layout.out_tree; the second one's with a placement.tsv), with `damage`
+        done to the first one's plain record: (exit code, output, record, layout and base_layout of each compile_all,
+        with compile_all's default for one it is not given, and the layout tree's files when the second round ran)."""
         calls, seen = [], []
 
-        def build_all(job, commit, work, *args, **kwargs):
+        def compile_all(job, tag, work, *args, **kwargs):
             calls.append(kwargs)
             if len(calls) > 1:
                 seen.append(tree_files(self.tree) if self.tree.exists() else None)
@@ -274,9 +275,9 @@ class TestLayoutOptions(Project):
             built = {target: {build: entry for build, entry in by_build.items() if build in job.builds}
                      for target, by_build in FIRST.items()}
             binaries(work / "out", built)
-            return "builder", "project", ["demo_fuzzer"], built
+            return ["demo_fuzzer"], built
 
-        code, output, _ = self.main(options, build_all)
+        code, output, _ = self.main(options, compile_all)
         defaults = {"record": False, "layout": False, "base_layout": None}
         return code, output, [{name: kwargs.get(name, default) for name, default in defaults.items()}
                               for kwargs in calls], seen
@@ -349,7 +350,7 @@ class TestLayoutOptions(Project):
         built = []
         with pytest.MonkeyPatch.context() as patch, contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()) as errors, pytest.raises(SystemExit) as stop:
-            patch.setattr(check_tool, "build_all", lambda *args, **kwargs: built.append(args))
+            patch.setattr(check_tool, "prepare", lambda *args, **kwargs: built.append(args))
             check_tool.main(["--no-shell", "--toolchain", TOOLCHAIN, "--dir", str(self.work), *options,
                              str(self.project)])
         assert stop.value.code == 2
@@ -596,7 +597,7 @@ class TestBuilderTurns:
 
     def test_a_cache_that_cannot_hold_the_lock_still_builds(self):
         """The lock is a courtesy to a second run: a run whose cache directory cannot be written (a read-only home,
-        with --dir elsewhere) still builds the builder, with --no-cache too."""
+        with --dir elsewhere) still builds the builder."""
         calls = []
 
         def run(*argv, quiet=False, env=None):
@@ -611,10 +612,9 @@ class TestBuilderTurns:
             blocked = self.scratch / "a-file"
             blocked.write_text("")
             patch.setattr(check_build, "CACHE", blocked)
-            check_build.build_builder(TOOLCHAIN, no_cache=True)
+            check_build.build_builder(TOOLCHAIN)
         builds = [argv for argv in calls if "--help" not in argv]
         assert len(builds) == 1, calls
-        assert "--no-cache" in builds[0]
 
 
 class TestProjectTag:
@@ -629,14 +629,14 @@ class TestProjectTag:
     def set_up(self, tmp_path):
         self.scratch, self.count = tmp_path, itertools.count()  # a new directory for each call of tag()
 
-    def tag(self, files, builder=BUILDER, suffix="", home=HOME):
+    def tag(self, files, builder=BUILDER, home=HOME):
         directory = self.scratch / f"call{next(self.count)}" / "demo"
         directory.mkdir(parents=True)
         for name, text in files.items():
             (directory / name).write_text(text)
         job = check_build.Job(name="demo", directory=directory, repo="https://example.org/demo", ref="",
                               dockerfile="", builds=BUILDS, fuzz_targets=None, ubsan_checks=None, language="c")
-        return check_build.project_tag(job, self.COMMIT, builder, home, suffix)
+        return check_build.project_tag(job, self.COMMIT, builder, home)
 
     def test_identical_trees_give_the_same_tag(self):
         files = {"project.yaml": "repo: x\n", "Dockerfile": "FROM a\n"}
@@ -657,7 +657,7 @@ class TestProjectTag:
         files = {"project.yaml": "repo: x\n"}
         assert self.tag(files) != self.tag(files, home=pathlib.Path("/work/other"))
 
-    def test_build_all_records_the_tag_before_the_build(self):
+    def test_prepare_records_the_tag_before_the_build(self):
         home = self.scratch / "home"
         home.mkdir()
         project = self.scratch / "project"
@@ -665,7 +665,7 @@ class TestProjectTag:
         record = home / check_build.IMAGES
         seen = []
 
-        def build_project(job, commit, builder, tag, work, no_cache=False, token=None):
+        def build_project(job, commit, builder, tag, work, token=None):
             seen.append(check_build.recorded_images(record))
             raise check_build.Failed("stop here")
 
@@ -676,8 +676,8 @@ class TestProjectTag:
             patch.setattr(check_build, "build_builder", lambda *args: self.BUILDER)
             patch.setattr(check_build, "build_project", build_project)
             with pytest.raises(check_build.Failed):
-                check_tool.build_all(job, self.COMMIT, home / "twice", TOOLCHAIN, home, "-twice")
-        assert seen == [[check_build.project_tag(job, self.COMMIT, self.BUILDER, home, "-twice")]]
+                check_tool.prepare(job, self.COMMIT, home, TOOLCHAIN, home)
+        assert seen == [[check_build.project_tag(job, self.COMMIT, self.BUILDER, home)]]
 
     def test_every_container_carries_the_work_label(self):
         label = check_build.work_label(self.HOME)
@@ -701,9 +701,6 @@ class TestProjectTag:
         assert len(docker_runs) == 3
         for argv in docker_runs:
             assert f"{label[0]} {label[1]}" in " ".join(argv)
-
-    def test_the_suffix_stays_last(self):
-        assert self.tag({"project.yaml": "repo: x\n"}, suffix="-twice").endswith("-twice")
 
 
 class TestTreeHash:

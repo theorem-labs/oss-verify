@@ -598,7 +598,7 @@ The checks hold each binary against LPS as the published proofs use it: the proo
 
 The one exception that check 4 makes in the AddressSanitizer builds, rustc's allocator shim, is read from the object rather than taken on its name. An object is that shim when it defines at least one global function, when every function it defines, of any binding, is one of `__rust_alloc`, `__rust_dealloc`, `__rust_realloc`, `__rust_alloc_zeroed`, `__rust_alloc_error_handler`, `__rust_no_alloc_shim_is_unstable`, `__rust_no_alloc_shim_is_unstable_v2` and `__rust_alloc_error_handler_should_panic_v2`, each with this name or with its v0 spelling in rustc's `__rustc` crate (`_RNvC`, an optional `s<disambiguator>_`, `7___rustc`, then `<length>_<name>`, where `<length>` is the length of the name, as in `_RNvC7___rustc12___rust_alloc`), and when its code holds no instruction that reads or writes memory: no load, store, floating-point load or store, or atomic, in 32 bits or compressed, and no bytes that the check cannot read as instructions. That last condition is the reason for the exemption, so the check makes it rather than assuming it: an object that carries these names and makes an access is a finding like any other, and so is one that hides a function of another name by making it local. At most one such member is exempt; a second is a finding. The exempt member is the project's own code that no sanitizer instruments, so the `uninstrumented` list names it, with `kind` `rust-allocator-shim` and the SHA-256 of its bytes, and the verdict's detail counts it out of the objects it calls instrumented.
 
-The records and the quiet twins change no byte of a binary. With `--twice`, the second build makes neither, unless `--layout-out` is given ([below](#a-development-build-that-keeps-addresses)), and its binaries must be the same as the first build's. A record that cannot be written leaves the link as it is, with a warning, and that fuzz target's checks say that it has no record. A compile record that cannot be written is not there, and the check counts the traps of that object.
+The records and the quiet twins change no byte of a binary. With `--twice`, the second compilation makes neither, unless `--layout-out` is given ([below](#a-development-build-that-keeps-addresses)), and its binaries must be the same as the first compilation's. A record that cannot be written leaves the link as it is, with a warning, and that fuzz target's checks say that it has no record. A compile record that cannot be written is not there, and the check counts the traps of that object.
 
 With `OV_LAYOUT=1` (`oss-verify check --layout-out` and `--base-layout` set it), the record of a link also holds `wraps`, the functions that the link wraps (`--wrap=<f>`), and the record of an append link holds `placement.tsv`, where the append mode put each `.text` input section. `layout.py collect` reads the records into a layout tree ([below](#the-layout-tree)).
 
@@ -688,7 +688,7 @@ The exit status tells the result ([above](#exit-statuses)).
 * `builds` and `fuzz_targets`: what we built, with "each fuzz target" written as a list;
 * `targets.<target>.builds.<build>`: the `file`, `bytes` and `sha256` of each binary, in the format of the `builds:` section of an oss-fuzz-theorems `harness.yaml`;
 * `layout.<target>.<build>`: the `text_bytes` of each binary (the size of its `.text` section), and `static`, true for a binary with no `PT_INTERP` or `PT_DYNAMIC` program header; a value that `oss-verify check` cannot read is `null`;
-* `rebuild`, only with `--twice`: the second build ([below](#reproducibility));
+* `rebuild`, only with `--twice`: the second compilation from the same prepared project image ([below](#reproducibility));
 * only with `--checks`: `targets.<target>.builds.<build>.uninstrumented`, the files of the toolchain image, and each file of a C library that the build declares ([above](#the-settings-of-one-fuzz-target)), whose code is in the binary (an archive is listed when the linker's map puts at least one input section of its members in a loaded section, so one whose code `--gc-sections` removed is not; a link with no map has no list), in the format of the `uninstrumented` list of a `harness.yaml` build (`name`, `kind`, and `sha256` for a file or `source` for an assembly or Fortran member; `kind` is `libc`, `compiler-rt`, `sanitizer-runtime`, `cxx-runtime`, `fortran-runtime`, `image-library`, `rust-allocator-shim`, `assembly` or `fortran`), and `binary_checks`: LPS as the release names it (`model`: release, repository and commit), the version of qemu (`qemu`), the inputs that each fuzz target ran on, and for each target and build the results of the four checks ([above](#the-checks-of-the-binaries)): `elf`, `system_calls` (with the calls LPS does not cover, the exit status on each input, and the abort stance), `quiet_loud` and `instrumented`. Each has a `result` (`pass`, `fail`, `error`, `stale`, `not-run` or `plain`) and a `detail` that a person reads.
 
 We will write the lock in the proofs repository from the manifest. The lock is the only place that records the commit. `uv run oss-verify check --lock <file>` builds the commit that a lock names, and compares each binary with the lock ([below](#check-a-binary-against-a-lock)). The lock can be a manifest or an oss-fuzz-theorems `harness.yaml`.
@@ -701,15 +701,17 @@ If you run `oss-verify check` before you commit the project directory, the manif
 
 A statement is about the exact bytes of a binary, which the lock pins by their SHA-256. You can rebuild a binary and compare it with the lock only if each build gives the same bytes.
 
-`uv run oss-verify check --twice` builds everything a second time from the start, with `docker build --no-cache`, a new fetch and a new compile of each build. It fails if a byte is different. The Build check of a pull request runs `uv run oss-verify check --twice` too.
+`uv run oss-verify check --twice` prepares one project image, then compiles each selected build twice in fresh network-disabled containers from that image. Each compilation has separate writable state and empty output. It fails if a published binary is missing, additional or different. The Build check of a pull request runs `uv run oss-verify check --twice` too.
+
+This comparison covers published compilation outputs, not image preparation, its downloads or Dockerfile reproducibility. The second round performs no source fetch, checkout, Dockerfile execution or image preparation.
 
 After the comparison, `uv run oss-verify check --twice` adds the `rebuild` block to the manifest. It also adds the block when the builds differ. The block contains these items:
 
-* `kind: same-host`, the `host` and the time (`at`, in UTC) of the second build;
-* `builder`, `builds` and `targets` of the second build, in the same format as at the top level of the manifest;
-* `result`: `identical` if each binary has the bytes of the first build, or `differs`.
+* `kind: same-host`, the `host` and the time (`at`, in UTC) of the second compilation;
+* `builder`, `builds` and `targets` of the second compilation, in the same format as at the top level of the manifest. The builder and project image are the first round's;
+* `result`: `identical` if each published binary has the bytes of the first compilation, or `differs`.
 
-We pin only binaries that two clean builds reproduce. Thus we pin a binary only from a manifest whose `rebuild` block says `result: identical`. The second build uses the same toolchain. Its local image ids can differ from those of the first build, because Docker records the time of each build.
+We pin only binaries that two fresh compilations from one prepared project image produce identically. Thus we pin a binary only from a manifest whose `rebuild` block says `result: identical`. This establishes no reproducibility claim for construction of that image.
 
 We found that these items decide the bytes:
 
@@ -759,7 +761,7 @@ Build the merge base and keep its layout tree, then build the change against tha
     python3 infra/base-builder/layout.py check base-layout new-layout
 
 * `--layout-out DIR` turns on the records of each link, also without `--checks`, and sets `OV_LAYOUT=1`. After the build, it writes the layout tree of the build to `DIR` (`layout.py collect`). `DIR` must be new or an empty directory, because `layout.py check` compares each entry that two trees hold.
-* `--base-layout DIR` gives each `compile` container the layout tree `DIR`, read-only, as `OV_BASE_LAYOUT`. It needs `--layout-out`, which then gets the layout tree of the append build. With `--twice`, the second build is an append build too, so `--twice` also shows that two append builds of the same inputs make the same bytes.
+* `--base-layout DIR` gives each `compile` container the layout tree `DIR`, read-only, as `OV_BASE_LAYOUT`. It needs `--layout-out`, which then gets the layout tree of the append build. With `--twice`, the second compilation is an append build too, so `--twice` also shows that two fresh append compilations from one prepared project image make the same bytes.
 
 A base layout must come from a build with `OV_LAYOUT=1`. A record of `--checks` alone has no `wraps`, and `layout.py collect` refuses it.
 

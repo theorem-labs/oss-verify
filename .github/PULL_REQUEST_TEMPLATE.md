@@ -6,7 +6,7 @@ Before I opened this pull request, I made sure of each point:
 - [ ] I am a core maintainer of this project.
 - [ ] I accept the [OSS Verify terms](https://theorem.dev/oss-verify/terms/).
 - [ ] This pull request changes only `projects/<name>/`, for one project, and `oss-verify validate` finds no problem in it.
-- [ ] `uv run oss-verify check --no-shell --twice <name>` builds each fuzz target that I want verified, and the second build has the same bytes.
+- [ ] `uv run oss-verify check --no-shell --twice <name>` compiles each fuzz target that I want verified twice in fresh containers from one prepared project image, with identical published binaries.
 - [ ] Each property that a fuzz target checks stops the fuzz target when it is false (in C and C++, `abort()`, not `assert()`), an input in its seed corpus runs it, and its comment records a one-line change (`mutant:`) that makes it fail on an input in its seed corpus (`input:`), or it has a patch in the `mutants` directory (step 3 of `.claude/skills/add-project/SKILL.md`).
 - [ ] A `Dockerfile` and a `build.sh` are next to `project.yaml`. Or they are in one directory of the project's repository, and `dockerfile:` gives the path of the `Dockerfile`.
 - [ ] `patch_style.md` (optional) tells which findings, reports and patches I want, and how they must look. It is next to `project.yaml`, or in the project's repository at the path that `patch_style:` gives.

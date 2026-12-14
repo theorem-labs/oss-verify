@@ -75,7 +75,7 @@ Start from `templates/project.yaml`. Fill in `repo` with `#<tag or branch>`, `pr
 `oss-verify check` builds the `Dockerfile` with network access: read the `Dockerfile` first.
 
 1. Run `uv run oss-verify validate projects/<name>`, and correct each problem.
-2. Run `uv run oss-verify check --no-shell --twice <name>`, and correct each problem. The fuzz targets it finds in each build are those in `fuzz_targets`, and it reports that the second build has the same bytes.
+2. Run `uv run oss-verify check --no-shell --twice <name>`, and correct each problem. The fuzz targets it finds in each build are those in `fuzz_targets`. It compiles each selected build twice in fresh containers from one prepared project image and reports identical published binaries. It does not compare image preparation, its downloads or Dockerfile reproducibility.
 3. Each property has a coverage witness (3.3) and a breakage (3.4). For a C or C++ project, `uv run oss-verify check --no-shell --checks report.md <name>` (with `qemu-riscv64-static` on `PATH`) lists each check that misses one, as the pull request's Build check does.
 
 ## 7. Prepare the pull request

@@ -70,16 +70,17 @@ def lock_check(tmp_path):
         output = io.StringIO()
         outputs = {**fresh, **({"other": {"plain": entry(produced)}} if include_other else {})}
 
-        def build_all(*args, **kwargs):
+        def compile_all(*args, **kwargs):
             for target, builds in outputs.items():
                 for pin in builds.values():
                     path = tmp_path / "work" / "out" / target / pin["file"]
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(elf(symtab=False, sections=[(".text", 1)], segments=[PT_LOAD]))
-            return "builder", "project", list(outputs), outputs
+            return list(outputs), outputs
 
         with mock.patch.object(sys, "argv", argv), \
-                mock.patch.object(CHECK, "build_all", side_effect=build_all) as build, \
+                mock.patch.object(CHECK, "prepare", return_value=("builder", "project")) as build, \
+                mock.patch.object(CHECK, "compile_all", side_effect=compile_all), \
                 mock.patch.object(check_build, "image_id", return_value="sha256:image"), \
                 mock.patch.object(check_build, "sources", return_value={}), \
                 mock.patch.object(check_build, "oss_verify_state", return_value=None), \

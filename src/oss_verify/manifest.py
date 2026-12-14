@@ -12,7 +12,7 @@ are what is collected, published and pinned.
 The manifest's targets.<target>.builds section has the shape of the builds: section of an oss-fuzz-theorems
 harness.yaml (file, bytes, sha256 for each build), so that the lock in the proofs repository can take it as it is.
 Its layout section gives each binary's .text size and whether it is statically linked, apart from that harness shape.
-With --twice, its rebuild block records the second build in the same shape, and whether the two are identical.
+With --twice, its rebuild block records the second fresh compilation from the same image and whether the bytes match.
 """
 import hashlib
 import os
@@ -357,9 +357,9 @@ def manifest(*, project, repo, ref, commit, oss_verify, builder, sources, builds
 
 
 def rebuild(first, second, targets, *, host, at, builder, builds):
-    """The rebuild block that oss-verify check --twice adds to a manifest once it has compared its second build with the
-    first: where and when the second build ran, its builder, each binary that it made (as the top level's targets
-    section), and whether every binary has the first build's bytes. `first` and `second` are collect()'s entries.
+    """The rebuild block that oss-verify check --twice adds after comparing its second fresh compilation with the
+    first: where and when it ran, the shared builder and project image, each published binary (as the top level's
+    targets section), and whether their bytes match. `first` and `second` are collect()'s entries.
 
     Return (block, differences, matched): a difference is a binary that one build made and the other did not, or made
     with other bytes; matched counts the binaries whose bytes are identical."""

@@ -113,17 +113,21 @@ class TestLockedBuild(GitRepository):
             argv += ["--lock", str(path)]
         built = []
 
-        def build_all(job, commit, *args, **kwargs):
+        def prepare(job, commit, *args, **kwargs):
             built.append(commit)
+            return "builder", "project"
+
+        def compile_all(*args, **kwargs):
             path = self.work / "out" / "demo_fuzzer" / PIN["file"]
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(elf(symtab=False, sections=[(".text", 1)], segments=[PT_LOAD]))
-            return "builder", "project", ["demo_fuzzer"], {"demo_fuzzer": {"plain": dict(PIN)}}
+            return ["demo_fuzzer"], {"demo_fuzzer": {"plain": dict(PIN)}}
 
         with contextlib.ExitStack() as stack:
             patch = stack.enter_context(pytest.MonkeyPatch.context())
             patch.setattr(sys, "argv", argv)
-            patch.setattr(check_tool, "build_all", build_all)
+            patch.setattr(check_tool, "prepare", prepare)
+            patch.setattr(check_tool, "compile_all", compile_all)
             patch.setattr(check_build, "image_id", lambda *args, **kwargs: "sha256:test")
             patch.setattr(check_build, "sources", lambda *args, **kwargs: {})
             patch.setattr(check_build, "oss_verify_state", lambda *args, **kwargs: None)
