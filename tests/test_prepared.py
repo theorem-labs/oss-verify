@@ -469,7 +469,7 @@ def test_a_certificate_of_another_repository_trigger_or_runner_is_refused(tmp_pa
         prepared.verify(tmp_path / "r", tmp_path / "b")
 
 
-def test_an_answer_of_the_verifier_that_is_not_utf_8_is_refused(tmp_path, publisher_certificate):
+def test_an_answer_of_the_verifier_that_is_not_utf_8_raises_rejected(tmp_path, publisher_certificate):
     (tmp_path / "answer.json").write_bytes(b"\xff\xfe[]")
     with pytest.raises(prepared.Rejected, match="gave no certificate"):
         prepared.verify(tmp_path / "r", tmp_path / "b")
