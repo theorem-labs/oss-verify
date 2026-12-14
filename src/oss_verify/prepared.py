@@ -319,7 +319,7 @@ def prepare(job, commit, work, toolchain, tag, token=None, store=None):
     builder = check_build.builder_tag(toolchain)
     builder_identity = builder_inputs(toolchain, platform) if store else None
     if not resolve(builder_identity, builder, store, work):
-        check_build.build_builder(toolchain)
+        check_build.build_builder(toolchain, work=work)
     project_identity = project_inputs(job, commit=commit, toolchain=toolchain, builder=key(builder_identity),
                                       platform=platform) if builder_identity else None
     if not resolve(project_identity, tag, store, work):
@@ -415,7 +415,7 @@ def produce(store, registry, out, entries):
             continue
         if check_build.run("docker", "pull", toolchain) != 0:
             raise Failed(f"docker pull {toolchain} failed")
-        builder = check_build.build_builder(toolchain)
+        builder = check_build.build_builder(toolchain, work=work)
         tags = {"builder": builder}
         if project_identity in wanted:
             tags["project"] = f"oss-verify-prepared/{job.name}:{key(project_identity)[7:19]}"

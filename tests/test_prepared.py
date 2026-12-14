@@ -142,18 +142,22 @@ def test_docker_build_gets_the_hashed_context_and_no_bytecode_cache(project, tmp
         return 0
 
     monkeypatch.setattr(check_build, "run", run)
+    work = tmp_path / "work"
     with contextlib.redirect_stdout(io.StringIO()):
         if build == "builder":
             monkeypatch.setattr(check_build, "BUILDER_DIR", context)
             monkeypatch.setattr(check_build, "CACHE", tmp_path / "cache")
             monkeypatch.setattr(check_build, "require_buildkit", lambda: None)
-            check_build.build_builder(TOOLCHAIN)
+            check_build.build_builder(TOOLCHAIN, work=work)
         else:
-            check_build.build_project(project, COMMIT, BUILDER, "local:tag", tmp_path / "work")
+            check_build.build_project(project, COMMIT, BUILDER, "local:tag", work)
     [(sent_hash, sent_listing, argv)] = sent
     assert sent_hash == hashed
     assert sent_listing == without
-    assert pathlib.Path(argv[-1]) != context
+    # The copy is in the run's own directory, which a Docker client with a private /tmp still reads, and is gone
+    # once the build ends.
+    assert pathlib.Path(argv[-1]).parent.parent == work
+    assert not pathlib.Path(argv[-1]).exists()
     if build == "project":
         assert argv[argv.index("-f") + 1] == str(pathlib.Path(argv[-1]) / "Dockerfile")
 
@@ -455,7 +459,7 @@ def test_a_private_project_is_built_here_with_its_token(project, registry, docke
     private = dataclasses.replace(project, repo="https://github.com/theorem-labs/cjson-ossv267")
     monkeypatch.setattr(prepared, "docker_platform", lambda: PLATFORM)
     built = []
-    monkeypatch.setattr(check_build, "build_builder", lambda toolchain: built.append("builder"))
+    monkeypatch.setattr(check_build, "build_builder", lambda toolchain, work: built.append("builder"))
     monkeypatch.setattr(check_build, "build_project",
                         lambda job, commit, builder, tag, work, token=None: built.append(("project", token)))
     with contextlib.redirect_stdout(io.StringIO()):
@@ -469,7 +473,7 @@ def test_with_no_store_nothing_is_read_and_both_images_are_built(project, tmp_pa
     monkeypatch.delenv(prepared.STORE_ENV, raising=False)
     monkeypatch.setattr(prepared, "docker_platform", lambda: pytest.fail("docker was asked with no store"))
     built = []
-    monkeypatch.setattr(check_build, "build_builder", lambda toolchain: built.append("builder"))
+    monkeypatch.setattr(check_build, "build_builder", lambda toolchain, work: built.append("builder"))
     monkeypatch.setattr(check_build, "build_project",
                         lambda job, commit, builder, tag, work, token=None: built.append("project"))
     prepared.prepare(project, COMMIT, tmp_path, TOOLCHAIN, "project:tag")
@@ -482,7 +486,7 @@ def producer(monkeypatch):
     platform and its pull of the toolchain answered."""
     images, exported = {}, {}
 
-    def build_builder(toolchain):
+    def build_builder(toolchain, work):
         tag = check_build.builder_tag(toolchain)
         images[tag] = {"kind": "builder", "toolchain": toolchain}
         return tag

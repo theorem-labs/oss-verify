@@ -508,14 +508,14 @@ class TestBuildkit:
             patch.setattr(check_build, "run", run)
             patch.setattr(check_build, "step", lambda text: None)
             patch.setattr(check_build.shutil, "which", lambda name: f"/usr/bin/{name}")
-            check_build.build_builder(TOOLCHAIN)
+            check_build.build_builder(TOOLCHAIN, work=self.cache)
 
     def test_no_docker_command_stops_with_a_message_not_a_traceback(self, tmp_path):
         with pytest.MonkeyPatch.context() as patch:
             patch.setenv("PATH", str(tmp_path))  # an empty directory
             patch.setattr(check_build, "step", lambda text: None)
             with pytest.raises(check_build.Failed) as failed:
-                check_build.build_builder(TOOLCHAIN)
+                check_build.build_builder(TOOLCHAIN, work=tmp_path)
         assert "no docker command on PATH" in str(failed.value)
 
     def test_a_legacy_builder_stops_before_the_builder_is_built(self):
@@ -578,7 +578,8 @@ class TestBuilderTurns:
             patch.setattr(check_build, "step", lambda text: None)
             patch.setattr(check_build, "cache_lock", asking)
             patch.setattr(check_build.shutil, "which", lambda name: f"/usr/bin/{name}")
-            tags = check_build.in_threads(check_build.build_builder, toolchains, len(toolchains))
+            tags = check_build.in_threads(lambda toolchain: check_build.build_builder(toolchain, work=cache), toolchains,
+                                          len(toolchains))
         for tag in tags:
             if isinstance(tag, BaseException):
                 raise tag
@@ -613,7 +614,7 @@ class TestBuilderTurns:
             blocked = self.scratch / "a-file"
             blocked.write_text("")
             patch.setattr(check_build, "CACHE", blocked)
-            check_build.build_builder(TOOLCHAIN)
+            check_build.build_builder(TOOLCHAIN, work=self.scratch / "work")
         builds = [argv for argv in calls if "--help" not in argv]
         assert len(builds) == 1, calls
 
@@ -675,7 +676,7 @@ class TestProjectTag:
                               language="c")
         with pytest.MonkeyPatch.context() as patch:
             patch.delenv(prepared.STORE_ENV, raising=False)
-            patch.setattr(check_build, "build_builder", lambda *args: self.BUILDER)
+            patch.setattr(check_build, "build_builder", lambda *args, work: self.BUILDER)
             patch.setattr(check_build, "build_project", build_project)
             with pytest.raises(check_build.Failed):
                 check_tool.prepare(job, self.COMMIT, home, TOOLCHAIN, home)

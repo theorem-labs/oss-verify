@@ -287,10 +287,10 @@ class Builder(unittest.TestCase):
         the class's own images can come from the prepared-image store."""
         tag = f"{TAG}-local"
         self.addCleanup(subprocess.run, ["docker", "image", "rm", tag], capture_output=True)
-        images = (check_build.build_builder(), tag)
+        images = (check_build.build_builder(work=self.work), tag)
         check_build.build_project(self.job, "0" * 40, images[0], tag, self.work)
         before = [check_build.image_id(image) for image in images]
-        check_build.build_builder()
+        check_build.build_builder(work=self.work)
         check_build.build_project(self.job, "0" * 40, images[0], tag, self.work)
         self.assertEqual([check_build.image_id(image) for image in images], before)
 

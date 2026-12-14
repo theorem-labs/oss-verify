@@ -477,14 +477,18 @@ def tree_hash(directory):
 
 
 @contextlib.contextmanager
-def sent_context(directory):
+def sent_context(directory, work):
     """A copy of the build context `directory` for docker build, without its BYTECODE_CACHE entries. The copy keeps
     what prepared.context_hash hashes of the rest: each entry's path, kind and permission bits, a file's bytes, a
-    symbolic link as a link, and the ignore files."""
-    with tempfile.TemporaryDirectory(prefix="oss-verify-context-") as scratch:
+    symbolic link as a link, and the ignore files. It is made in the run's directory `work`, whose files the run's
+    docker commands already read, and not in the system's temporary directory: a Docker client with a private /tmp,
+    as Docker's snap package has, cannot read a path there."""
+    work.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="context-", dir=work) as scratch:
         copy = pathlib.Path(scratch) / "context"
-        shutil.copytree(directory, copy, symlinks=True,
-                        ignore=lambda _, names: [name for name in names if name == BYTECODE_CACHE])
+        # A work directory inside the context (--dir in the project's directory) holds this copy too: leave it out.
+        shutil.copytree(directory, copy, symlinks=True, ignore=lambda where, names: [
+            name for name in names if name == BYTECODE_CACHE or pathlib.Path(where, name) == pathlib.Path(scratch)])
         yield copy
 
 
@@ -582,12 +586,13 @@ def builder_tag(image):
     return f"oss-verify-base-builder:{tree_hash(BUILDER_DIR)[:16]}-{toolchain_id(image)}"
 
 
-def build_builder(image=None):
-    """Build the builder image from infra/base-builder, FROM the toolchain `image` (the newest for C if None). Return
-    its tag. Two runs on this host that build the same builder at once take turns (cache_lock), and the second finds
-    the first's layers in Docker's build cache: two BuildKit builds that export one tag together fail the second with
-    "image ... already exists" (Docker 29's containerd image store). The turn is a courtesy to another run: where the
-    cache directory cannot hold its lock (a read-only home), the build goes on without it."""
+def build_builder(image=None, *, work):
+    """Build the builder image from infra/base-builder, FROM the toolchain `image` (the newest for C if None), with
+    the copy of its context in the run's directory `work` (sent_context). Return its tag. Two runs on this host that
+    build the same builder at once take turns (cache_lock), and the second finds the first's layers in Docker's build
+    cache: two BuildKit builds that export one tag together fail the second with "image ... already exists" (Docker
+    29's containerd image store). The turn is a courtesy to another run: where the cache directory cannot hold its
+    lock (a read-only home), the build goes on without it."""
     image = image or newest_toolchain()
     tag = builder_tag(image)
     require_buildkit()
@@ -597,7 +602,7 @@ def build_builder(image=None):
             turn.enter_context(cache_lock(CACHE / "builders" / tag))
         except OSError as error:
             say(f"note: no turn for the builder: {error}. Another run that builds it at the same time can fail.")
-        context = turn.enter_context(sent_context(BUILDER_DIR))
+        context = turn.enter_context(sent_context(BUILDER_DIR, work))
         if run("docker", "build", "--progress=plain", "--build-arg", f"TOOLCHAIN={image}", "-t", tag,
                str(context), env=build_environment()) != 0:
             raise Failed("the builder image does not build (is the toolchain image available?)")
@@ -1063,7 +1068,7 @@ def build_project(job, commit, builder, tag, work, token=None):
             say(f"Dockerfile: the repository's own, {job.dockerfile}; the build context is the repository")
         else:
             dockerfile = job.directory / "Dockerfile"
-            context = stack.enter_context(sent_context(job.directory))
+            context = stack.enter_context(sent_context(job.directory, work))
             where = ["-f", str(context / "Dockerfile"), str(context)]
             say(f"Dockerfile: the one beside project.yaml; the build context is projects/{job.name}/")
         check_secret_mount(dockerfile, dockerfile.read_text(encoding="utf-8", errors="replace"), token, job.repo)
