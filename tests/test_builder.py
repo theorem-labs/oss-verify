@@ -266,20 +266,27 @@ class Builder(unittest.TestCase):
                 + script.read_text())
             job = check_build.Job(name="example", directory=project, repo=self.job.repo, ref="0" * 40,
                                   dockerfile="", builds=["plain", "ubsan"], fuzz_targets=None, language="c++")
+            tree, again = top / "layout", top / "again"
             try:
                 with mock.patch.object(check_tool, "load", return_value=job):
-                    result = check_tool.main(["--no-shell", "--twice", "--dir", str(work),
+                    result = check_tool.main(["--no-shell", "--twice", "--layout-out", str(tree), "--dir", str(work),
                                               "--toolchain", check_build.newest_toolchain(), str(project)])
-                self.assertEqual(result, 0)
+                    self.assertEqual(result, 0)
+                    locked = check_tool.main(["--no-shell", "--lock", str(work / "manifest.yaml"), "--dir", str(again),
+                                              str(project)])
+                self.assertEqual(locked, 0)
                 data = yaml.safe_load((work / "manifest.yaml").read_text())
                 self.assertEqual(data["rebuild"]["result"], "identical")
                 self.assertEqual(data["rebuild"]["builder"], data["builder"])
+                self.assertEqual(sorted(path.name for path in tree.iterdir()), sorted(job.builds))
                 for build in job.builds:
                     first, second = work / "raw" / build, work / "twice" / "raw" / build
                     self.assertEqual((first / "preparation").read_bytes(), (second / "preparation").read_bytes())
                     self.assertNotEqual((first / "compilation").read_bytes(), (second / "compilation").read_bytes())
+                    self.assertTrue((second / ".records").is_dir(), f"{build}: the second round recorded no link")
             finally:
-                for image in check_build.recorded_images(work / check_build.IMAGES):
+                for image in [*check_build.recorded_images(work / check_build.IMAGES),
+                              *check_build.recorded_images(again / check_build.IMAGES)]:
                     subprocess.run(["docker", "image", "rm", image], capture_output=True)
 
     @unittest.skipUnless(QEMU, "no qemu-riscv64 on this machine")
