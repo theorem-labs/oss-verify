@@ -237,12 +237,13 @@ def test_each_inventory_row_is_a_public_pinned_preparation_of_a_directory_here()
 class Registry(http.server.ThreadingHTTPServer):
     """An OCI registry's read side for `paths` ({/v2/... path: (content type, bytes)}), which asks each client for an
     anonymous bearer token first, as Artifact Registry does. A broken registry: `raw` gives a path these bytes as its
-    whole answer, `delay` makes a path wait these seconds before it answers, and `tokens` are the token answers that
-    come first, one a request, before the good one."""
+    whole answer, `delay` makes a path wait these seconds before it answers, `tokens` are the token answers that
+    come first, one a request, before the good one, and `realm` is a token address that its challenge names instead of
+    its own."""
 
     def __init__(self):
         self.paths, self.requests, self.raw, self.delay = {}, [], {}, {}
-        self.tokens = []
+        self.tokens, self.realm = [], None
         super().__init__(("127.0.0.1", 0), Handler)
 
     @property
@@ -279,8 +280,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                self.server.tokens.pop(0) if self.server.tokens else b'{"token": "anonymous"}')
         if self.headers.get("Authorization") != "Bearer anonymous":
             self.send_response(401)
-            self.send_header("WWW-Authenticate", f'Bearer realm="http://127.0.0.1:{self.server.server_address[1]}'
-                                                 '/token",service="test",scope="repository:prepared/records:pull"')
+            realm = self.server.realm or f"http://127.0.0.1:{self.server.server_address[1]}/token"
+            self.send_header("WWW-Authenticate",
+                             f'Bearer realm="{realm}",service="test",scope="repository:prepared/records:pull"')
             self.end_headers()
             return
         time.sleep(self.server.delay.get(self.path, 0))
@@ -338,7 +340,8 @@ def test_a_verified_record_for_the_same_inputs_is_pulled_by_digest(project, regi
 
 
 @pytest.mark.parametrize("case", ["other-inputs", "outside-the-store", "a-tag", "other-repository", "extra-file",
-                                  "no-record", "layer-not-object", "corrupt-gzip", "sparse-map-not-numbers"])
+                                  "no-record", "layer-not-object", "corrupt-gzip", "sparse-map-not-numbers",
+                                  "header-size-out-of-range"])
 def test_an_ineligible_or_missing_record_leaves_local_preparation(project, registry, docker, tmp_path, case):
     inputs = identity(project)
     other = identity(project, commit="b" * 40)
@@ -363,6 +366,11 @@ def test_an_ineligible_or_missing_record_leaves_local_preparation(project, regis
         with tarfile.open(fileobj=layer, mode="w", format=tarfile.PAX_FORMAT) as archive:
             archive.addfile(member, io.BytesIO(b"{}"))
         registry.hold_blob(inputs, gzip.compress(layer.getvalue()))
+    elif case == "header-size-out-of-range":
+        # tarfile raises OverflowError, neither a TarError nor a ValueError, for a pax header whose size is 2**63.
+        header = tarfile.TarInfo("pax")
+        header.type, header.size = tarfile.XHDTYPE, 2 ** 63
+        registry.hold_blob(inputs, gzip.compress(header.tobuf(tarfile.GNU_FORMAT)))
     elif case != "no-record":
         registry.hold(inputs, records[case])
     with contextlib.redirect_stdout(io.StringIO()) as said:
@@ -372,7 +380,7 @@ def test_an_ineligible_or_missing_record_leaves_local_preparation(project, regis
 
 
 @pytest.mark.parametrize("fault", ["truncated-chunked-answer", "malformed-status-line", "nested-token-answer",
-                                   "no-answer-in-time"])
+                                   "no-answer-in-time", "file-realm"])
 def test_a_broken_answer_of_the_store_leaves_local_preparation(project, registry, docker, tmp_path, monkeypatch,
                                                                fault):
     inputs = identity(project)
@@ -386,6 +394,10 @@ def test_a_broken_answer_of_the_store_leaves_local_preparation(project, registry
     elif fault == "nested-token-answer":
         # The manifest's read gets a good token, and the layer's read a token answer too deep for json to decode.
         registry.tokens = [b'{"token": "anonymous"}', b"[" * 100_000]
+    elif fault == "file-realm":
+        # Read as the token answer, this file would give the store the token it asks for.
+        (tmp_path / "token.json").write_text('{"token": "anonymous"}')
+        registry.realm = f"file://{tmp_path}/token.json#"
     else:
         monkeypatch.setattr(prepared, "TIMEOUT", 0.2)
         registry.delay[manifest_path] = 1

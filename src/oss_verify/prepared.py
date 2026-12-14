@@ -32,7 +32,6 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-import zlib
 
 from . import check_build
 from .check_build import Failed, Job, say, step
@@ -147,6 +146,9 @@ def fetch(host, path, accept, limit):
                 fields = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
                 if "realm" not in fields:
                     raise Rejected(f"{url}: a bearer challenge with no realm") from None
+                # The store names the realm, and urlopen also opens file:, ftp: and data: addresses.
+                if urllib.parse.urlsplit(fields["realm"]).scheme not in ("https", scheme):
+                    raise Rejected(f"{url}: a bearer challenge whose realm is not https") from None
                 query = urllib.parse.urlencode({name: fields[name] for name in ("service", "scope") if name in fields})
                 with urllib.request.urlopen(f"{fields['realm']}?{query}", timeout=TIMEOUT) as response:
                     answer = json.loads(response.read(SMALL))
@@ -188,7 +190,11 @@ def read_record(store, identity):
                         or member.name.removeprefix("./") in files or member.size > SMALL:
                     raise Rejected(f"the record layer holds {member.name!r}")
                 files[member.name.removeprefix("./")] = archive.extractfile(member).read()
-    except (OSError, EOFError, zlib.error, tarfile.TarError, ValueError) as error:
+    except Rejected:
+        raise
+    except Exception as error:
+        # The layer is untrusted bytes, and gzip and tarfile raise errors of many kinds, not only their own, for
+        # malformed ones. Whatever the error, the one outcome is that the record is not used.
         raise Rejected(f"the record layer does not unpack: {error!r}") from None
     if set(files) != {RECORD, BUNDLE}:
         raise Rejected("the record layer lacks a file")
