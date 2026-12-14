@@ -38,7 +38,7 @@ from . import check_build
 from .check_build import Failed, Job, say, step
 
 VERSION = 1
-# The consumer's choice of store: unset, a run prepares every image itself, as it did before reuse existed.
+# The consumer's choice of store: unset, a run reads no store and prepares every image itself.
 STORE_ENV = "OSS_VERIFY_PREPARED_STORE"
 STORE = "us-west1-docker.pkg.dev/theorem-app-ossv-prepared/prepared"
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")

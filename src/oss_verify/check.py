@@ -467,7 +467,7 @@ def main(argv=None):
             say(f"\nTHE SECOND COMPILATION FAILED: {failure}")
             return 1
         # The rebuild block is written only now, after the comparison, and also when the builds differ.
-        data["rebuild"], differences, _ = manifest.rebuild(
+        data["rebuild"], differences, matched = manifest.rebuild(
             entries, again, targets_again, host=socket.gethostname(),
             at=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             builder=data["builder"], builds=job.builds)
@@ -478,7 +478,8 @@ def main(argv=None):
                 + "\n  ".join(differences))
             code = DIFFERENT
         else:
-            say("\nTwo fresh compilations from one prepared project image produced identical published binaries.")
+            say(f"\nTwo fresh compilations from one prepared project image produced the same bytes in all {matched} "
+                "published binaries.")
     if pins is not None:
         differences, extras, matched = manifest.compare(entries, pins, job.builds)
         if extras:
