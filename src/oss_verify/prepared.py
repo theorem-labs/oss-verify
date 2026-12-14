@@ -348,8 +348,10 @@ def export(tag, toolchain, name, registry, layout):
     the image's manifest digest. The local registry `registry` holds docker's own push of the toolchain, whose layers
     are recompressed, as the old base, and crane's copy of the toolchain's blobs, byte for byte, as the new one."""
     toolchain_hex = PINNED.fullmatch(toolchain)[1].removeprefix("sha256:")
+    # The toolchain's copy has the name the publisher gives it in a store (base-<digest>), so a store on this same
+    # registry, as in tests/test_prepared_docker.py, holds its blobs already and copies nothing from its registry again.
     pushed, copied, local = f"{registry}/prepared/pushed:{toolchain_hex}", \
-        f"{registry}/prepared/toolchain:{toolchain_hex}", f"{registry}/prepared/local:{name}"
+        f"{registry}/prepared/images:base-{toolchain_hex}", f"{registry}/prepared/local:{name}"
     for source, target in ((toolchain, pushed), (tag, local)):
         if check_build.run("docker", "tag", source, target) != 0 or check_build.run("docker", "push", target) != 0:
             raise Failed(f"docker push {target} failed")

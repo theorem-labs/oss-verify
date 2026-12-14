@@ -22,7 +22,7 @@ from test_builder import RUN, docker_ready
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / ".github" / "scripts" / "prepared-images-publish"
 REGISTRY = "localhost:5000"
-STORE = f"{REGISTRY}/store-{RUN}"
+STORE = f"{REGISTRY}/prepared"
 
 
 @pytest.mark.skipif(os.environ.get("OV_DOCKER_TESTS") != "1" or not docker_ready() or not shutil.which("crane"),
