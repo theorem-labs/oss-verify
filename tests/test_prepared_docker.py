@@ -1,6 +1,6 @@
 # Copyright 2026 Theorem Labs, PBC
 # SPDX-License-Identifier: Apache-2.0
-"""The producer's export and the publisher's script, on a registry of this machine, as far as a consumer reads them:
+"""The producer's handoff and the publisher's script, on a registry of this machine, as far as a consumer reads them:
 
     OV_DOCKER_TESTS=1 uv run pytest tests/test_prepared_docker.py
 
@@ -17,7 +17,7 @@ import subprocess
 import pytest
 
 from oss_verify import check_build, prepared
-from test_builder import RUN, docker_ready
+from test_builder import docker_ready
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / ".github" / "scripts" / "prepared-images-publish"
@@ -34,16 +34,12 @@ class TestPublication:
         cls = request.cls
         cls.work = tmp_path_factory.mktemp("ov-test-prepared")
         cls.toolchain = check_build.newest_toolchain()
-        cls.builder = check_build.build_builder(cls.toolchain)
-        cls.inputs = prepared.builder_inputs(cls.toolchain, prepared.docker_platform())
-        cls.hex = prepared.key(cls.inputs).removeprefix("sha256:")
-        name = f"builder-{cls.hex}"
+        cls.row = next(row for row in prepared.inventory() if row[0].name == "example" and row[2] == cls.toolchain)
         cls.handoff = cls.work / "handoff"
-        cls.digest = prepared.export(cls.builder, cls.toolchain, f"{name}-{RUN}", REGISTRY,
-                                     cls.handoff / "layouts" / name)
-        entry = {"key": prepared.key(cls.inputs), "inputs": cls.inputs, "toolchain": cls.toolchain,
-                 "digest": cls.digest, "layout": f"layouts/{name}"}
-        (cls.handoff / "prepared.json").write_text(json.dumps([entry]))
+        entries = prepared.produce(STORE, REGISTRY, cls.handoff, [cls.row])
+        builder = next(entry for entry in entries if entry["inputs"]["kind"] == "builder")
+        cls.inputs, cls.digest = builder["inputs"], builder["digest"]
+        cls.hex = builder["key"].removeprefix("sha256:")
         cls.environment = {**os.environ, "REPOSITORY_ID": prepared.PUBLISHER.repository_id, "HEAD_SHA": "c" * 40,
                            "RUN_ID": "7", "RUN_ATTEMPT": "1"}
 
@@ -51,7 +47,7 @@ class TestPublication:
         return subprocess.run([str(SCRIPT), *map(str, arguments)], env=self.environment, capture_output=True,
                               text=True, timeout=600)
 
-    def test_a_published_record_is_what_a_consumer_reads_and_the_base_is_never_downloaded_again(self):
+    def test_a_published_record_is_what_a_consumer_reads_and_the_base_is_never_downloaded_again(self, monkeypatch):
         records = self.work / "records"
         staged = self.script("stage", self.handoff, STORE, records)
         assert staged.returncode == 0, staged.stderr
@@ -64,6 +60,14 @@ class TestPublication:
         assert record == (records / self.hex / "preparation.json").read_bytes()
         image = prepared.accepted_image(record, self.inputs, STORE, prepared.PUBLISHER)
         assert image == f"{STORE}/images@{self.digest}"
+
+        def verify(record, bundle_path, signer):
+            assert bundle_path.read_bytes() == bundle.read_bytes()
+
+        monkeypatch.setattr(prepared, "verify", verify)
+        reused = self.work / "reused"
+        assert prepared.produce(STORE, REGISTRY, reused, [self.row]) == []
+        assert json.loads((reused / "prepared.json").read_text()) == []
         # The consumer's engine holds the toolchain from its own registry: each of its layers is already there.
         pulled = subprocess.run(["docker", "pull", image], capture_output=True, text=True, timeout=600)
         assert pulled.returncode == 0, pulled.stderr
@@ -79,7 +83,7 @@ class TestPublication:
     def test_an_image_that_does_not_start_with_the_toolchain_s_blobs_is_refused(self):
         # docker's own push of the builder: its first layers are the toolchain's, recompressed, so a consumer would
         # download them again from the store.
-        local = f"{REGISTRY}/prepared/local:builder-{self.hex}-{RUN}"
+        local = f"{REGISTRY}/prepared/local:builder-{self.hex}"
         handoff = self.work / "recompressed"
         layout = handoff / "layouts" / f"builder-{self.hex}"
         assert subprocess.run(["crane", "pull", "--format", "oci", local, str(layout)], timeout=600).returncode == 0

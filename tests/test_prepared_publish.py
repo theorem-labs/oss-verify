@@ -1,14 +1,17 @@
 # Copyright 2026 Theorem Labs, PBC
 # SPDX-License-Identifier: Apache-2.0
-"""What .github/scripts/prepared-images-publish stage accepts from the producer's handoff, with a stand-in crane: the
-key that src/oss_verify/prepared.py computes, the layout's digest, and the toolchain's blobs at the start of the image.
-tests/test_prepared_docker.py runs it on a real registry.  uv run pytest tests/test_prepared_publish.py"""
+"""What .github/scripts/prepared-images-publish fetch takes as the producer's handoff, with a stand-in gh: the one
+artifact prepared-images of the producer's run, commit and repository, unexpired, with the digest GitHub recorded. What
+stage accepts from that handoff, with a stand-in crane: the key that src/oss_verify/prepared.py computes, the layout's
+digest, and the toolchain's blobs at the start of the image. tests/test_prepared_docker.py runs stage on a real
+registry.  uv run pytest tests/test_prepared_publish.py"""
 import hashlib
 import json
 import os
 import pathlib
 import shutil
 import subprocess
+import zipfile
 
 import pytest
 
@@ -129,3 +132,91 @@ def test_an_entry_whose_record_the_store_holds_is_left_as_it_is(handoff):
     assert "the store holds its record" in done.stdout
     assert not any(call.startswith(("copy ", "push ")) for call in calls)
     assert not (records / hex_).exists()
+
+
+# gh, as fetch calls it: the run's artifact list is $FAKE_GH/page.json through the caller's --jq filter, and the zip of
+# artifact <id> is $FAKE_GH/<id>.zip. Any other call fails.
+GH = r"""#!/usr/bin/env bash
+if [ "$#" = 5 ] && [ "$1" = api ] && [ "$2" = --paginate ] \
+    && [ "$3" = "repos/$REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" ] && [ "$4" = --jq ]; then
+  exec jq -c "$5" "$FAKE_GH/page.json"
+fi
+if [ "$#" = 2 ] && [ "$1" = api ]; then
+  for archive in "$FAKE_GH"/*.zip; do
+    id=${archive##*/}
+    if [ "$2" = "repos/$REPOSITORY/actions/artifacts/${id%.zip}/zip" ]; then
+      exec cat "$archive"
+    fi
+  done
+fi
+exit 9
+"""
+
+
+@pytest.fixture
+def artifact(tmp_path, monkeypatch):
+    if shutil.which("jq") is None:
+        pytest.fail("jq is needed: the publisher runs it")
+    fake = tmp_path / "gh"
+    fake.mkdir()
+    (fake / "gh").write_text(GH)
+    (fake / "gh").chmod(0o755)
+    files = {"prepared.json": b'[\n {"key": "sha256:' + b"1" * 64 + b'"}\n]\n',
+             "layouts/builder-1/index.json": b'{"manifests": []}\n'}
+    archive = fake / "42.zip"
+    with zipfile.ZipFile(archive, "w") as zipped:
+        for name, data in files.items():
+            zipped.writestr(name, data)
+    entry = {"id": 42, "name": "prepared-images", "expired": False,
+             "digest": "sha256:" + hashlib.sha256(archive.read_bytes()).hexdigest(),
+             "workflow_run": {"id": 7, "head_sha": "f" * 40, "repository_id": 1429568498}}
+    monkeypatch.setenv("PATH", f"{fake}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_GH", str(fake))
+    directory = tmp_path / "download"
+
+    def fetch(*artifacts):
+        (fake / "page.json").write_text(json.dumps({"total_count": len(artifacts), "artifacts": artifacts}))
+        environment = {**os.environ, "REPOSITORY": "theorem-labs/oss-verify", "RUN_ID": "7", "HEAD_SHA": "f" * 40,
+                       "REPOSITORY_ID": "1429568498"}
+        return subprocess.run([str(SCRIPT), "fetch", str(directory)], env=environment, capture_output=True, text=True)
+
+    return directory, entry, files, fetch
+
+
+def test_fetch_downloads_the_run_s_artifact_and_removes_the_archive(artifact):
+    directory, entry, files, fetch = artifact
+    done = fetch({**entry, "id": 99, "name": "another-artifact"}, entry)
+    assert done.returncode == 0, done.stderr
+    for name, data in files.items():
+        assert (directory / name).read_bytes() == data
+    assert not directory.with_suffix(".zip").exists()
+
+
+@pytest.mark.parametrize("fault, said", [
+    ("run", "is not of run"),
+    ("head-sha", "is not of run"),
+    ("repository", "is not of run"),
+    ("expired", "is not of run"),
+    ("name", "has not exactly one artifact prepared-images"),
+    ("duplicate", "has not exactly one artifact prepared-images"),
+    ("digest", "does not have its digest"),
+])
+def test_fetch_refuses_an_artifact_that_is_not_the_authenticated_handoff(artifact, fault, said):
+    directory, entry, _, fetch = artifact
+    artifacts = [entry]
+    if fault in ("run", "head-sha", "repository"):
+        field, value = {"run": ("id", 8), "head-sha": ("head_sha", "e" * 40),
+                        "repository": ("repository_id", 1)}[fault]
+        entry["workflow_run"][field] = value
+    elif fault == "expired":
+        entry["expired"] = True
+    elif fault == "name":
+        entry["name"] = "another-artifact"
+    elif fault == "duplicate":
+        artifacts.append({**entry, "id": 43})
+    else:
+        entry["digest"] = "sha256:" + "0" * 64
+    done = fetch(*artifacts)
+    assert done.returncode == 1
+    assert said in done.stderr
+    assert not (directory / "prepared.json").exists()

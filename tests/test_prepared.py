@@ -1,11 +1,13 @@
 # Copyright 2026 Theorem Labs, PBC
 # SPDX-License-Identifier: Apache-2.0
-"""The identities of prepared images, and the read-only resolver that takes one from the store only when a verified
-record names it for the same inputs:  uv run pytest tests/test_prepared.py
+"""The identities of prepared images, the read-only resolver that takes one from the store only when a verified
+record names it for the same inputs, and the producer that prepares what the store does not hold:
+uv run pytest tests/test_prepared.py
 
 The store here is an HTTP registry in this process. The tests that pass a record through stub the attestation check
 (verify); those that test it run GitHub's verifier on a forged bundle, and a stand-in gh for the certificate's ids. No
-test here is evidence that a production record is trusted: that is the after-merge check of a real publisher."""
+test here is evidence that a production record is trusted: that is the after-merge check of a real publisher. The
+producer's builds and export are stand-ins here: tests/test_prepared_docker.py runs them."""
 import contextlib
 import dataclasses
 import gzip
@@ -266,27 +268,36 @@ def test_github_s_verifier_refuses_a_forged_bundle(project, registry, tmp_path):
         prepared.lookup(inputs, registry.store, tmp_path)
 
 
-@pytest.mark.parametrize("field, value", [("sourceRepositoryIdentifier", "1"), ("sourceRepositoryOwnerIdentifier", "2"),
-                                          ("buildTrigger", "pull_request"), ("runnerEnvironment", "self-hosted")])
-def test_a_certificate_of_another_repository_trigger_or_runner_is_refused(tmp_path, monkeypatch, field, value):
+@pytest.fixture
+def publisher_certificate(tmp_path, monkeypatch):
+    """A stand-in gh whose attestation verify gives the publisher's certificate; call it to change that certificate."""
     certificate = {"sourceRepositoryIdentifier": prepared.PUBLISHER.repository_id,
                    "sourceRepositoryOwnerIdentifier": prepared.PUBLISHER.owner_id,
                    "buildTrigger": prepared.PUBLISHER.trigger, "runnerEnvironment": "github-hosted"}
-    answers = [certificate, {**certificate, field: value}]
     tool = tmp_path / "bin"
     tool.mkdir()
+    answer = tmp_path / "answer.json"
     gh = tool / "gh"
-    gh.write_text(f"#!/bin/sh\ncat {tmp_path / 'answer.json'}\n")
+    gh.write_text(f'#!/bin/sh\n[ "$1 $2" = "attestation verify" ] || exit 9\ncat "{answer}"\n')
     gh.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tool}{os.pathsep}{os.environ['PATH']}")
-    for answer, accepted in zip(answers, (True, False)):
-        (tmp_path / "answer.json").write_text(json.dumps([{"verificationResult": {"signature": {
-            "certificate": answer}}}]))
-        if accepted:
-            prepared.verify(tmp_path / "r", tmp_path / "b", prepared.PUBLISHER)
-        else:
-            with pytest.raises(prepared.Rejected, match="not the publisher's"):
-                prepared.verify(tmp_path / "r", tmp_path / "b", prepared.PUBLISHER)
+
+    def write(**changes):
+        answer.write_text(json.dumps([{"verificationResult": {"signature": {
+            "certificate": {**certificate, **changes}}}}]))
+
+    write()
+    return write
+
+
+@pytest.mark.parametrize("field, value", [("sourceRepositoryIdentifier", "1"), ("sourceRepositoryOwnerIdentifier", "2"),
+                                          ("buildTrigger", "pull_request"), ("runnerEnvironment", "self-hosted")])
+def test_a_certificate_of_another_repository_trigger_or_runner_is_refused(tmp_path, publisher_certificate, field,
+                                                                          value):
+    prepared.verify(tmp_path / "r", tmp_path / "b", prepared.PUBLISHER)
+    publisher_certificate(**{field: value})
+    with pytest.raises(prepared.Rejected, match="not the publisher's"):
+        prepared.verify(tmp_path / "r", tmp_path / "b", prepared.PUBLISHER)
 
 
 def test_a_hit_for_a_repository_s_own_dockerfile_clones_and_builds_nothing(project, registry, docker, tmp_path,
@@ -329,3 +340,140 @@ def test_with_no_store_nothing_is_read_and_both_images_are_built(project, tmp_pa
                         lambda job, commit, builder, tag, work, token=None: built.append("project"))
     prepared.prepare(project, COMMIT, tmp_path, TOOLCHAIN, "project:tag")
     assert built == ["builder", "project"]
+
+
+@pytest.fixture
+def producer(monkeypatch):
+    """(the images that the stand-in builds made, by tag; what the stand-in export wrote, by layout), with docker's
+    platform and its pull of the toolchain answered."""
+    images, exported = {}, {}
+
+    def build_builder(toolchain):
+        tag = check_build.builder_tag(toolchain)
+        images[tag] = {"kind": "builder", "toolchain": toolchain}
+        return tag
+
+    def build_project(job, commit, builder, tag, work, token=None):
+        images[tag] = {"kind": "project", "name": job.name, "repository": job.repo, "commit": commit,
+                       "builder": builder}
+
+    def export(tag, toolchain, name, registry, layout):
+        manifest = json.dumps({"schemaVersion": 2, "mediaType": prepared.MANIFEST_TYPES[0], "layers": [],
+                               "annotations": {"image": json.dumps(images[tag], sort_keys=True)}}).encode()
+        digest = "sha256:" + hashlib.sha256(manifest).hexdigest()
+        (layout / "blobs" / "sha256").mkdir(parents=True, exist_ok=True)
+        (layout / "blobs" / "sha256" / digest.removeprefix("sha256:")).write_bytes(manifest)
+        (layout / "oci-layout").write_text('{"imageLayoutVersion": "1.0.0"}')
+        (layout / "index.json").write_text(json.dumps({"schemaVersion": 2, "manifests": [
+            {"mediaType": prepared.MANIFEST_TYPES[0], "digest": digest, "size": len(manifest)}]}))
+        exported[layout] = {"tag": tag, "toolchain": toolchain, "registry": registry}
+        return digest
+
+    monkeypatch.setattr(prepared, "docker_platform", lambda: PLATFORM)
+    monkeypatch.setattr(check_build, "run", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(check_build, "build_builder", build_builder)
+    monkeypatch.setattr(check_build, "build_project", build_project)
+    monkeypatch.setattr(prepared, "export", export)
+    return images, exported
+
+
+def assert_handoff(out, entries, exported):
+    """out/prepared.json is `entries`, and each entry names the layout that export wrote for it."""
+    assert json.loads((out / "prepared.json").read_text()) == entries
+    assert {out / entry["layout"] for entry in entries} == set(exported)
+    for entry in entries:
+        assert entry["key"] == prepared.key(entry["inputs"])
+        assert entry["layout"] == f"layouts/{entry['inputs']['kind']}-{entry['key'].removeprefix('sha256:')}"
+        assert entry["toolchain"] == entry["inputs"]["toolchain"] == TOOLCHAIN
+        layout = out / entry["layout"]
+        assert exported[layout]["toolchain"] == TOOLCHAIN
+        assert exported[layout]["registry"] == "localhost:5000"
+        index = json.loads((layout / "index.json").read_text())
+        assert [manifest["digest"] for manifest in index["manifests"]] == [entry["digest"]]
+
+
+def test_produce_leaves_authenticated_held_images_unbuilt(project, registry, producer, publisher_certificate, tmp_path):
+    images, exported = producer
+    builder = prepared.builder_inputs(TOOLCHAIN, PLATFORM)
+    for inputs in (builder, identity(project, builder=prepared.key(builder))):
+        registry.hold(inputs, record_of(inputs, registry.store))
+    out = tmp_path / "out"
+    entries = prepared.produce(registry.store, "localhost:5000", out, [(project, COMMIT, TOOLCHAIN)])
+    assert entries == []
+    assert images == {}
+    assert exported == {}
+    assert_handoff(out, entries, exported)
+
+
+def test_produce_prepares_held_images_whose_certificate_names_another_repository(
+        project, registry, producer, publisher_certificate, tmp_path):
+    images, exported = producer
+    builder = prepared.builder_inputs(TOOLCHAIN, PLATFORM)
+    project_inputs = identity(project, builder=prepared.key(builder))
+    for inputs in (builder, project_inputs):
+        registry.hold(inputs, record_of(inputs, registry.store))
+    publisher_certificate(sourceRepositoryIdentifier="1")
+    out = tmp_path / "out"
+    entries = prepared.produce(registry.store, "localhost:5000", out, [(project, COMMIT, TOOLCHAIN)])
+    assert [entry["inputs"] for entry in entries] == [builder, project_inputs]
+    assert sorted(image["kind"] for image in images.values()) == ["builder", "project"]
+    assert {image["tag"] for image in exported.values()} == set(images)
+    assert_handoff(out, entries, exported)
+
+
+def test_produce_builds_and_exports_both_images_into_an_empty_store(project, registry, producer, tmp_path):
+    images, exported = producer
+    builder = prepared.builder_inputs(TOOLCHAIN, PLATFORM)
+    out = tmp_path / "out"
+    entries = prepared.produce(registry.store, "localhost:5000", out, [(project, COMMIT, TOOLCHAIN)])
+    assert [entry["inputs"] for entry in entries] == [builder, identity(project, builder=prepared.key(builder))]
+    assert_handoff(out, entries, exported)
+    builder_tag = check_build.builder_tag(TOOLCHAIN)
+    project_tag = exported[out / entries[1]["layout"]]["tag"]
+    assert images == {
+        builder_tag: {"kind": "builder", "toolchain": TOOLCHAIN},
+        project_tag: {"kind": "project", "name": project.name, "repository": project.repo, "commit": COMMIT,
+                      "builder": builder_tag}}
+    assert {image["tag"] for image in exported.values()} == set(images)
+
+
+def test_produce_exports_only_the_missing_project(project, registry, producer, publisher_certificate, tmp_path):
+    images, exported = producer
+    builder = prepared.builder_inputs(TOOLCHAIN, PLATFORM)
+    registry.hold(builder, record_of(builder, registry.store))
+    out = tmp_path / "out"
+    entries = prepared.produce(registry.store, "localhost:5000", out, [(project, COMMIT, TOOLCHAIN)])
+    assert [entry["inputs"] for entry in entries] == [identity(project, builder=prepared.key(builder))]
+    assert [images[image["tag"]]["kind"] for image in exported.values()] == ["project"]
+    assert_handoff(out, entries, exported)
+
+
+def test_produce_exports_one_builder_for_two_projects(project, registry, producer, tmp_path):
+    images, exported = producer
+    other = dataclasses.replace(project, name="other", repo="https://example.org/other")
+    builder = prepared.builder_inputs(TOOLCHAIN, PLATFORM)
+    out = tmp_path / "out"
+    entries = prepared.produce(registry.store, "localhost:5000", out,
+                               [(project, COMMIT, TOOLCHAIN), (other, COMMIT, TOOLCHAIN)])
+    assert [entry["inputs"] for entry in entries] == [
+        builder, identity(project, builder=prepared.key(builder)), identity(other, builder=prepared.key(builder))]
+    assert len({entry["key"] for entry in entries}) == 3
+    assert sorted(images[image["tag"]]["kind"] for image in exported.values()) == ["builder", "project", "project"]
+    assert {image["name"] for image in images.values() if image["kind"] == "project"} == {"demo", "other"}
+    assert_handoff(out, entries, exported)
+
+
+@pytest.mark.parametrize("fault", ["unpinned-toolchain", "private-repository"])
+def test_produce_refuses_ineligible_entries_without_exporting(project, registry, producer, tmp_path, fault):
+    images, exported = producer
+    toolchain = TOOLCHAIN
+    if fault == "unpinned-toolchain":
+        toolchain = "example.org/toolchain:latest"
+    else:
+        project = dataclasses.replace(project, repo="https://github.com/theorem-labs/model-gateway")
+    out = tmp_path / "out"
+    with pytest.raises(check_build.Failed, match="not eligible for the public store"):
+        prepared.produce(registry.store, "localhost:5000", out, [(project, COMMIT, toolchain)])
+    assert images == {}
+    assert exported == {}
+    assert not (out / "prepared.json").exists()
