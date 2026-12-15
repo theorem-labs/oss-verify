@@ -122,11 +122,15 @@ class TestPublication:
         job, commit, toolchain = self.row
         tag = f"oss-verify-test/prepared-consumer:{os.getpid()}"
 
-        def built(*args, **kwargs):
-            raise AssertionError(f"a consumer built an image that the verify step accepted: {args}")
+        # build_builder and build_project are steps of prepared.recipe(): a stand-in for either changes the identity.
+        run = check_build.run
 
-        monkeypatch.setattr(check_build, "build_builder", built)
-        monkeypatch.setattr(check_build, "build_project", built)
+        def built(*argv, **kwargs):
+            if argv[:2] == ("docker", "build") and "-t" in argv:
+                raise AssertionError(f"a consumer built an image that the verify step accepted: {argv}")
+            return run(*argv, **kwargs)
+
+        monkeypatch.setattr(check_build, "run", built)
         monkeypatch.setenv(prepared.STORE_ENV, "1")
         monkeypatch.setenv(prepared.ACCEPTED_ENV, str(self.work / "accepted.json"))
         try:
