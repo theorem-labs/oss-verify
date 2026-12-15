@@ -275,18 +275,19 @@ class Docker:
 def docker(monkeypatch):
     stand_in = Docker()
     monkeypatch.setattr(check_build, "run", stand_in)
-    monkeypatch.setattr(check_build, "image_id", lambda tag: f"id of {tag}")
     monkeypatch.setattr(prepared, "docker_platform", lambda: PLATFORM)
     return stand_in
 
 
 @pytest.fixture
 def builds(monkeypatch):
-    """The builds that ran, in order: ("builder", toolchain) and ("project", builder tag, tag, token)."""
+    """The builds that ran, in order: ("builder", toolchain) and ("project", builder tag, tag, token). An image's id is
+    "id of <tag>"."""
     made = []
     monkeypatch.setattr(check_build, "build_builder", lambda toolchain, work: made.append(("builder", toolchain)))
     monkeypatch.setattr(check_build, "build_project", lambda job, commit, builder, tag, work, token=None:
                         made.append(("project", builder, tag, token)))
+    monkeypatch.setattr(check_build, "image_id", lambda tag: f"id of {tag}")
     return made
 
 
