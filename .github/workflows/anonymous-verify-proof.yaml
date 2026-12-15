@@ -46,7 +46,7 @@ jobs:
           ls -l manifest.json bundle-*.json
       - name: Verify with no token, under the publisher's identity and under ours
         run: |
-          set -uo pipefail
+          set +e -u
           unset GH_TOKEN GITHUB_TOKEN
           echo "ACTIONS_ID_TOKEN_REQUEST_URL is ${ACTIONS_ID_TOKEN_REQUEST_URL:+set}${ACTIONS_ID_TOKEN_REQUEST_URL:-unset}"
           gh --version
@@ -64,3 +64,4 @@ jobs:
           refused=$?
           echo "exit=$refused"
           [ "$accepted" -eq 0 ] && [ "$refused" -ne 0 ]
+          exit $?
