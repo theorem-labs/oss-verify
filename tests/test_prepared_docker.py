@@ -142,11 +142,11 @@ class TestPublication:
             assert ids[0] == ids[1]
         finally:
             subprocess.run(["docker", "image", "rm", "--force", tag], capture_output=True, timeout=600)
-        # The consumer's engine holds the toolchain from its own registry: each of its layers is already there.
-        builder = next(entry for entry in self.entries if entry["kind"] == "builder")
-        subprocess.run(["docker", "image", "rm", "--force", f"{PACKAGE}@{builder['digest']}"], capture_output=True,
+        # The consumer's engine holds the toolchain from its own registry: each of its layers is already there. The
+        # project image, whose one local tag is gone, is pulled again: prepare gave the builder the shared builder tag.
+        subprocess.run(["docker", "image", "rm", "--force", f"{PACKAGE}@{project['digest']}"], capture_output=True,
                        timeout=600)
-        pulled = subprocess.run(["docker", "pull", f"{PACKAGE}@{builder['digest']}"], capture_output=True, text=True,
+        pulled = subprocess.run(["docker", "pull", f"{PACKAGE}@{project['digest']}"], capture_output=True, text=True,
                                 timeout=600)
         assert pulled.returncode == 0, pulled.stderr
         for layer in prepared.manifest_of(self.toolchain)["layers"]:
