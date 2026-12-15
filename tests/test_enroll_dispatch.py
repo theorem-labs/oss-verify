@@ -670,8 +670,10 @@ class ByHand(unittest.TestCase):
                       api.calls)
 
     def test_a_review_by_hand_on_main_sends_the_pull_request_it_names(self):
-        got = self.decide(self.world())
-        self.assertEqual((got["decision"], got["pr"], got["sha"]), ("dispatch", "32", SHA), got["reason"])
+        # `legion gh` ends the title of a run it starts with " · <request_id>", 16 lowercase hex digits.
+        for title in (f"Pull request {PR}", f"Pull request {PR} · 0123456789abcdef"):
+            got = self.decide(self.world(title))
+            self.assertEqual((got["decision"], got["pr"], got["sha"]), ("dispatch", "32", SHA), (title, got["reason"]))
 
     def test_a_run_by_hand_of_another_file_branch_or_repository_sends_nothing(self):
         # A Build run by hand among them: build.yaml has no workflow_dispatch, and such a run sends nothing.
@@ -684,7 +686,9 @@ class ByHand(unittest.TestCase):
 
     def test_a_review_by_hand_of_an_issue_or_a_measurement_sends_nothing(self):
         for title in ("Issue 5", "Measure the screen", "Pull request ", "Pull request 0", f"Pull request {PR} again",
-                      None):
+                      "Issue 5 · 0123456789abcdef", "Measure the screen · 0123456789abcdef",
+                      f"Pull request {PR} · 0123456789ABCDEF", f"Pull request {PR} · 0123456789abcde",
+                      f"Pull request {PR} ·  0123456789abcdef", None):
             got = self.decide(self.world(title))
             self.assertEqual((got["decision"], got["label"], got["review_passed"]), ("none", "", ""), title)
             self.assertIn("names no pull request", got["reason"], title)
