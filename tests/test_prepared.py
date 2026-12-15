@@ -1,18 +1,16 @@
 # Copyright 2026 Theorem Labs, PBC
 # SPDX-License-Identifier: Apache-2.0
-"""The identities of prepared images, the read-only resolver that takes one from the store only when a verified
-record names it for the same inputs, and the producer that prepares what the store does not hold:
+"""The identities of prepared images; the consumer, which takes an image only from an entry of the verify step's
+accepted file whose tag and input hash are its own, by the entry's digest; and the producer, which prepares and hands
+over each image that the verify step did not accept:
 uv run pytest tests/test_prepared.py
 
-The store here is an HTTP registry in this process. The tests that pass a record through stub the attestation check
-(verify); those that test it run GitHub's verifier on a forged bundle, and a stand-in gh for the certificate's ids. No
-test here is evidence that a production record is trusted: that is the after-merge check of a real publisher. The
-producer's builds and export are stand-ins here: tests/test_prepared_docker.py runs them."""
+The accepted file here is the test's own, in the form that .github/scripts/prepared-images-verify writes; that step's
+checks of origin are tests/test_prepared_verify.py's. docker, crane and the builds are stand-ins that record what they
+are asked: tests/test_prepared_docker.py runs the real ones."""
 import contextlib
 import dataclasses
-import gzip
 import hashlib
-import http.server
 import io
 import json
 import os
@@ -20,11 +18,6 @@ import pathlib
 import py_compile
 import shutil
 import stat
-import tarfile
-import threading
-import time
-import tracemalloc
-import zlib
 
 import pytest
 
@@ -34,7 +27,9 @@ TOOLCHAIN = "example.org/toolchain@sha256:" + "1" * 64
 BUILDER = "sha256:" + "2" * 64
 COMMIT = "a" * 40
 PLATFORM = "linux/amd64"
-IMAGE_DIGEST = "sha256:" + "5" * 64
+PACKAGE = "ghcr.io/theorem-labs/oss-fuzz-theorems-toolchain"
+BUILDER_DIGEST = "sha256:" + "6" * 64
+PROJECT_DIGEST = "sha256:" + "7" * 64
 
 
 @pytest.fixture
@@ -163,6 +158,9 @@ def test_docker_build_gets_the_hashed_context_and_no_bytecode_cache(project, tmp
     assert not pathlib.Path(argv[-1]).exists()
     if build == "project":
         assert argv[argv.index("-f") + 1] == str(pathlib.Path(argv[-1]) / "Dockerfile")
+    # A local build imports no registry cache: a cache carries no attestation, and anyone who can push a tag can
+    # write one.
+    assert not any(argument.startswith("--cache-from") for argument in argv)
 
 
 @pytest.mark.parametrize("changes", [
@@ -217,7 +215,7 @@ def test_builder_and_recipe_changes_invalidate(project, tmp_path, monkeypatch):
     rebuilt = identity(project)
     assert rebuilt != before[1]
 
-    def export(tag, toolchain, name, registry, layout):
+    def export(tag, toolchain, name, registry, layout, input_hash):
         return "sha256:" + "0" * 64
 
     # The producer's export rewrites each published image, so a change to it is a change of how the image is made.
@@ -234,311 +232,220 @@ def test_each_inventory_row_is_a_public_pinned_preparation_of_a_directory_here()
                                        platform=PLATFORM) is not None, job.name
 
 
-class Registry(http.server.ThreadingHTTPServer):
-    """An OCI registry's read side for `paths` ({/v2/... path: (content type, bytes)}), which asks each client for an
-    anonymous bearer token first, as Artifact Registry does. A broken registry: `raw` gives a path these bytes as its
-    whole answer, `delay` makes a path wait these seconds before it answers, `tokens` are the token answers that
-    come first, one a request, before the good one, and `realm` is a token address that its challenge names instead of
-    its own."""
+def hash_of(inputs):
+    """The input hash of `inputs`, as the contract states it: the SHA-256 of their canonical JSON."""
+    canonical = json.dumps(inputs, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    return "sha256:" + hashlib.sha256(canonical).hexdigest()
+
+
+def tag_for(inputs):
+    return f"prepared-{inputs['kind']}-{hash_of(inputs).removeprefix('sha256:')}"
+
+
+def entry(inputs, digest, **changes):
+    """The accepted file's entry of `inputs`' tag and hash, as the verify step writes it."""
+    return {"tag": tag_for(inputs), "hash": hash_of(inputs), "digest": digest, **changes}
+
+
+def pair(job, toolchain=TOOLCHAIN):
+    """(builder inputs, project inputs) of `job` at COMMIT, on the builder of `toolchain`."""
+    builder = prepared.builder_inputs(toolchain, PLATFORM)
+    return builder, prepared.project_inputs(job, commit=COMMIT, toolchain=toolchain, builder=hash_of(builder),
+                                            platform=PLATFORM)
+
+
+def pulled(digest, tag):
+    """The commands that pull the package's image `digest` and tag it `tag`."""
+    image = f"{PACKAGE}@{digest}"
+    return [("timeout", str(prepared.PULL_SECONDS), "docker", "pull", image), ("docker", "tag", image, tag)]
+
+
+class Docker:
+    """check_build.run's stand-in: it records each command and answers 0, or 1 for a command of `refused`."""
 
     def __init__(self):
-        self.paths, self.requests, self.raw, self.delay = {}, [], {}, {}
-        self.tokens, self.realm = [], None
-        super().__init__(("127.0.0.1", 0), Handler)
+        self.commands, self.refused = [], set()
 
-    @property
-    def store(self):
-        return f"127.0.0.1:{self.server_address[1]}/prepared"
-
-    def hold(self, inputs, record, bundle=b"{}", extra=None):
-        layer = io.BytesIO()
-        with tarfile.open(fileobj=layer, mode="w") as archive:
-            for name, data in {prepared.RECORD: record, prepared.BUNDLE: bundle, **(extra or {})}.items():
-                member = tarfile.TarInfo(name)
-                member.size = len(data)
-                archive.addfile(member, io.BytesIO(data))
-        self.hold_blob(inputs, gzip.compress(layer.getvalue()))
-
-    def hold_blob(self, inputs, blob):
-        """Hold `blob`, whatever its bytes, as the one gzip tar layer of the record of `inputs`."""
-        digest = "sha256:" + hashlib.sha256(blob).hexdigest()
-        manifest = {"schemaVersion": 2, "mediaType": prepared.MANIFEST_TYPES[0],
-                    "layers": [{"mediaType": prepared.GZIP_LAYERS[0], "digest": digest, "size": len(blob)}]}
-        self.paths[f"/v2/prepared/records/manifests/{prepared.key(inputs)[7:]}"] = (
-            prepared.MANIFEST_TYPES[0], json.dumps(manifest).encode())
-        self.paths[f"/v2/prepared/records/blobs/{digest}"] = ("application/octet-stream", blob)
-
-
-class Handler(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def do_GET(self):
-        self.server.requests.append(self.path)
-        if self.path.startswith("/token"):
-            return self.answer(200, "application/json",
-                               self.server.tokens.pop(0) if self.server.tokens else b'{"token": "anonymous"}')
-        if self.headers.get("Authorization") != "Bearer anonymous":
-            self.send_response(401)
-            realm = self.server.realm or f"http://127.0.0.1:{self.server.server_address[1]}/token"
-            self.send_header("WWW-Authenticate",
-                             f'Bearer realm="{realm}",service="test",scope="repository:prepared/records:pull"')
-            self.end_headers()
-            return
-        time.sleep(self.server.delay.get(self.path, 0))
-        if self.path in self.server.raw:
-            self.close_connection = True
-            return self.wfile.write(self.server.raw[self.path])
-        content_type, body = self.server.paths.get(self.path, (None, None))
-        if body is None:
-            return self.answer(404, "text/plain", b"not found")
-        self.answer(200, content_type, body)
-
-    def answer(self, status, content_type, body):
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-
-@pytest.fixture
-def registry():
-    server = Registry()
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield server
-    server.shutdown()
-    server.server_close()
-
-
-def record_of(inputs, store, **changes):
-    record = {"version": prepared.VERSION, "inputs": inputs, "image": f"{store}/images@{IMAGE_DIGEST}",
-              "source": {"repository_id": prepared.PUBLISHER_REPOSITORY_ID, "commit": COMMIT}}
-    record.update(changes)
-    return json.dumps(record).encode()
+    def __call__(self, *argv, **options):
+        self.commands.append(argv)
+        return int(argv in self.refused)
 
 
 @pytest.fixture
 def docker(monkeypatch):
-    """The docker commands that check_build.run would run, with each answered 0; and no attestation check."""
-    commands = []
-    monkeypatch.setattr(check_build, "run", lambda *argv, **options: commands.append(argv) or 0)
-    monkeypatch.setattr(prepared, "verify", lambda record, bundle: None)
-    return commands
-
-
-def test_a_verified_record_for_the_same_inputs_is_pulled_by_digest(project, registry, docker, tmp_path):
-    inputs = identity(project)
-    registry.hold(inputs, record_of(inputs, registry.store))
-    with contextlib.redirect_stdout(io.StringIO()):
-        assert prepared.resolve(inputs, "local:tag", registry.store, tmp_path)
-    image = f"{registry.store}/images@{IMAGE_DIGEST}"
-    assert docker == [("docker", "pull", inputs["toolchain"]),
-                      ("timeout", str(prepared.PULL_SECONDS), "docker", "pull", image), ("docker", "tag", image, "local:tag")]
-    assert "/token?service=test&scope=repository%3Aprepared%2Frecords%3Apull" in registry.requests
-
-
-@pytest.mark.parametrize("case", ["other-inputs", "outside-the-store", "a-tag", "other-repository", "extra-file",
-                                  "no-record", "layer-not-object", "corrupt-gzip", "sparse-map-not-numbers",
-                                  "header-size-out-of-range"])
-def test_an_ineligible_or_missing_record_leaves_local_preparation(project, registry, docker, tmp_path, case):
-    inputs = identity(project)
-    other = identity(project, commit="b" * 40)
-    records = {
-        "other-inputs": record_of(other, registry.store),
-        "outside-the-store": record_of(inputs, registry.store, image=f"evil.example/prepared/images@{IMAGE_DIGEST}"),
-        "a-tag": record_of(inputs, registry.store, image=f"{registry.store}/images:latest"),
-        "other-repository": record_of(inputs, registry.store, source={"repository_id": "1", "commit": COMMIT}),
-    }
-    manifest_path = f"/v2/prepared/records/manifests/{prepared.key(inputs)[7:]}"
-    if case == "extra-file":
-        registry.hold(inputs, record_of(inputs, registry.store), extra={"run.sh": b"#!/bin/sh\n"})
-    elif case == "layer-not-object":
-        registry.paths[manifest_path] = (prepared.MANIFEST_TYPES[0], json.dumps({"layers": ["a layer"]}).encode())
-    elif case == "corrupt-gzip":
-        registry.hold_blob(inputs, gzip.compress(b"x" * 100)[:-12])
-    elif case == "sparse-map-not-numbers":
-        # tarfile raises a bare ValueError, not a TarError, for a pax sparse map that holds no integers.
-        member = tarfile.TarInfo(prepared.RECORD)
-        member.size, member.pax_headers = 2, {"GNU.sparse.map": "a,b"}
-        layer = io.BytesIO()
-        with tarfile.open(fileobj=layer, mode="w", format=tarfile.PAX_FORMAT) as archive:
-            archive.addfile(member, io.BytesIO(b"{}"))
-        registry.hold_blob(inputs, gzip.compress(layer.getvalue()))
-    elif case == "header-size-out-of-range":
-        # tarfile raises OverflowError, neither a TarError nor a ValueError, for a pax header whose size is 2**63.
-        header = tarfile.TarInfo("pax")
-        header.type, header.size = tarfile.XHDTYPE, 2 ** 63
-        registry.hold_blob(inputs, gzip.compress(header.tobuf(tarfile.GNU_FORMAT)))
-    elif case != "no-record":
-        registry.hold(inputs, records[case])
-    with contextlib.redirect_stdout(io.StringIO()) as said:
-        assert not prepared.resolve(inputs, "local:tag", registry.store, tmp_path)
-    assert docker == []
-    assert "preparing it here" in said.getvalue()
-
-
-@pytest.mark.parametrize("fault", ["truncated-chunked-answer", "malformed-status-line", "nested-token-answer",
-                                   "no-answer-in-time", "file-realm"])
-def test_a_broken_answer_of_the_store_leaves_local_preparation(project, registry, docker, tmp_path, monkeypatch,
-                                                               fault):
-    inputs = identity(project)
-    registry.hold(inputs, record_of(inputs, registry.store))
-    manifest_path = f"/v2/prepared/records/manifests/{prepared.key(inputs)[7:]}"
-    if fault == "truncated-chunked-answer":
-        registry.raw[manifest_path] = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                                       b"Transfer-Encoding: chunked\r\n\r\n40\r\n{\"layers\": ")
-    elif fault == "malformed-status-line":
-        registry.raw[manifest_path] = b"HTTP/1.1 2x0 OK\r\n\r\n"
-    elif fault == "nested-token-answer":
-        # The manifest's read gets a good token, and the layer's read a token answer too deep for json to decode.
-        registry.tokens = [b'{"token": "anonymous"}', b"[" * 100_000]
-    elif fault == "file-realm":
-        # Read as the token answer, this file would give the store the token it asks for.
-        (tmp_path / "token.json").write_text('{"token": "anonymous"}')
-        registry.realm = f"file://{tmp_path}/token.json#"
-    else:
-        monkeypatch.setattr(prepared, "TIMEOUT", 0.2)
-        registry.delay[manifest_path] = 1
-    with contextlib.redirect_stdout(io.StringIO()) as said:
-        assert not prepared.resolve(inputs, "local:tag", registry.store, tmp_path)
-    assert docker == []
-    assert "is not used" in said.getvalue()
-
-
-def test_a_record_layer_is_unpacked_no_further_than_its_limit(project, registry, tmp_path):
-    inputs = identity(project)
-    member = tarfile.TarInfo(prepared.RECORD)
-    member.size = 64 * prepared.SMALL
-    packer = zlib.compressobj(wbits=31)
-    chunks = [packer.compress(member.tobuf())]
-    chunks += [packer.compress(bytes(prepared.SMALL)) for _ in range(64)]
-    blob = b"".join(chunks) + packer.flush()
-    assert len(blob) < prepared.SMALL
-    registry.hold_blob(inputs, blob)
-    tracemalloc.start()
-    try:
-        with pytest.raises(prepared.Rejected, match="unpacks to more than"):
-            prepared.read_record(registry.store, inputs)
-        peak = tracemalloc.get_traced_memory()[1]
-    finally:
-        tracemalloc.stop()
-    assert peak < 8 * prepared.SMALL
-
-
-def test_github_s_verifier_refuses_a_forged_bundle(project, registry, tmp_path):
-    if shutil.which("gh") is None:
-        pytest.skip("gh is needed: it is the verifier of every consumer")
-    inputs = identity(project)
-    registry.hold(inputs, record_of(inputs, registry.store), bundle=b'{"mediaType": "application/vnd.dev.sigstore'
-                                                                     b'.bundle.v0.3+json"}')
-    with pytest.raises(prepared.Rejected, match="gh attestation verify refused it"):
-        prepared.lookup(inputs, registry.store, tmp_path)
+    stand_in = Docker()
+    monkeypatch.setattr(check_build, "run", stand_in)
+    monkeypatch.setattr(prepared, "docker_platform", lambda: PLATFORM)
+    return stand_in
 
 
 @pytest.fixture
-def publisher_certificate(tmp_path, monkeypatch):
-    """A stand-in gh whose attestation verify gives the publisher's certificate; call it to change that certificate."""
-    certificate = {"sourceRepositoryIdentifier": prepared.PUBLISHER_REPOSITORY_ID,
-                   "sourceRepositoryOwnerIdentifier": prepared.PUBLISHER_OWNER_ID,
-                   "buildTrigger": prepared.PUBLISHER_TRIGGER, "runnerEnvironment": "github-hosted"}
-    tool = tmp_path / "bin"
-    tool.mkdir()
-    answer = tmp_path / "answer.json"
-    gh = tool / "gh"
-    gh.write_text(f'#!/bin/sh\n[ "$1 $2" = "attestation verify" ] || exit 9\ncat "{answer}"\n')
-    gh.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tool}{os.pathsep}{os.environ['PATH']}")
+def builds(monkeypatch):
+    """The builds that ran, in order: ("builder", toolchain) and ("project", builder tag, tag, token)."""
+    made = []
+    monkeypatch.setattr(check_build, "build_builder", lambda toolchain, work: made.append(("builder", toolchain)))
+    monkeypatch.setattr(check_build, "build_project", lambda job, commit, builder, tag, work, token=None:
+                        made.append(("project", builder, tag, token)))
+    return made
 
-    def write(**changes):
-        answer.write_text(json.dumps([{"verificationResult": {"signature": {
-            "certificate": {**certificate, **changes}}}}]))
 
-    write()
+@pytest.fixture
+def reuse(tmp_path, monkeypatch):
+    """Turn reuse on and name the accepted file; call it with the file's entries to write them."""
+    path = tmp_path / "accepted.json"
+    monkeypatch.setenv("OSS_VERIFY_PREPARED_STORE", "1")
+    monkeypatch.setenv("OSS_VERIFY_PREPARED_ACCEPTED", str(path))
+
+    def write(*entries):
+        path.write_text(json.dumps(list(entries)))
+        return path
+
     return write
 
 
-@pytest.mark.parametrize("field, value", [("sourceRepositoryIdentifier", "1"), ("sourceRepositoryOwnerIdentifier", "2"),
-                                          ("buildTrigger", "pull_request"), ("runnerEnvironment", "self-hosted")])
-def test_a_certificate_of_another_repository_trigger_or_runner_is_refused(tmp_path, publisher_certificate, field,
-                                                                          value):
-    prepared.verify(tmp_path / "r", tmp_path / "b")
-    publisher_certificate(**{field: value})
-    with pytest.raises(prepared.Rejected, match="not the publisher's"):
-        prepared.verify(tmp_path / "r", tmp_path / "b")
-
-
-def test_an_answer_of_the_verifier_that_is_not_utf_8_raises_rejected(tmp_path, publisher_certificate):
-    (tmp_path / "answer.json").write_bytes(b"\xff\xfe[]")
-    with pytest.raises(prepared.Rejected, match="gave no certificate"):
-        prepared.verify(tmp_path / "r", tmp_path / "b")
-
-
-def test_a_hit_for_a_repository_s_own_dockerfile_clones_and_builds_nothing(project, registry, docker, tmp_path,
-                                                                           monkeypatch):
+def test_accepted_entries_of_the_same_tag_and_hash_are_pulled_by_digest_and_nothing_is_built(
+        project, tmp_path, docker, builds, reuse, monkeypatch):
     upstream = dataclasses.replace(project, dockerfile="fuzz/Dockerfile", directory=tmp_path / "absent")
-    monkeypatch.setattr(prepared, "docker_platform", lambda: PLATFORM)
-    for name in ("clone", "build_builder", "build_project"):
-        monkeypatch.setattr(check_build, name, lambda *args, **kwargs: pytest.fail(f"{name} ran on a hit"))
-    builder_inputs = prepared.builder_inputs(TOOLCHAIN, PLATFORM)
-    project_inputs = prepared.project_inputs(upstream, commit=COMMIT, toolchain=TOOLCHAIN,
-                                             builder=prepared.key(builder_inputs), platform=PLATFORM)
-    for inputs in (builder_inputs, project_inputs):
-        registry.hold(inputs, record_of(inputs, registry.store))
+    monkeypatch.setattr(check_build, "clone", lambda *args, **kwargs: pytest.fail("a hit cloned the source"))
+    builder, project_inputs = pair(upstream)
+    reuse(entry(builder, BUILDER_DIGEST), entry(project_inputs, PROJECT_DIGEST))
     with contextlib.redirect_stdout(io.StringIO()):
-        assert prepared.prepare(upstream, COMMIT, tmp_path, TOOLCHAIN, "project:tag", store=registry.store) == \
-            check_build.builder_tag(TOOLCHAIN)
-    assert [command[:command.index("docker") + 2] for command in docker] == [
-        ("docker", "pull"), ("timeout", str(prepared.PULL_SECONDS), "docker", "pull"), ("docker", "tag")] * 2
+        builder_tag = prepared.prepare(upstream, COMMIT, tmp_path, TOOLCHAIN, "project:tag")
+    assert builder_tag == check_build.builder_tag(TOOLCHAIN)
+    assert docker.commands == pulled(BUILDER_DIGEST, builder_tag) + pulled(PROJECT_DIGEST, "project:tag")
+    assert builds == []
 
 
-def test_a_private_project_is_built_here_with_its_token(project, registry, docker, tmp_path, monkeypatch):
+@pytest.mark.parametrize("case", ["other-hash", "other-kind", "local-image-under-the-tag", "no-file", "missing-file",
+                                  "switch-off", "failed-pull", "failed-tag"])
+def test_an_image_with_no_usable_accepted_entry_of_its_tag_and_hash_is_built_here(project, tmp_path, docker, builds,
+                                                                                reuse, monkeypatch, capsys, case):
+    builder, project_inputs = pair(project)
+    builder_tag = check_build.builder_tag(TOOLCHAIN)
+    entries = [entry(builder, BUILDER_DIGEST), entry(project_inputs, PROJECT_DIGEST)]
+    if case == "other-hash":
+        # A tag that a pull request moved to an image that main built for other inputs: its label is theirs.
+        entries = [dict(found, hash="sha256:" + "9" * 64) for found in entries]
+    elif case == "other-kind":
+        entries = [dict(entries[0], tag=entries[0]["tag"].replace("builder", "project")),
+                   dict(entries[1], tag=entries[1]["tag"].replace("project", "builder"))]
+    elif case == "local-image-under-the-tag":
+        # The stand-in docker answers 0 to anything: a pull or an inspect of the tag would find an image.
+        entries = []
+    elif case == "failed-pull":
+        docker.refused = {pulled(BUILDER_DIGEST, builder_tag)[0], pulled(PROJECT_DIGEST, "project:tag")[0]}
+    elif case == "failed-tag":
+        docker.refused = {pulled(BUILDER_DIGEST, builder_tag)[1], pulled(PROJECT_DIGEST, "project:tag")[1]}
+    path = reuse(*entries)
+    if case == "no-file":
+        monkeypatch.delenv("OSS_VERIFY_PREPARED_ACCEPTED")
+    elif case == "missing-file":
+        path.unlink()
+    elif case == "switch-off":
+        monkeypatch.delenv("OSS_VERIFY_PREPARED_STORE")
+    prepared.prepare(project, COMMIT, tmp_path, TOOLCHAIN, "project:tag")
+    assert builds == [("builder", TOOLCHAIN), ("project", builder_tag, "project:tag", None)]
+    tags = (tag_for(builder), tag_for(project_inputs))
+    assert not [command for command in docker.commands for tag in tags if any(tag in part for part in command)]
+    if case in ("no-file", "missing-file"):
+        assert "OSS_VERIFY_PREPARED_ACCEPTED names no accepted file" in capsys.readouterr().out
+
+
+def test_a_rejected_project_builds_on_the_accepted_builder(project, tmp_path, docker, builds, reuse):
+    builder, _ = pair(project)
+    reuse(entry(builder, BUILDER_DIGEST))
+    with contextlib.redirect_stdout(io.StringIO()):
+        prepared.prepare(project, COMMIT, tmp_path, TOOLCHAIN, "project:tag")
+    builder_tag = check_build.builder_tag(TOOLCHAIN)
+    assert docker.commands == pulled(BUILDER_DIGEST, builder_tag)
+    assert builds == [("project", builder_tag, "project:tag", None)]
+
+
+def test_a_private_project_is_built_here_with_its_token(project, tmp_path, docker, builds, reuse):
     private = dataclasses.replace(project, repo="https://github.com/theorem-labs/cjson-ossv267")
-    monkeypatch.setattr(prepared, "docker_platform", lambda: PLATFORM)
-    built = []
-    monkeypatch.setattr(check_build, "build_builder", lambda toolchain, work: built.append("builder"))
-    monkeypatch.setattr(check_build, "build_project",
-                        lambda job, commit, builder, tag, work, token=None: built.append(("project", token)))
+    builder, _ = pair(private)
+    reuse(entry(builder, BUILDER_DIGEST))
     with contextlib.redirect_stdout(io.StringIO()):
-        prepared.prepare(private, COMMIT, tmp_path, TOOLCHAIN, "project:tag", token="t0ken", store=registry.store)
-    assert built == ["builder", ("project", "t0ken")]
-    assert not any("/records/manifests/" in path and path.endswith(prepared.key(identity(project))[7:])
-                   for path in registry.requests)
+        prepared.prepare(private, COMMIT, tmp_path, TOOLCHAIN, "project:tag", token="t0ken")
+    assert builds == [("project", check_build.builder_tag(TOOLCHAIN), "project:tag", "t0ken")]
 
 
-@pytest.mark.parametrize("value, store", [("1", prepared.STORE), ("", ""), (None, "")])
-def test_the_store_switch_turns_the_public_store_on_or_off(monkeypatch, value, store):
+MALFORMED = ["{", '{"tag": "prepared-builder-1"}', '["prepared-builder-1"]',
+             '[{"tag": "prepared-builder-1", "hash": "sha256:1", "digest": "latest"}]']
+
+
+@pytest.mark.parametrize("text", MALFORMED)
+def test_an_accepted_file_that_is_no_list_of_entries_is_a_failed_check_and_both_images_are_built_here(
+        project, tmp_path, docker, builds, reuse, capsys, text):
+    path = reuse()
+    path.write_text(text)
+    prepared.prepare(project, COMMIT, tmp_path, TOOLCHAIN, "project:tag")
+    assert builds == [("builder", TOOLCHAIN), ("project", check_build.builder_tag(TOOLCHAIN), "project:tag", None)]
+    assert docker.commands == []
+    said = capsys.readouterr().out
+    assert f"the accepted file {path}" in said and "preparing each image here" in said
+
+
+@pytest.mark.parametrize("text", MALFORMED)
+def test_produce_stops_on_an_accepted_file_that_is_no_list_of_entries(project, producer, tmp_path, monkeypatch,
+                                                                      capsys, text):
+    # Else the builder would hand over, and the publisher attest again, every image that main has published.
+    images, exported, commands = producer
+    monkeypatch.setattr(prepared, "inventory", lambda: [(project, COMMIT, TOOLCHAIN)])
+    accepted = tmp_path / "accepted.json"
+    accepted.write_text(text)
+    out = tmp_path / "out"
+    assert prepared.main(["produce", "--registry", "localhost:5000", "--out", str(out), "--accepted",
+                          str(accepted)]) == 1
+    assert f"the accepted file {accepted}" in capsys.readouterr().err
+    assert (images, exported, commands) == ({}, {}, [])
+    assert not (out / "prepared.json").exists()
+
+
+@pytest.mark.parametrize("value, on", [("1", True), ("", False), (None, False)])
+def test_the_switch_turns_reuse_on_or_off(monkeypatch, value, on):
     if value is None:
-        monkeypatch.delenv(prepared.STORE_ENV, raising=False)
+        monkeypatch.delenv("OSS_VERIFY_PREPARED_STORE", raising=False)
     else:
-        monkeypatch.setenv(prepared.STORE_ENV, value)
-    assert prepared.chosen_store() == store
+        monkeypatch.setenv("OSS_VERIFY_PREPARED_STORE", value)
+    assert prepared.chosen_store() is on
 
 
-@pytest.mark.parametrize("value", [prepared.STORE, "localhost:5000/prepared", "0", "true"])
-def test_a_store_switch_that_is_not_1_stops_the_run(monkeypatch, value):
-    # A store's address there once named the store; it must not be read as on, nor any other word as off.
-    monkeypatch.setenv(prepared.STORE_ENV, value)
-    with pytest.raises(check_build.Failed, match=prepared.STORE_ENV):
+@pytest.mark.parametrize("value", [PACKAGE, "localhost:5000/prepared", "0", "true"])
+def test_a_switch_that_is_not_1_stops_the_run(monkeypatch, value):
+    # An address there once named a store; it must not be read as on, nor any other word as off.
+    monkeypatch.setenv("OSS_VERIFY_PREPARED_STORE", value)
+    with pytest.raises(check_build.Failed, match="OSS_VERIFY_PREPARED_STORE"):
         prepared.chosen_store()
 
 
-def test_with_no_store_nothing_is_read_and_both_images_are_built(project, tmp_path, monkeypatch):
-    monkeypatch.delenv(prepared.STORE_ENV, raising=False)
-    monkeypatch.setattr(prepared, "docker_platform", lambda: pytest.fail("docker was asked with no store"))
-    built = []
-    monkeypatch.setattr(check_build, "build_builder", lambda toolchain, work: built.append("builder"))
-    monkeypatch.setattr(check_build, "build_project",
-                        lambda job, commit, builder, tag, work, token=None: built.append("project"))
+def test_with_the_switch_off_nothing_is_read_and_both_images_are_built(project, tmp_path, monkeypatch, builds):
+    monkeypatch.delenv("OSS_VERIFY_PREPARED_STORE", raising=False)
+    monkeypatch.setattr(prepared, "docker_platform", lambda: pytest.fail("docker was asked with the switch off"))
     prepared.prepare(project, COMMIT, tmp_path, TOOLCHAIN, "project:tag")
-    assert built == ["builder", "project"]
+    assert builds == [("builder", TOOLCHAIN), ("project", check_build.builder_tag(TOOLCHAIN), "project:tag", None)]
+
+
+def test_tags_lists_each_identity_of_the_inventory_once_with_its_tag_and_hash(project, tmp_path, monkeypatch):
+    other = dataclasses.replace(project, name="other", repo="https://example.org/other")
+    second = "example.org/toolchain@sha256:" + "3" * 64
+    rows = [(project, COMMIT, TOOLCHAIN), (other, COMMIT, TOOLCHAIN), (project, COMMIT, second),
+            (project, COMMIT, TOOLCHAIN)]
+    monkeypatch.setattr(prepared, "inventory", lambda: rows)
+    monkeypatch.setattr(prepared, "docker_platform", lambda: PLATFORM)
+    out = tmp_path / "list.json"
+    assert prepared.main(["tags", "--out", str(out)]) == 0
+    # Two builders, one for each toolchain, and three projects: the row listed twice is listed once.
+    identities = [*pair(project), pair(other)[1], *pair(project, second)]
+    assert len({tag_for(inputs) for inputs in identities}) == 5
+    assert json.loads(out.read_text()) == sorted(({"tag": tag_for(inputs), "hash": hash_of(inputs)}
+                                                  for inputs in identities), key=lambda listed: listed["tag"])
 
 
 @pytest.fixture
 def producer(monkeypatch):
-    """(the images that the stand-in builds made, by tag; what the stand-in export wrote, by layout; the docker
-    commands run), with docker's platform answered."""
+    """(the images that the stand-in builds made, by tag; what the stand-in export wrote, by layout; the commands
+    run), with docker's platform answered."""
     images, exported, commands = {}, {}, []
 
     def build_builder(toolchain, work):
@@ -550,17 +457,16 @@ def producer(monkeypatch):
         images[tag] = {"kind": "project", "name": job.name, "repository": job.repo, "commit": commit,
                        "builder": builder}
 
-    def export(tag, toolchain, name, registry, layout):
-        manifest = json.dumps({"schemaVersion": 2, "mediaType": prepared.MANIFEST_TYPES[0], "layers": [],
-                               "annotations": {"image": json.dumps(images.get(tag, {"pulled": tag}),
-                                                                   sort_keys=True)}}).encode()
+    def export(tag, toolchain, name, registry, layout, input_hash):
+        manifest = json.dumps({"schemaVersion": 2, "layers": [], "annotations": {
+            "image": json.dumps(images.get(tag, {"pulled": tag}), sort_keys=True)}}).encode()
         digest = "sha256:" + hashlib.sha256(manifest).hexdigest()
         (layout / "blobs" / "sha256").mkdir(parents=True, exist_ok=True)
         (layout / "blobs" / "sha256" / digest.removeprefix("sha256:")).write_bytes(manifest)
         (layout / "oci-layout").write_text('{"imageLayoutVersion": "1.0.0"}')
-        (layout / "index.json").write_text(json.dumps({"schemaVersion": 2, "manifests": [
-            {"mediaType": prepared.MANIFEST_TYPES[0], "digest": digest, "size": len(manifest)}]}))
-        exported[layout] = {"tag": tag, "toolchain": toolchain, "registry": registry}
+        (layout / "index.json").write_text(json.dumps({"schemaVersion": 2, "manifests": [{"digest": digest}]}))
+        exported[layout] = {"tag": tag, "toolchain": toolchain, "name": name, "registry": registry,
+                            "label": input_hash, "digest": digest}
         return digest
 
     monkeypatch.setattr(prepared, "docker_platform", lambda: PLATFORM)
@@ -571,92 +477,124 @@ def producer(monkeypatch):
     return images, exported, commands
 
 
-def assert_handoff(out, entries, exported):
-    """out/prepared.json is `entries`, and each entry names the layout that export wrote for it."""
-    assert json.loads((out / "prepared.json").read_text()) == entries
-    assert {out / entry["layout"] for entry in entries} == set(exported)
-    for entry in entries:
-        assert entry["key"] == prepared.key(entry["inputs"])
-        assert entry["layout"] == f"layouts/{entry['inputs']['kind']}-{entry['key'].removeprefix('sha256:')}"
-        assert entry["toolchain"] == entry["inputs"]["toolchain"] == TOOLCHAIN
-        layout = out / entry["layout"]
-        assert exported[layout]["toolchain"] == TOOLCHAIN
-        assert exported[layout]["registry"] == "localhost:5000"
-        index = json.loads((layout / "index.json").read_text())
-        assert [manifest["digest"] for manifest in index["manifests"]] == [entry["digest"]]
+def produce(tmp_path, monkeypatch, rows, *entries):
+    """Run the produce command on the inventory `rows` with an accepted file of `entries`; return its out directory."""
+    monkeypatch.setattr(prepared, "inventory", lambda: rows)
+    accepted = tmp_path / "accepted.json"
+    accepted.write_text(json.dumps(list(entries)))
+    out = tmp_path / "out"
+    assert prepared.main(["produce", "--registry", "localhost:5000", "--out", str(out), "--accepted",
+                          str(accepted)]) == 0
+    return out
 
 
-@pytest.mark.parametrize("case, held, built", [
-    ("everything-held", {"builder", "project"}, []),
-    ("held-under-another-repository", set(), ["builder", "project"]),
-    ("empty-store", set(), ["builder", "project"]),
-    ("builder-held", {"builder"}, ["project"]),
+@pytest.mark.parametrize("case, accepted, built", [
+    ("nothing-accepted", set(), ["builder", "project"]),
+    ("other-hashes", set(), ["builder", "project"]),
+    ("everything-accepted", {"builder", "project"}, []),
+    ("builder-accepted", {"builder"}, ["project"]),
+    ("project-accepted", {"project"}, ["builder"]),
     ("two-projects", set(), ["builder", "project", "project"]),
 ])
-def test_produce_prepares_and_exports_what_the_store_does_not_hold(project, registry, producer, publisher_certificate,
-                                                                   tmp_path, case, held, built):
-    """`held` is what the producer takes as held, `built` what it builds and exports, in that order."""
+def test_produce_hands_over_exactly_the_images_that_are_not_accepted(project, producer, tmp_path, monkeypatch, case,
+                                                                     accepted, built):
+    """`accepted` is what the accepted file holds, `built` what the producer builds and hands over, in that order."""
     images, exported, commands = producer
     jobs = [project] + [dataclasses.replace(project, name="other", repo="https://example.org/other")] * (
         case == "two-projects")
-    builder = prepared.builder_inputs(TOOLCHAIN, PLATFORM)
-    projects = [identity(job, builder=prepared.key(builder)) for job in jobs]
-    for inputs in (builder, *projects):
-        if inputs["kind"] in held or case == "held-under-another-repository":
-            registry.hold(inputs, record_of(inputs, registry.store))
-    if case == "held-under-another-repository":
-        publisher_certificate(sourceRepositoryIdentifier="1")
-    out = tmp_path / "out"
-    entries = prepared.produce(registry.store, "localhost:5000", out, [(job, COMMIT, TOOLCHAIN) for job in jobs])
-    assert [entry["inputs"] for entry in entries] == [inputs for inputs in (builder, *projects)
-                                                      if inputs["kind"] not in held]
-    assert len({entry["key"] for entry in entries}) == len(entries)
-    assert [images[layout["tag"]]["kind"] for layout in exported.values()] == built
-    assert {layout["tag"] for layout in exported.values()} == set(images)
-    assert_handoff(out, entries, exported)
+    identities = [pair(project)[0]] + [pair(job)[1] for job in jobs]
+    digests = {"builder": BUILDER_DIGEST, "project": PROJECT_DIGEST}
+    entries = [entry(inputs, digests[inputs["kind"]]) for inputs in identities if inputs["kind"] in accepted]
+    if case == "other-hashes":
+        entries = [entry(inputs, digests[inputs["kind"]], hash="sha256:" + "9" * 64) for inputs in identities]
+    out = produce(tmp_path, monkeypatch, [(job, COMMIT, TOOLCHAIN) for job in jobs], *entries)
+    handed = json.loads((out / "prepared.json").read_text())
+    assert handed == [{"tag": tag_for(inputs), "hash": hash_of(inputs), "kind": inputs["kind"], "inputs": inputs,
+                       "toolchain": TOOLCHAIN, "digest": exported[out / "layouts" / tag_for(inputs)]["digest"],
+                       "layout": f"layouts/{tag_for(inputs)}"}
+                      for inputs in identities if inputs["kind"] not in accepted]
+    assert [images[record["tag"]]["kind"] for record in exported.values()] == built
+    for item in handed:
+        record = exported[out / item["layout"]]
+        # Each image that is handed over carries its own input hash as its label, which its digest covers.
+        assert (record["label"], record["toolchain"], record["registry"]) == (item["hash"], TOOLCHAIN,
+                                                                              "localhost:5000")
+        index = json.loads((out / item["layout"] / "index.json").read_text())
+        assert [manifest["digest"] for manifest in index["manifests"]] == [item["digest"]]
     builder_tag = check_build.builder_tag(TOOLCHAIN)
     assert sorted(images.values(), key=repr) == sorted(
-        [{"kind": "builder", "toolchain": TOOLCHAIN}] * ("builder" not in held) +
+        [{"kind": "builder", "toolchain": TOOLCHAIN}] * ("builder" in built) +
         [{"kind": "project", "name": job.name, "repository": job.repo, "commit": COMMIT, "builder": builder_tag}
-         for job in jobs if "project" not in held], key=repr)
-    if case == "builder-held":
-        # The project image is built on the published builder, pulled, not on one built here.
-        published = f"{registry.store}/images@{IMAGE_DIGEST}"
-        assert ("timeout", str(prepared.PULL_SECONDS), "docker", "pull", published) in commands
-        assert ("docker", "tag", published, builder_tag) in commands
+         for job in jobs if "project" in built], key=repr)
+    if case == "builder-accepted":
+        # The project is built on the accepted builder, pulled by its digest, not on one built here.
+        assert all(command in commands for command in pulled(BUILDER_DIGEST, builder_tag))
+    if case == "everything-accepted":
+        assert commands == []
 
 
-def test_produce_builds_a_held_builder_that_the_store_does_not_serve(project, registry, producer,
-                                                                     publisher_certificate, tmp_path, monkeypatch,
-                                                                     capsys):
-    # A record can outlive its image (docs/build-contract.md, "The fallback"): the run goes on, as a consumer's does.
+def test_produce_builds_an_accepted_builder_that_cannot_be_pulled_and_hands_over_the_project(
+        project, producer, tmp_path, monkeypatch, capsys):
     images, exported, commands = producer
-    builder = prepared.builder_inputs(TOOLCHAIN, PLATFORM)
-    registry.hold(builder, record_of(builder, registry.store))
-    refused = ("timeout", str(prepared.PULL_SECONDS), "docker", "pull", f"{registry.store}/images@{IMAGE_DIGEST}")
+    refused = pulled(BUILDER_DIGEST, check_build.builder_tag(TOOLCHAIN))[0]
     monkeypatch.setattr(check_build, "run", lambda *argv, **kwargs: commands.append(argv) or int(argv == refused))
-    entries = prepared.produce(registry.store, "localhost:5000", tmp_path / "out", [(project, COMMIT, TOOLCHAIN)])
+    out = produce(tmp_path, monkeypatch, [(project, COMMIT, TOOLCHAIN)], entry(pair(project)[0], BUILDER_DIGEST))
     assert refused in commands
-    assert "could not be pulled: building it here" in capsys.readouterr().out
-    assert [entry["inputs"]["kind"] for entry in entries] == ["project"]
-    builder_tag = check_build.builder_tag(TOOLCHAIN)
+    assert "could not be pulled: preparing it here" in capsys.readouterr().out
+    assert [item["kind"] for item in json.loads((out / "prepared.json").read_text())] == ["project"]
     assert sorted(images.values(), key=repr) == sorted([
         {"kind": "builder", "toolchain": TOOLCHAIN},
         {"kind": "project", "name": project.name, "repository": project.repo, "commit": COMMIT,
-         "builder": builder_tag}], key=repr)
+         "builder": check_build.builder_tag(TOOLCHAIN)}], key=repr)
 
 
+@pytest.mark.parametrize("command", ["tags", "produce"])
 @pytest.mark.parametrize("fault", ["unpinned-toolchain", "private-repository"])
-def test_produce_refuses_ineligible_entries_without_exporting(project, registry, producer, tmp_path, fault):
+def test_an_ineligible_inventory_row_stops_tags_and_produce(project, producer, tmp_path, monkeypatch, capsys,
+                                                           command, fault):
     images, exported, _ = producer
     toolchain = TOOLCHAIN
     if fault == "unpinned-toolchain":
         toolchain = "example.org/toolchain:latest"
     else:
         project = dataclasses.replace(project, repo="https://github.com/theorem-labs/model-gateway")
+    monkeypatch.setattr(prepared, "inventory", lambda: [(project, COMMIT, toolchain)])
+    accepted = tmp_path / "accepted.json"
+    accepted.write_text("[]")
     out = tmp_path / "out"
-    with pytest.raises(check_build.Failed, match="not eligible for the public store"):
-        prepared.produce(registry.store, "localhost:5000", out, [(project, COMMIT, toolchain)])
-    assert images == {}
-    assert exported == {}
-    assert not (out / "prepared.json").exists()
+    argv = ["tags", "--out", str(out)] if command == "tags" else [
+        "produce", "--registry", "localhost:5000", "--out", str(out), "--accepted", str(accepted)]
+    assert prepared.main(argv) == 1
+    assert "demo is not eligible for a public prepared image" in capsys.readouterr().err
+    assert (images, exported) == ({}, {})
+    assert not (out if command == "tags" else out / "prepared.json").exists()
+
+
+def test_export_labels_the_rebased_image_with_its_input_hash_and_returns_the_labelled_digest(tmp_path, monkeypatch):
+    commands = []
+    rebased = "localhost:5000/prepared/image@sha256:" + "a" * 64
+    labelled = "localhost:5000/prepared/image@sha256:" + "b" * 64
+    toolchain_layer = "c" * 64
+    answers = {"rebase": rebased + "\n", "mutate": labelled + "\n",
+               "manifest": json.dumps({"layers": [{"digest": f"sha256:{toolchain_layer}"}]})}
+
+    def output(*argv, **options):
+        commands.append(argv)
+        return answers[argv[1]]
+
+    monkeypatch.setattr(check_build, "run", lambda *argv, **options: commands.append(argv) or 0)
+    monkeypatch.setattr(check_build, "output", output)
+    layout = tmp_path / "layout"
+    (layout / "blobs" / "sha256").mkdir(parents=True)
+    (layout / "blobs" / "sha256" / toolchain_layer).write_bytes(b"a layer of the toolchain")
+    input_hash = "sha256:" + "d" * 64
+    assert prepared.export("local:tag", TOOLCHAIN, "prepared-builder-" + "d" * 64, "localhost:5000", layout,
+                           input_hash) == "sha256:" + "b" * 64
+    verbs = [command[1] for command in commands if command[0] == "crane"]
+    assert verbs.index("rebase") < verbs.index("mutate") < verbs.index("pull")
+    [mutate] = [command for command in commands if command[:2] == ("crane", "mutate")]
+    assert mutate[2] == rebased
+    assert mutate[mutate.index("--label") + 1] == f"oss-verify.prepared.input-hash={input_hash}"
+    [pull] = [command for command in commands if command[:2] == ("crane", "pull")]
+    assert pull[-2:] == (labelled, str(layout))
+    assert not (layout / "blobs" / "sha256" / toolchain_layer).exists()

@@ -15,7 +15,6 @@ import shutil
 import subprocess
 import sys
 import threading
-import time
 
 import pytest
 import yaml
@@ -53,6 +52,10 @@ TOOLCHAIN_ENV = [
     "OFT_DEP_CFLAGS=-march=rv64g -mabi=lp64d -Os -g -ffunction-sections -fdata-sections -fno-stack-protector -fPIC",
     "OFT_DEP_CXX=/opt/oft/bin/riscv64-linux-musl-clang++-plain",
 ]
+# What --twice prints before its second round, and after it when the two rounds give the same bytes.
+SECOND_ROUND = "--twice: compile again in fresh containers from the same project image"
+IDENTICAL = ("Two fresh compilations from one prepared project image produced identical published binaries, programs "
+             "and link maps.")
 
 
 def entries(sha256s):
@@ -195,16 +198,18 @@ class TestTwice(Project):
             binaries(self.work / "twice" / "out", second)
             return ["demo_fuzzer"], second
 
-        code, _, _ = self.main(["--twice"], compile_all)
+        code, output, _ = self.main(["--twice"], compile_all)
         # While the second round ran, the manifest had no rebuild block yet.
         assert len(calls) == 2
         assert "rebuild" not in calls[1]
         data = yaml.safe_load((self.work / "manifest.yaml").read_text())
-        return code, data
+        return code, data, output.splitlines()
 
     def test_identical(self):
-        code, data = self.check(entries(["1" * 64, "2" * 64, "3" * 64, "4" * 64]))
+        code, data, lines = self.check(entries(["1" * 64, "2" * 64, "3" * 64, "4" * 64]))
         assert code == 0
+        assert any(line.endswith(SECOND_ROUND) for line in lines)
+        assert lines.count(IDENTICAL) == 1
         assert list(data)[-1] == "rebuild"
         rebuild = data["rebuild"]
         assert rebuild["result"] == "identical"
@@ -230,8 +235,9 @@ class TestTwice(Project):
         assert "which the builder cannot build yet" in str(stop.value.code)
 
     def test_differs(self):
-        code, data = self.check(entries(["1" * 64, "e" * 64, "3" * 64, "4" * 64]))
+        code, data, lines = self.check(entries(["1" * 64, "e" * 64, "3" * 64, "4" * 64]))
         assert code == check_tool.DIFFERENT
+        assert IDENTICAL not in lines
         assert data["rebuild"]["result"] == "differs"
         assert data["rebuild"]["targets"]["demo_fuzzer"]["builds"]["ubsan"]["sha256"] == "e" * 64
         assert data["targets"]["demo_fuzzer"]["builds"]["ubsan"]["sha256"] == "2" * 64
@@ -401,7 +407,7 @@ class TestProgram(Project):
         second = f"second build: out/hello/hello sha256 {self.PIN}"
         assert lines.count(second) == 1
         # After the comparison of the two builds, and before the lock's.
-        compared = [n for n, line in enumerate(lines) if line.startswith("Two fresh compilations")]
+        compared = [n for n, line in enumerate(lines) if line == IDENTICAL]
         locked = [n for n, line in enumerate(lines) if line.startswith("matches the lock:")]
         assert len(compared) == len(locked) == 1
         assert compared[0] < lines.index(second) < locked[0]

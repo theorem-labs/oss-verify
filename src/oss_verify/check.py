@@ -48,15 +48,17 @@ It runs these steps:
     3. Resolve repo#ref to a full commit id (git ls-remote), unless the ref is one. With --lock, the lock's commit.
     4. Prepare the builder image (infra/base-builder, FROM a toolchain image: the lock's, with --lock; else the newest
        for the project's language in infra/toolchains.tsv, docs/build-contract.md, "Toolchains"). With
-       OSS_VERIFY_PREPARED_STORE=1, which turns the prepared-image store on, pull the store's image for the same
-       inputs instead, by digest, once GitHub's verifier and the record's inputs accept it (docs/build-contract.md,
-       "Prepared images"); else build it here.
-    5. Prepare the project image the same way: from the store when it holds a verified preparation of the same inputs,
-       else build the project's Dockerfile on the builder with --build-arg COMMIT=<commit> (and REPO, BASE_BUILDER).
+       OSS_VERIFY_PREPARED_STORE=1, which turns reuse of prepared images on, pull the image of the same inputs
+       instead, by its digest, when the accepted file that OSS_VERIFY_PREPARED_ACCEPTED names holds an entry of its
+       tag and input hash. .github/scripts/prepared-images-verify writes that file, and lists in it only a digest
+       that the publisher on main attested and whose label is that input hash (docs/build-contract.md, "Prepared
+       images"). Else build it here.
+    5. Prepare the project image the same way: from an accepted entry of its own tag and input hash, else build the
+       project's Dockerfile on the builder with --build-arg COMMIT=<commit> (and REPO, BASE_BUILDER).
        The network is available. The build context is projects/<name>/, or your repository at that commit if
-       dockerfile: is set. A private library is never taken from the store: its token goes with the build as the
-       BuildKit secret oss-verify-git-token, which its Dockerfile mounts on the fetch step; it is in no build argument,
-       no layer and no log.
+       dockerfile: is set. A private library is never taken from a prepared image: its token goes with the build as
+       the BuildKit secret oss-verify-git-token, which its Dockerfile mounts on the fetch step; it is in no build
+       argument, no layer and no log.
     6. Run `compile` once per build, each in a fresh container with no network (docker run --network=none). With
        --checks, the first build also records each fuzz target's link (infra/base-builder/link-fuzz-target). With
        --layout-out, each build records them, with the functions each link wraps (OV_LAYOUT=1). With --base-layout,
@@ -223,7 +225,7 @@ def ubsan_settings(job, toolchain):
 
 
 def prepare(job, commit, work, toolchain, token=None):
-    """Prepare one project image, from the prepared-image store when it holds a trusted preparation of the same inputs
+    """Prepare one project image, from the accepted prepared image of the same inputs when reuse is on
     (src/oss_verify/prepared.py). Record its tag in the work directory before building so failed builds remain
     eligible for cleanup."""
     builder = check_build.builder_tag(toolchain)
@@ -373,7 +375,7 @@ def main(argv=None):
     parser.add_argument("--build", action="append", choices=list(validate.BUILDS), help="only this build (repeatable)")
     parser.add_argument("--twice", action="store_true",
                         help="Compile each selected build twice in fresh containers from one prepared project image "
-                             "and compare the published binaries.")
+                             "and compare the published binaries, programs and link maps.")
     parser.add_argument("--lock", type=pathlib.Path, action="append",
                         help="compare with this lock (a manifest or a harness.yaml); repeatable")
     parser.add_argument("--toolchain", help="build FROM this toolchain image (default: the lock's, else the newest)")
@@ -556,7 +558,7 @@ def main(argv=None):
             say(f"\nTHE SECOND COMPILATION FAILED: {failure}")
             return 1
         # The rebuild block is written only now, after the comparison, and also when the builds differ.
-        data["rebuild"], differences, matched = manifest.rebuild(
+        data["rebuild"], differences, _ = manifest.rebuild(
             entries, again, targets_again, host=socket.gethostname(),
             at=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             builder=data["builder"], builds=job.builds, programs=programs,
@@ -568,8 +570,8 @@ def main(argv=None):
                 + "\n  ".join(differences))
             code = DIFFERENT
         else:
-            say(f"\nTwo fresh compilations from one prepared project image produced the same bytes in all {matched} "
-                "published binaries.")
+            say("\nTwo fresh compilations from one prepared project image produced identical published binaries, "
+                "programs and link maps.")
         if job.programs is not None:
             # The log holds the SHA-256 of each program of the second build; the first build's are listed above.
             for target in targets_again:

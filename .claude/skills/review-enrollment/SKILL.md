@@ -25,7 +25,7 @@ The workflow gives you these values. If one is missing, get it with the command.
 | the build output | the log of `uv run oss-verify check --no-shell --twice` (two fresh compilations from one prepared project image), its step summary, `manifest.yaml`, and `out/<target>/<target>.<build>` if the workflow keeps it | the log: `gh run view <run> --log`, from the `build` row of `statusCheckRollup` (the `project-builds` row collects the build, the record and the results) |
 
 Where the build output gives each binary's file size, `.text` size, linkage and sha256:
-- the log: one line per binary, `out/<target>/<file>  N bytes  M .text  static  sha256 ...`; the commit in its `<ref> is <commit>` line, and the second fresh compilation's result in its last line. This compares neither image preparation, its downloads nor Dockerfile reproducibility;
+- the log: one line per binary, `out/<target>/<file>  N bytes  M .text  static  sha256 ...`; the commit in its `<ref> is <commit>` line; and, when the two fresh compilations agree, the line `Two fresh compilations from one prepared project image produced identical published binaries, programs and link maps.` (check C3). This compares neither image preparation, its downloads nor Dockerfile reproducibility;
 - the Build check's step summary: a table of target, build, file bytes, `.text` bytes and static;
 - `manifest.yaml`: `targets.<target>.builds.<build>.bytes`, `layout.<target>.<build>.text_bytes` and `.static`, and `repo`, `ref`, `commit` (the commit the build fetched) and `rebuild.result`.
 
@@ -56,7 +56,7 @@ In the review job (Claude Code, through `anthropics/claude-code-action`), these 
 | check B's comparison, and the template's history | `$IN/checklist.txt`, `$IN/template-history.txt` |
 | `uv run oss-verify validate "$DIR"` (C2) | `$IN/validate.txt` |
 | the checks of the pull request | `$IN/checks.json` |
-| the build result (C3) and each binary's size and linkage (D1, D2) | `$IN/build/result.md` and `$IN/build/binaries.md`, the Build check's step summary |
+| the build result (C3) and each binary's size and linkage (D1, D2) | `$IN/build/result.md`, the Build check's result line, which says whether two fresh compilations from one prepared project image produced identical published binaries, programs and link maps; and `$IN/build/binaries.md`, the Build check's step summary |
 | the reach and breakage measurements (F3, F4), and the table "The checks of the binaries" with "What each failure is" under it (D3) | `$IN/build/checks.md`, the report of `uv run oss-verify check --checks` |
 | the repository's facts: `git ls-remote`, the contributors, the comparisons of G1, and its pull requests | `$IN/repository.txt` |
 | the seed corpora (F3) | `$IN/seeds/<target>.listing.txt` (`unzip -l`) and `$IN/seeds/<target>.hex.txt` (the first 512 bytes of each of the first 200 inputs; an input that is not read, such as one that is not stored or deflated, has a line that says why, and a zip that cannot be opened has one such line alone) |
