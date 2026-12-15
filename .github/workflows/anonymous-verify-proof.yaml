@@ -1,0 +1,66 @@
+# Copyright 2026 Theorem Labs, PBC
+# SPDX-License-Identifier: Apache-2.0
+#
+# A one-time proof for OSSV-1217, removed in the next commit of this pull request. With no token and no identity
+# token, it fetches by digest the manifest of a public image and the attestation bundle that its own publisher stored in
+# ghcr.io (the referrers tag schema), and runs gh attestation verify on the two files: under that publisher's identity,
+# then under the prepared-images publisher's identity, which must refuse it.
+name: Anonymous verify proof
+on:
+  pull_request:
+    paths:
+      - .github/workflows/anonymous-verify-proof.yaml
+permissions: {}
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Fetch the manifest and the bundle anonymously
+        run: |
+          set -euo pipefail
+          python3 - <<'EOF'
+          import hashlib, json, urllib.request
+          REPO = "actions/actions-runner"
+          SUBJECT = "sha256:831a2607a2618e4b79d9323b4c72330f3861768a061c2b92a845e9d214d80e5b"
+          ACCEPT = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json"
+          with urllib.request.urlopen(f"https://ghcr.io/token?scope=repository:{REPO}:pull&service=ghcr.io") as r:
+              token = json.load(r)["token"]
+          def get(path, accept=ACCEPT):
+              req = urllib.request.Request(f"https://ghcr.io/v2/{REPO}/{path}",
+                                           headers={"Authorization": f"Bearer {token}", "Accept": accept})
+              with urllib.request.urlopen(req) as r:
+                  return r.read()
+          manifest = get(f"manifests/{SUBJECT}")
+          assert "sha256:" + hashlib.sha256(manifest).hexdigest() == SUBJECT
+          open("manifest.json", "wb").write(manifest)
+          index = json.loads(get(f"manifests/sha256-{SUBJECT[7:]}"))
+          for n, entry in enumerate(index["manifests"]):
+              print("referrer", n, entry["digest"], entry.get("artifactType"))
+              layer = json.loads(get(f"manifests/{entry['digest']}"))["layers"][0]
+              bundle = get(f"blobs/{layer['digest']}", accept="*/*")
+              assert "sha256:" + hashlib.sha256(bundle).hexdigest() == layer["digest"]
+              open(f"bundle-{n}.json", "wb").write(bundle)
+          print("manifest sha256:", hashlib.sha256(manifest).hexdigest())
+          EOF
+          ls -l manifest.json bundle-*.json
+      - name: Verify with no token, under the publisher's identity and under ours
+        run: |
+          set -uo pipefail
+          unset GH_TOKEN GITHUB_TOKEN
+          echo "ACTIONS_ID_TOKEN_REQUEST_URL is ${ACTIONS_ID_TOKEN_REQUEST_URL:+set}${ACTIONS_ID_TOKEN_REQUEST_URL:-unset}"
+          gh --version
+          gh auth status 2>&1 | head -3
+          echo "== under actions/runner's release workflow"
+          gh attestation verify manifest.json --bundle bundle-0.json --repo actions/runner \
+            --cert-identity https://github.com/actions/runner/.github/workflows/release.yml@refs/heads/releases/m323 \
+            --source-ref refs/heads/releases/m323
+          accepted=$?
+          echo "exit=$accepted"
+          echo "== under the prepared-images publisher on main"
+          gh attestation verify manifest.json --bundle bundle-0.json --repo theorem-labs/oss-verify \
+            --cert-identity https://github.com/theorem-labs/oss-verify/.github/workflows/prepared-images-publish.yaml@refs/heads/main \
+            --source-ref refs/heads/main
+          refused=$?
+          echo "exit=$refused"
+          [ "$accepted" -eq 0 ] && [ "$refused" -ne 0 ]
