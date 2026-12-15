@@ -13,7 +13,8 @@ hands each image that the verify step did not accept, labelled with its input ha
 checks where an image comes from: the owned step .github/scripts/prepared-images-verify reads the list that `tags`
 writes, checks the publisher's attestation and the label of each tag's digest, and writes the accepted file. A run
 pulls an image only by the digest of an accepted entry whose tag and input hash are those it computed itself, and
-builds any other image here: a prepared image never replaces a compilation, and nothing here writes to the registry.
+builds here each other image that it needs, which is no builder when the project image is accepted: a prepared image
+never replaces a compilation, and nothing here writes to the registry.
 
     python3 -P -m oss_verify.prepared tags --out LIST
     python3 -P -m oss_verify.prepared produce --registry localhost:5000 --out DIR --accepted ACCEPTED
@@ -149,9 +150,12 @@ def chosen_store():
 
 
 def prepare(job, commit, work, toolchain, tag, token=None):
-    """The builder image and `job`'s project image `tag` at `commit`. With the switch on (chosen_store), each comes
-    from the accepted file that ACCEPTED_ENV names, by the digest of the entry whose tag and input hash are its own;
-    else, and with no such file or one that cannot be read, it is built here. Return the builder's tag."""
+    """`job`'s project image `tag` at `commit`. With the switch on (chosen_store), it, or else the builder that it is
+    built on, comes from the accepted file that ACCEPTED_ENV names, by the digest of the entry whose tag and input hash
+    are its own; else, and with no such file or one that cannot be read, each is built here. Return the id of the
+    builder that the project image was built on, read before another run on this engine can move the builder's shared
+    tag; or None when the project image came from an accepted entry: it stands on the builder that the publisher used,
+    whose digest need not be the builder entry's now, and this run prepares none."""
     entries = None
     if chosen_store():
         path = os.environ.get(ACCEPTED_ENV, "")
@@ -165,13 +169,14 @@ def prepare(job, commit, work, toolchain, tag, token=None):
     platform = docker_platform() if entries is not None else ""
     builder = check_build.builder_tag(toolchain)
     builder_identity = builder_inputs(toolchain, platform) if entries is not None else None
-    if not use_accepted(builder_identity, entries, builder):
-        check_build.build_builder(toolchain, work=work)
     project_identity = project_inputs(job, commit=commit, toolchain=toolchain, builder=key(builder_identity),
                                       platform=platform)
-    if not use_accepted(project_identity, entries, tag):
-        check_build.build_project(job, commit, builder, tag, work, token=token)
-    return builder
+    if use_accepted(project_identity, entries, tag):
+        return None
+    if not use_accepted(builder_identity, entries, builder):
+        check_build.build_builder(toolchain, work=work)
+    check_build.build_project(job, commit, builder, tag, work, token=token)
+    return check_build.image_id(builder)
 
 
 # ── the producer ─────────────────────────────────────────────────────────────────────────────────────────────────────

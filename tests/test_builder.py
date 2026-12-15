@@ -26,6 +26,7 @@ its job make.
 import contextlib
 import dataclasses
 import io
+import json
 import os
 import pathlib
 import re
@@ -266,7 +267,7 @@ class Builder(unittest.TestCase):
         cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", TAG], capture_output=True)
         cls.work = pathlib.Path(cls.scratch.name)
         cls.job, commit = inventory_job("example", check_build.newest_toolchain(), builds=BUILDS)
-        cls.builder = prepared.prepare(cls.job, commit, cls.work, check_build.newest_toolchain(), TAG)
+        prepared.prepare(cls.job, commit, cls.work, check_build.newest_toolchain(), TAG)
         cls.raw = {build: cls.work / "raw" / build for build in BUILDS}
         compile_builds(TAG, cls.raw, check_build.work_label(cls.work))
         cls.found = {build: manifest.discover(directory) for build, directory in cls.raw.items()}
@@ -337,6 +338,12 @@ class Builder(unittest.TestCase):
                 self.assertEqual(data["rebuild"]["builds"], selected)
                 self.assertEqual(data["rebuild"]["result"], "identical")
                 self.assertEqual(data["rebuild"]["builder"], data["builder"])
+                # The builder that the manifest names is the base of the project image that ran: its layers start it.
+                base, image = (json.loads(subprocess.run(
+                    ["docker", "image", "inspect", "--format", "{{json .RootFS.Layers}}", reference],
+                    capture_output=True, text=True, check=True, timeout=60).stdout)
+                    for reference in (data["builder"]["image"], data["builder"]["project_image"]))
+                self.assertEqual(image[:len(base)], base)
                 self.assertEqual(sorted(path.name for path in tree.iterdir()), selected)
                 self.assertEqual(sorted(path.name for path in (work / "twice" / "raw").iterdir()), selected)
                 for build in selected:

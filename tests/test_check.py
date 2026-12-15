@@ -163,15 +163,15 @@ class Project:
         (self.project / "build.sh").write_text("#!/bin/bash\n")
         self.work = tmp_path / "work"
 
-    def main(self, options, compile_all):
-        """Run oss-verify check with these options, one prepared project image and compile_all in place of the
-        compilations: (exit code, output, errors)."""
+    def main(self, options, compile_all, builder_image="sha256:builder"):
+        """Run oss-verify check with these options, one prepared project image on the builder `builder_image` and
+        compile_all in place of the compilations: (exit code, output, errors)."""
         argv = ["oss-verify", "--no-shell", "--toolchain", TOOLCHAIN, "--dir", str(self.work), *options,
                 str(self.project)]
         with contextlib.ExitStack() as stack:
             patch = stack.enter_context(pytest.MonkeyPatch.context())
             patch.setattr(sys, "argv", argv)
-            patch.setattr(check_tool, "prepare", lambda *args, **kwargs: ("builder", "project"))
+            patch.setattr(check_tool, "prepare", lambda *args, **kwargs: (builder_image, "project"))
             patch.setattr(check_tool, "compile_all", compile_all)
             patch.setattr(check_build, "resolve", lambda repo, ref, token=None: COMMIT)
             patch.setattr(check_build, "image_id", lambda tag: f"sha256:{tag}")
@@ -225,6 +225,17 @@ class TestTwice(Project):
                                    "project_image": "sha256:project"}
         assert data["targets"] == {"demo_fuzzer": {"builds": FIRST["demo_fuzzer"]}}
         assert manifest.load_lock(self.work / "manifest.yaml")[0] == COMMIT
+
+    def test_a_project_image_from_an_accepted_entry_names_no_builder(self):
+        # prepare gives no builder for an accepted project image, which stands on the builder that the publisher used.
+        def compile_all(*args, **kwargs):
+            binaries(self.work / "out", FIRST)
+            return ["demo_fuzzer"], FIRST
+
+        code, _, _ = self.main([], compile_all, builder_image=None)
+        assert code == 0
+        data = yaml.safe_load((self.work / "manifest.yaml").read_text())
+        assert data["builder"] == {"toolchain": TOOLCHAIN, "image": None, "project_image": "sha256:project"}
 
     def test_a_language_with_no_builder_yet(self, monkeypatch):
         text = (self.project / "project.yaml").read_text().replace("language: c", "language: javascript")

@@ -46,15 +46,17 @@ It runs these steps:
        repository and this one build (infra/github-read-token, or OSS_VERIFY_GIT_TOKEN_COMMAND). Every other
        library is read with no credential at all, as it always has been.
     3. Resolve repo#ref to a full commit id (git ls-remote), unless the ref is one. With --lock, the lock's commit.
-    4. Prepare the builder image (infra/base-builder, FROM a toolchain image: the lock's, with --lock; else the newest
-       for the project's language in infra/toolchains.tsv, docs/build-contract.md, "Toolchains"). With
-       OSS_VERIFY_PREPARED_STORE=1, which turns reuse of prepared images on, pull the image of the same inputs
-       instead, by its digest, when the accepted file that OSS_VERIFY_PREPARED_ACCEPTED names holds an entry of its
-       tag and input hash. .github/scripts/prepared-images-verify writes that file, and lists in it only a digest
-       that the publisher on main attested and whose label is that input hash (docs/build-contract.md, "Prepared
-       images"). Else build it here.
-    5. Prepare the project image the same way: from an accepted entry of its own tag and input hash, else build the
-       project's Dockerfile on the builder with --build-arg COMMIT=<commit> (and REPO, BASE_BUILDER).
+    4. Unless step 5 takes the project image from an accepted entry, prepare the builder image (infra/base-builder,
+       FROM a toolchain image: the lock's, with --lock; else the newest for the project's language in
+       infra/toolchains.tsv, docs/build-contract.md, "Toolchains"). With OSS_VERIFY_PREPARED_STORE=1, which turns
+       reuse of prepared images on, pull the image of the same inputs instead, by its digest, when the accepted file
+       that OSS_VERIFY_PREPARED_ACCEPTED names holds an entry of its tag and input hash.
+       .github/scripts/prepared-images-verify writes that file, and lists in it only a digest that the publisher on
+       main attested and whose label is that input hash (docs/build-contract.md, "Prepared images"). Else build it
+       here.
+    5. Prepare the project image the same way: from an accepted entry of its own tag and input hash, whose builder
+       is the publisher's, and manifest.yaml then names no builder image; else build the project's Dockerfile on the
+       builder with --build-arg COMMIT=<commit> (and REPO, BASE_BUILDER).
        The network is available. The build context is projects/<name>/, or your repository at that commit if
        dockerfile: is set. A private library is never taken from a prepared image: its token goes with the build as
        the BuildKit secret oss-verify-git-token, which its Dockerfile mounts on the fetch step; it is in no build
@@ -74,12 +76,12 @@ It runs these steps:
        project.yaml lists, and the link map that its entry names, from the plain build's $OUT instead: the file as the
        build wrote it, nothing stripped, as out/<name>/<name> and out/<name>/<link map>. Stop, with exit code 1, if
        $OUT does not hold one, or if a listed file is not an executable ELF file.
-    8. Write manifest.yaml: the repository, ref and commit, this repository's commit, the builder and the toolchain
-       image it was built FROM, the git checkouts in the image, and the file, size and SHA-256 of every target in
-       every build, with the .text size and linkage of each one (and, for a program, the mark kind: program and the
-       SHA-256 of its link map). List each binary with these values; stop if one is not statically linked. Then
-       compare each program with the SHA-256 that project.yaml pins: a program that is not that file is named, and
-       the exit code is 3, but the check goes on.
+    8. Write manifest.yaml: the repository, ref and commit, this repository's commit, the builder (none for an
+       accepted project image) and the toolchain image it was built FROM, the git checkouts in the image, and the
+       file, size and SHA-256 of every target in every build, with the .text size and linkage of each one (and, for
+       a program, the mark kind: program and the SHA-256 of its link map). List each binary with these values; stop
+       if one is not statically linked. Then compare each program with the SHA-256 that project.yaml pins: a program
+       that is not that file is named, and the exit code is 3, but the check goes on.
     9. With --layout-out, write the layout tree of the build to <dir> (python3 infra/base-builder/layout.py collect,
        on the $OUT in raw/ of each build of this run alone); stop, with exit code 1, if it cannot be written, though
        the build succeeded. Before anything is built, a <dir> that is there and is not an empty directory, or that is
@@ -227,12 +229,10 @@ def ubsan_settings(job, toolchain):
 def prepare(job, commit, work, toolchain, token=None):
     """Prepare one project image, from the accepted prepared image of the same inputs when reuse is on
     (src/oss_verify/prepared.py). Record its tag in the work directory before building so failed builds remain
-    eligible for cleanup."""
-    builder = check_build.builder_tag(toolchain)
-    tag = check_build.project_tag(job, commit, builder, work)
+    eligible for cleanup. Return the id of the builder that it is built on, None for an accepted image, and its tag."""
+    tag = check_build.project_tag(job, commit, check_build.builder_tag(toolchain), work)
     check_build.record_image(work / check_build.IMAGES, tag)
-    prepared.prepare(job, commit, work, toolchain, tag, token=token)
-    return builder, tag
+    return prepared.prepare(job, commit, work, toolchain, tag, token=token), tag
 
 
 @contextlib.contextmanager
@@ -488,7 +488,7 @@ def main(argv=None):
             commit = check_build.resolve(job.repo, job.ref, token)
             say(f"{job.ref or 'the default branch'} is {commit}")
         say(f"toolchain: {toolchain} ({why})")
-        builder, tag = prepare(job, commit, work, toolchain, token=token)
+        builder_image, tag = prepare(job, commit, work, toolchain, token=token)
         targets, entries = compile_all(
             job, tag, work, toolchain, work, record=bool(options.checks), layout=with_layout,
             base_layout=options.base_layout)
@@ -502,8 +502,7 @@ def main(argv=None):
     link_maps = manifest.link_maps(work / "out", job.programs or [])
     data = manifest.manifest(
         project=job.name, repo=job.repo, ref=job.ref, commit=commit, oss_verify=check_build.oss_verify_state(job),
-        builder={"toolchain": toolchain, "image": check_build.image_id(builder),
-                 "project_image": check_build.image_id(tag)},
+        builder={"toolchain": toolchain, "image": builder_image, "project_image": check_build.image_id(tag)},
         sources=check_build.sources(tag, labels=check_build.work_label(work)), builds=job.builds, targets=targets,
         entries=entries, layouts=layouts, programs=programs, link_maps=link_maps,
     )

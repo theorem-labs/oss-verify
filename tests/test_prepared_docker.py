@@ -20,6 +20,7 @@ import urllib.request
 
 import pytest
 
+from oss_verify import check as check_tool
 from oss_verify import check_build, prepared
 from prepared_authority import BUNDLE_TYPE, Authority
 from test_builder import docker_ready
@@ -118,32 +119,38 @@ class TestPublication:
         monkeypatch.setattr(prepared, "PACKAGE", PACKAGE)
         # The builder hands over nothing that the verify step accepted.
         assert prepared.produce(REGISTRY, self.work / "again", [self.row], accepted) == []
-        # A consumer builds nothing: each image comes by the digest of its accepted entry.
+        # A consumer builds nothing and prepares no builder: the project image comes by the digest of its accepted
+        # entry, whether the builder's entry is accepted too or not.
         job, commit, toolchain = self.row
-        tag = f"oss-verify-test/prepared-consumer:{os.getpid()}"
+        project = next(entry for entry in self.entries if entry["kind"] == "project")
+        (self.work / "project-alone.json").write_text(json.dumps([entry for entry in accepted
+                                                                  if entry["tag"] == project["tag"]]))
 
         # build_builder and build_project are steps of prepared.recipe(): a stand-in for either changes the identity.
         run = check_build.run
 
         def built(*argv, **kwargs):
             if argv[:2] == ("docker", "build") and "-t" in argv:
-                raise AssertionError(f"a consumer built an image that the verify step accepted: {argv}")
+                raise AssertionError(f"a consumer whose project image was accepted built an image: {argv}")
             return run(*argv, **kwargs)
 
         monkeypatch.setattr(check_build, "run", built)
         monkeypatch.setenv(prepared.STORE_ENV, "1")
-        monkeypatch.setenv(prepared.ACCEPTED_ENV, str(self.work / "accepted.json"))
-        try:
-            prepared.prepare(job, commit, self.work / "consumer", toolchain, tag)
-            project = next(entry for entry in self.entries if entry["kind"] == "project")
-            ids = [subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", reference], capture_output=True,
-                                  text=True, check=True, timeout=60).stdout.strip()
-                   for reference in (tag, f"{PACKAGE}@{project['digest']}")]
-            assert ids[0] == ids[1]
-        finally:
-            subprocess.run(["docker", "image", "rm", "--force", tag], capture_output=True, timeout=600)
+        for name in ("accepted.json", "project-alone.json"):
+            monkeypatch.setenv(prepared.ACCEPTED_ENV, str(self.work / name))
+            work = self.work / f"consumer-{name}"
+            work.mkdir()
+            builder_image, tag = check_tool.prepare(job, commit, work, toolchain)
+            try:
+                assert builder_image is None, name
+                ids = [subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", reference],
+                                      capture_output=True, text=True, check=True, timeout=60).stdout.strip()
+                       for reference in (tag, f"{PACKAGE}@{project['digest']}")]
+                assert ids[0] == ids[1], name
+            finally:
+                subprocess.run(["docker", "image", "rm", "--force", tag], capture_output=True, timeout=600)
         # The consumer's engine holds the toolchain from its own registry: each of its layers is already there. The
-        # project image, whose one local tag is gone, is pulled again: prepare gave the builder the shared builder tag.
+        # project image, whose local tags are gone, is pulled again.
         subprocess.run(["docker", "image", "rm", "--force", f"{PACKAGE}@{project['digest']}"], capture_output=True,
                        timeout=600)
         pulled = subprocess.run(["docker", "pull", f"{PACKAGE}@{project['digest']}"], capture_output=True, text=True,

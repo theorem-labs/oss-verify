@@ -275,6 +275,7 @@ class Docker:
 def docker(monkeypatch):
     stand_in = Docker()
     monkeypatch.setattr(check_build, "run", stand_in)
+    monkeypatch.setattr(check_build, "image_id", lambda tag: f"id of {tag}")
     monkeypatch.setattr(prepared, "docker_platform", lambda: PLATFORM)
     return stand_in
 
@@ -303,16 +304,18 @@ def reuse(tmp_path, monkeypatch):
     return write
 
 
-def test_accepted_entries_of_the_same_tag_and_hash_are_pulled_by_digest_and_nothing_is_built(
-        project, tmp_path, docker, builds, reuse, monkeypatch):
+@pytest.mark.parametrize("builder_accepted", [True, False], ids=["both-accepted", "project-alone-accepted"])
+def test_an_accepted_project_image_is_pulled_by_digest_and_no_builder_is_prepared(
+        project, tmp_path, docker, builds, reuse, monkeypatch, builder_accepted):
     upstream = dataclasses.replace(project, dockerfile="fuzz/Dockerfile", directory=tmp_path / "absent")
     monkeypatch.setattr(check_build, "clone", lambda *args, **kwargs: pytest.fail("a hit cloned the source"))
     builder, project_inputs = pair(upstream)
-    reuse(entry(builder, BUILDER_DIGEST), entry(project_inputs, PROJECT_DIGEST))
+    reuse(*[entry(builder, BUILDER_DIGEST)][:builder_accepted], entry(project_inputs, PROJECT_DIGEST))
     with contextlib.redirect_stdout(io.StringIO()):
-        builder_tag = prepared.prepare(upstream, COMMIT, tmp_path, TOOLCHAIN, "project:tag")
-    assert builder_tag == check_build.builder_tag(TOOLCHAIN)
-    assert docker.commands == pulled(BUILDER_DIGEST, builder_tag) + pulled(PROJECT_DIGEST, "project:tag")
+        builder_image = prepared.prepare(upstream, COMMIT, tmp_path, TOOLCHAIN, "project:tag")
+    # The accepted image stands on the builder that the publisher used, whose digest need not be the builder entry's.
+    assert builder_image is None
+    assert docker.commands == pulled(PROJECT_DIGEST, "project:tag")
     assert builds == []
 
 
@@ -343,7 +346,7 @@ def test_an_image_with_no_usable_accepted_entry_of_its_tag_and_hash_is_built_her
         path.unlink()
     elif case == "switch-off":
         monkeypatch.delenv("OSS_VERIFY_PREPARED_STORE")
-    prepared.prepare(project, COMMIT, tmp_path, TOOLCHAIN, "project:tag")
+    assert prepared.prepare(project, COMMIT, tmp_path, TOOLCHAIN, "project:tag") == f"id of {builder_tag}"
     assert builds == [("builder", TOOLCHAIN), ("project", builder_tag, "project:tag", None)]
     tags = (tag_for(builder), tag_for(project_inputs))
     assert not [command for command in docker.commands for tag in tags if any(tag in part for part in command)]
@@ -354,9 +357,9 @@ def test_an_image_with_no_usable_accepted_entry_of_its_tag_and_hash_is_built_her
 def test_a_rejected_project_builds_on_the_accepted_builder(project, tmp_path, docker, builds, reuse):
     builder, _ = pair(project)
     reuse(entry(builder, BUILDER_DIGEST))
-    with contextlib.redirect_stdout(io.StringIO()):
-        prepared.prepare(project, COMMIT, tmp_path, TOOLCHAIN, "project:tag")
     builder_tag = check_build.builder_tag(TOOLCHAIN)
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert prepared.prepare(project, COMMIT, tmp_path, TOOLCHAIN, "project:tag") == f"id of {builder_tag}"
     assert docker.commands == pulled(BUILDER_DIGEST, builder_tag)
     assert builds == [("project", builder_tag, "project:tag", None)]
 

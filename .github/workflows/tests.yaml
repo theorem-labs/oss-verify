@@ -429,8 +429,9 @@ jobs:
     env:
       PYTHONPATH: ${{ github.workspace }}/src
       # 1 turns reuse on: the Docker tests take each image of infra/prepared-images.tsv with the same inputs from ghcr.io
-      # by the digest that the step "Accept the prepared images that main's publisher attested" accepted, and build every
-      # other image themselves (src/oss_verify/prepared.py). They pull with no credential, and write nothing to ghcr.io.
+      # by the digest that the step "Accept the prepared images that main's publisher attested" accepted, and build each
+      # other image that they need themselves (src/oss_verify/prepared.py). They pull with no credential, and write
+      # nothing to ghcr.io.
       OSS_VERIFY_PREPARED_STORE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)
