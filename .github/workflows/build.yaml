@@ -318,7 +318,7 @@ jobs:
             0) result="builds, and two fresh compilations from one prepared project image produced identical published binaries" ;;
             1) result="does not build (the log says which step failed)" ;;
             2) result="breaks the enrollment rules (the log lists them)" ;;
-            3) result="builds, but two fresh compilations from one prepared project image produced different published binaries (the log says which)" ;;
+            3) result="builds, but two fresh compilations from one prepared project image produced different published binaries, or a program is not the file that project.yaml pins (the log says which)" ;;
             *) result="could not be checked: oss-verify check exited $code" ;;
           esac
           echo "\`projects/$NAME/\` at \`${SHA:0:7}\` $result." >> "$GITHUB_STEP_SUMMARY"
