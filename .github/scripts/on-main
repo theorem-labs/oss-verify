@@ -7,7 +7,8 @@
 # head_branch main for a push of the branch main and also for a push of a tag named main, whose commit can be any
 # commit, with a workflow file that no review read. So this reads main's commit by its full ref (a bare name main
 # resolves to such a tag first) and asks GitHub to compare that commit with HEAD_SHA: HEAD_SHA is on main only when the
-# answer is identical or behind. Any other answer, and a read that fails, stops the job.
+# answer is identical or behind. It exits 3 when the answer is ahead or diverged, a commit read and not on main, and 1
+# when a read fails or answers something else, so that its caller can tell a refusal from a read it could not make.
 set -euo pipefail
 
 die() { echo "::error::$1" >&2; exit 1; }
@@ -18,5 +19,8 @@ main=$(gh api "repos/$REPOSITORY/git/ref/heads/main" --jq .object.sha) || die "r
 status=$(gh api "repos/$REPOSITORY/compare/$main...$HEAD_SHA" --jq .status) || die "$HEAD_SHA is not compared with main"
 case $status in
   identical|behind) echo "$HEAD_SHA is on refs/heads/main of $REPOSITORY (main is $main: $status)" ;;
-  *) die "$HEAD_SHA is not on refs/heads/main of $REPOSITORY: compared with main's $main, it is '$status'" ;;
+  ahead|diverged)
+    echo "$HEAD_SHA is not on refs/heads/main of $REPOSITORY: compared with main's $main, it is '$status'" >&2
+    exit 3 ;;
+  *) die "the compare of $HEAD_SHA with main's $main answers '$status', which is no status of a compare" ;;
 esac
