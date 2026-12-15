@@ -437,8 +437,8 @@ name: "Review"
 # starts the review of that head in this file (workflow_run). Held runs starts it also for a merged pull request whose
 # run of enroll-merged.yml GitHub holds, and the comment job of that run replays the merge.
 
-# A dispatch's request_id, which `legion gh` sends and finds this run by after a lost answer (cybermonklabs/legion,
-# docs/deployment.md), ends the title; a run with none keeps the title before it. enroll-dispatch, screened-review-cap
+# A dispatch's request_id, which `legion gh` sends once cybermonklabs/legion#9592 lands, and finds this run by after a
+# lost answer, ends the title; a run with none keeps the title before it. enroll-dispatch, screened-review-cap
 # and Held runs read a run by hand's title with or without it.
 run-name: ${{ inputs.measure && 'Measure the screen' || (github.event_name == 'workflow_run' && format('Review of run {0}', github.event.workflow_run.id)) || ((inputs.issue || github.event.issue.number) && format('Issue {0}', inputs.issue || github.event.issue.number)) || format('Pull request {0}', inputs.pr) }}${{ inputs.request_id && format(' · {0}', inputs.request_id) || '' }}
 

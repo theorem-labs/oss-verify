@@ -56,8 +56,8 @@ name: Required checks
 # the one before it posted. queue: max keeps up to 100 pending runs in their order, so another head at the same commit
 # does not replace this head's pending run.
 #
-# A dispatch's request_id, which `legion gh` sends and finds this run by after a lost answer (cybermonklabs/legion,
-# docs/deployment.md), ends the title; a run with none keeps the title before it.
+# A dispatch's request_id, which `legion gh` sends once cybermonklabs/legion#9592 lands, and finds this run by after a
+# lost answer, ends the title; a run with none keeps the title before it.
 run-name: >-
   ${{ github.event_name == 'workflow_dispatch' && format('Required checks for {0}, by hand', inputs.head_sha)
   || format('Required checks for run {0} attempt {1}', github.event.workflow_run.id,
