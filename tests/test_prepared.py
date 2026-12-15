@@ -413,7 +413,7 @@ def test_the_switch_turns_reuse_on_or_off(monkeypatch, value, on):
 
 @pytest.mark.parametrize("value", [PACKAGE, "localhost:5000/prepared", "0", "true"])
 def test_a_switch_that_is_not_1_stops_the_run(monkeypatch, value):
-    # An address there once named a store; it must not be read as on, nor any other word as off.
+    # A registry address, or any word but 1, is a setting that the run would not use: it stops rather than ignore it.
     monkeypatch.setenv("OSS_VERIFY_PREPARED_STORE", value)
     with pytest.raises(check_build.Failed, match="OSS_VERIFY_PREPARED_STORE"):
         prepared.chosen_store()

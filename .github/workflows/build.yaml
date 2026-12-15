@@ -289,9 +289,11 @@ jobs:
           [[ $image == *@sha256:* ]] || { echo "::error::Unpinned toolchain image: $image"; exit 1; }
           docker pull "$image"
 
-      # gh 2.102.0 or later, for .github/scripts/prepared-images-verify: the runner image's own gh can be older.
+      # gh 2.102.0 or later, for .github/scripts/prepared-images-verify: the runner image's own gh can be older. When
+      # the install fails, the verify step runs that gh or refuses it below 2.102.0: a rejected image is built here.
       - name: Install gh
         if: steps.project.outputs.name != ''
+        continue-on-error: true
         run: .github/scripts/install-gh
 
       # The tags of infra/prepared-images.tsv on ghcr.io, and of them the digests that main's publisher attested, in

@@ -86,5 +86,5 @@ jobs:
             ${{ runner.temp }}/prepared/layouts
           if-no-files-found: error
           retention-days: 1
-          # A re-run of the job replaces the artifact of its run's earlier attempt, which has the same name.
+          # Without it a re-run of the job fails: the run's earlier attempt holds an artifact of the same name.
           overwrite: true

@@ -7,17 +7,24 @@ of the test: which builder runs it accepts, which it refuses (exit 0, each faile
 and the step summary, no artifact id), and which reads stop it (exit 1). .github/scripts/on-main, the gate's check that
 a commit is on refs/heads/main: exit 0, 3 for a commit read and not on main, 1 for a read that fails or is malformed.
 .github/scripts/prepared-images-publish, with a stand-in crane: what entries takes from the builder's artifact, and
-what push copies, pushes and hands to the attest step.
+what push copies, pushes and hands to the attest step. And the workflow: no job of it shows a way to take a file of
+another commit.
 uv run pytest tests/test_prepared_publish.py"""
+import functools
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / ".github" / "scripts"
@@ -26,6 +33,7 @@ ON_MAIN = SCRIPTS / "on-main"
 PUBLISH = SCRIPTS / "prepared-images-publish"
 REPOSITORY, REPOSITORY_ID = "theorem-labs/oss-verify", 1429568498
 BUILDER = ".github/workflows/prepared-images.yaml"
+PUBLISHER = ROOT / ".github" / "workflows" / "prepared-images-publish.yaml"
 RUN, ARTIFACT_ID = 4242, 77
 # git with no configuration of this machine, as a hermetic test runs it.
 GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "test",
@@ -245,6 +253,126 @@ def test_the_gate_stops_when_it_cannot_read_what_it_decides_on(gate, case):
     assert "::error::" in result.done.stderr
 
 
+@functools.cache
+def credentials_check():
+    """.github/scripts/workflow-credentials, as a module: its rule (m) reads only jobs that can get a credential, and
+    gate and entries can get none, so this applies its matchers of a checkout and of a fetch to every job."""
+    saved = list(sys.path)
+    try:
+        loader = importlib.machinery.SourceFileLoader("workflow_credentials_of_prepared_publish",
+                                                      str(SCRIPTS / "workflow-credentials"))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+    finally:
+        sys.path[:] = saved
+    return module
+
+
+# Only these inputs of a checkout are allowed: each other one, a ref, a repository or a deeper history among them, is
+# refused.
+CHECKOUT_INPUTS = ("persist-credentials", "sparse-checkout", "sparse-checkout-cone-mode")
+ACTIONS = ("actions/checkout@", "actions/download-artifact@", "actions/attest@")
+# Beyond (m)'s fetches: any git or gh command, which no step of the publisher runs, and any address on GitHub but a
+# release's download, the one that Install crane reads.
+COMMANDS = re.compile(r"\bgit\b|\bgh\b", re.IGNORECASE)
+GITHUB_ADDRESS = re.compile(r"[\w.-]*(?:github\.com|githubusercontent\.com)\S*", re.IGNORECASE)
+RELEASE = re.compile(r"(?:https://)?github\.com/[^/\s]+/[^/\s]+/releases/download/\S*", re.IGNORECASE)
+# The one artifact that a job reads: the builder run's, by the id that the accepting gate read.
+ARTIFACT = {"artifact-ids": "${{ needs.gate.outputs.artifact-id }}", "run-id": "${{ github.event.workflow_run.id }}"}
+
+
+def texts(value):
+    """Each string of the parsed YAML value `value`, its keys among them."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield str(key)
+            yield from texts(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from texts(item)
+    elif value is not None:
+        yield str(value)
+
+
+def other_commits(workflow):
+    """Where the parsed workflow `workflow` shows a way for a job to take a file of another commit than its run's own,
+    or an artifact that its gate did not accept: a called workflow, whose steps this does not read; a checkout with an
+    input beyond CHECKOUT_INPUTS; an action beyond ACTIONS; an artifact download other than ARTIFACT, or in a job that
+    does not need gate; and, in any text of the workflow's env or of a job, a command that (m) of workflow-credentials
+    counts as a fetch, a git or gh command, or an address on GitHub but a release's download."""
+    check = credentials_check()
+    found = []
+    for name, job in workflow["jobs"].items():
+        if "uses" in job:
+            found.append(f"{name}: calls {job['uses']}")
+        needs = job.get("needs", [])
+        for step in job.get("steps", []):
+            uses, given = str(step.get("uses", "")), step.get("with") or {}
+            if check.CHECKOUT.match(uses):
+                found += [f"{name}: the checkout's {key}" for key in given
+                          if str(key).casefold() not in CHECKOUT_INPUTS]
+            elif uses.casefold().startswith("actions/download-artifact@"):
+                if "gate" not in ([needs] if isinstance(needs, str) else needs) or any(
+                        given.get(key) != value for key, value in ARTIFACT.items()) or "repository" in given:
+                    found.append(f"{name}: downloads {given}")
+            elif uses and not uses.casefold().startswith(ACTIONS):
+                found.append(f"{name}: uses {uses}")
+        for text in (*texts(workflow.get("env")), *texts(job)):
+            addresses = [address for address in GITHUB_ADDRESS.findall(text) if not RELEASE.fullmatch(address)]
+            if check.PULL_REQUEST_CODE.search(text) or COMMANDS.search(text) or addresses:
+                found.append(f"{name}: {text!r}")
+    return found
+
+
+def test_no_job_of_the_publisher_takes_a_file_of_another_commit():
+    # The built commit's copy of the gate could accept every run, and its scripts would run beside the identity token.
+    assert other_commits(yaml.safe_load(PUBLISHER.read_text(encoding="utf-8"))) == []
+
+
+SHA = "${{ github.event.workflow_run.head_sha }}"
+RAW = f"https://raw.githubusercontent.com/$GITHUB_REPOSITORY/{SHA}/.github/scripts/prepared-images-gate"
+
+
+def checkout_input(key, value):
+    def change(job):
+        next(step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@"))["with"][key] = value
+    return change
+
+
+def artifact_before_the_gate(job):
+    job.pop("needs", None)
+    job["steps"].append({"uses": "actions/download-artifact@v8", "with": dict(ARTIFACT)})
+
+
+OTHER_COMMIT = {
+    "ref": checkout_input("ref", SHA),
+    "repository": checkout_input("Repository", "someone/oss-verify"),
+    "history": checkout_input("fetch-depth", 0),
+    "fetch": lambda job: job["steps"].append({"run": f"git fetch origin {SHA}"}),
+    "show": lambda job: job["steps"].append({"run": f'git show "{SHA}:.github/scripts/prepared-images-gate" > gate'}),
+    "continued-line": lambda job: job["steps"].append(
+        {"run": f"git -c advice.detachedHead=false \\\n  fetch --depth 1 origin {SHA}"}),
+    "raw-file": lambda job: job["steps"].append({"run": f'curl -fsSL -o gate "{RAW}"'}),
+    "address-in-env": lambda job: job["steps"].append({"env": {"GATE": RAW}, "run": 'curl -fsSL -o gate "$GATE"'}),
+    "raw-link": lambda job: job["steps"].append(
+        {"run": f'curl -fsSL -o gate "https://github.com/$GITHUB_REPOSITORY/raw/{SHA}/gate"'}),
+    "gh": lambda job: job["steps"].append({"run": 'gh run download "$RUN_ID"'}),
+    "action": lambda job: job["steps"].append({"uses": "someone/fetch-a-commit@v1"}),
+    "artifact-before-the-gate": artifact_before_the_gate,
+    "artifact-of-another-run": lambda job: job["steps"].append(
+        {"uses": "actions/download-artifact@v8", "with": {**ARTIFACT, "run-id": "4242"}}),
+    "called-workflow": lambda job: job.update({"uses": "./.github/workflows/prepared-images.yaml"}),
+}
+
+
+@pytest.mark.parametrize("job", ["gate", "entries", "publish"])
+@pytest.mark.parametrize("change", OTHER_COMMIT)
+def test_control_a_publisher_job_that_takes_another_commit(job, change):
+    workflow = yaml.safe_load(PUBLISHER.read_text(encoding="utf-8"))
+    OTHER_COMMIT[change](workflow["jobs"][job])
+    assert other_commits(workflow)
+
+
 # gh, as on-main calls it: main's commit is $FAKE_MAIN, read by refs/heads/main alone, and the compare of that commit
 # with HEAD_SHA answers $FAKE_STATUS, or an answer with no status where it is "none". An unset value, and any other
 # call, fails.
@@ -314,7 +442,7 @@ OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 # crane, as push calls it, each call written to $FAKE_CRANE/calls: a fake registry with one tag. push stores the
 # layout's one manifest under the tag and prints the reference by its digest, as crane does; where
 # $FAKE_CRANE/pushes exists, crane gives that digest instead. Where $FAKE_CRANE/mover exists, another writer of the
-# package moves the tag to the manifest it holds right after the push. digest and manifest answer for the tag.
+# package moves the tag to the manifest it holds right after the push. digest answers for the tag.
 CRANE = r"""#!/usr/bin/env bash
 echo "$*" >> "$FAKE_CRANE/calls"
 case $1 in
@@ -327,7 +455,6 @@ case $1 in
     if [ -f "$FAKE_CRANE/mover" ]; then cp "$FAKE_CRANE/mover" "$FAKE_CRANE/tag"; fi
     echo "${3%:*}@$digest" ;;
   digest) [ -f "$FAKE_CRANE/tag" ] || exit 1; echo "sha256:$(sha256sum < "$FAKE_CRANE/tag" | cut -d' ' -f1)" ;;
-  manifest) [ -f "$FAKE_CRANE/tag" ] || exit 1; cat "$FAKE_CRANE/tag" ;;
   *) exit 9 ;;
 esac
 """

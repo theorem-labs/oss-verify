@@ -246,7 +246,6 @@ def check(registry, tag, listed, gh, root, environment, scratch):
     if not bundles:
         raise Rejected(f"no attestation is stored for {digest}")
     (scratch / "manifest.json").write_bytes(manifest)
-    why = ""
     for number, bundle in enumerate(bundles):
         (scratch / f"bundle-{number}.json").write_bytes(bundle)
         why = attest(gh, scratch / "manifest.json", scratch / f"bundle-{number}.json", root, environment)

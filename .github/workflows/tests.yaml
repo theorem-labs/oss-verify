@@ -486,9 +486,11 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           echo "$RUNNER_TEMP/qemu/usr/bin" >> "$GITHUB_PATH"
 
-      # gh 2.102.0 or later, for .github/scripts/prepared-images-verify: the runner image's own gh can be older.
+      # gh 2.102.0 or later, for .github/scripts/prepared-images-verify: the runner image's own gh can be older. When
+      # the install fails, the verify step runs that gh or refuses it below 2.102.0: a rejected image is built here.
       - name: Install gh
         if: steps.fork.outputs.enrollment != 'true'
+        continue-on-error: true
         run: .github/scripts/install-gh
 
       # The toolchain images of this shard (the matrix above): the newest toolchain image of each of its languages
