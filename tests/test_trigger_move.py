@@ -66,7 +66,8 @@ The move:
        cannot read stops it before its push step. When ghcr.io holds the image, publish-prebuilt tags it there, and
        pushes nothing else. Two prebuilt rows of one language get two tags. It fails
        unless the image on ghcr.io holds one directory <flav>-<key> of the runtime of each flav. Only publish and
-       publish-prebuilt can write packages, and remake-prebuilt's token writes nothing. publish-prebuilt runs no docker
+       publish-prebuilt, and the job publish of prepared-images-publish.yaml under its own tag prefix prepared-, can
+       write packages, and remake-prebuilt's token writes nothing. publish-prebuilt runs no docker
        and no script of the repository. In both jobs the token goes to the pinned download of the digest alone, and in
        publish-prebuilt to the push step's env too; each action is pinned by its commit, each checkout keeps no copy of
        the token (persist-credentials: false), remake-prebuilt's make runs with no token in its environment and no
@@ -743,12 +744,11 @@ class ToolchainPublish(Stand):
     infra/toolchains.tsv, as toolchain-images.yaml's rows does. remake-prebuilt, whose token can only read, makes the
     images of toolchain-images.yaml's job prebuilt again, one for each of those rows, and hands each over as an
     artifact. publish-prebuilt, which has packages: write too, runs only pinned actions and crane: it copies the image
-    of that artifact to the same package, only when its digest is the one that prebuilt made (INFRA-5359). Each of
-    them needs main-commit, which passes only when the run's commit is on refs/heads/main (.github/scripts/on-main)."""
+    of that artifact to the same package, only when its digest is the one that prebuilt made (INFRA-5359)."""
 
     PUBLISH, IMAGES = "toolchain-images-publish.yaml", "toolchain-images.yaml"
     # The jobs of publish's file: each acts only on the runs that publish acts on. Of them, the jobs that install crane.
-    JOBS = ("main-commit", "rows", "publish", "remake-prebuilt", "publish-prebuilt")
+    JOBS = ("rows", "publish", "remake-prebuilt", "publish-prebuilt")
     CRANE_JOBS = ("publish", "remake-prebuilt", "publish-prebuilt")
     # The run of Toolchain images that completed: its event, its conclusion, its head branch, its head repository and
     # its workflow file. A pull request from a fork, or from this repository, can have a head branch named main.
@@ -1023,31 +1023,6 @@ match args:
         with self.assertRaises(AssertionError) as caught:
             self.case(changed)
         self.assertIn(f"the jobs of {self.PUBLISH}", str(caught.exception))
-
-    def main_commit_case(self, tree=ROOT):
-        """Each job of publish's file but main-commit needs main-commit, which runs .github/scripts/on-main from a
-        checkout of this run's own commit: head_branch is main for a pushed tag named main too, at any commit."""
-        jobs = self.workflow(tree, self.PUBLISH)["jobs"]
-        for name in self.JOBS:
-            needs = jobs[name].get("needs", [])
-            if name != "main-commit":
-                self.assertIn("main-commit", [needs] if isinstance(needs, str) else needs, f"the needs of {name}")
-        steps = jobs["main-commit"]["steps"]
-        checkouts = [i for i, step in enumerate(steps) if str(step.get("uses", "")).startswith("actions/checkout@")]
-        self.assertEqual([("ref" in steps[i].get("with", {})) for i in checkouts], [False], "main-commit's checkout")
-        runs = [step.get("run", "").strip() for step in steps]
-        self.assertIn(".github/scripts/on-main", runs[checkouts[0] + 1:], "main-commit's check, after its checkout")
-
-    def test_each_job_waits_for_the_check_that_the_built_commit_is_on_main(self):
-        self.main_commit_case()
-
-    def test_control_publish_prebuilt_without_main_commit(self):
-        self.passes_unchanged(self.main_commit_case)
-        changed = self.copy_tree("changed", [(f".github/workflows/{self.PUBLISH}", self.in_job(
-            "publish-prebuilt", "needs: [main-commit, rows, remake-prebuilt]", "needs: [rows, remake-prebuilt]"))])
-        with self.assertRaises(AssertionError) as caught:
-            self.main_commit_case(changed)
-        self.assertIn("the needs of publish-prebuilt", str(caught.exception))
 
     @staticmethod
     def digest_of(value):
@@ -2285,10 +2260,11 @@ shutil.copyfile(home / "archive", args[args.index("-o") + 1])
         self.assertIn("publish-prebuilt: the steps whose script reads GITHUB_SHA", str(caught.exception))
 
     def writers_case(self, tree=ROOT):
-        """The jobs of the workflows of `tree` whose token can write packages (grants): publish and publish-prebuilt
-        alone. A job whose token has the repository's default permissions, where neither the job nor its workflow sets
-        any, counts too: that default can write. A workflow that starts only on workflow_call has no token of its own:
-        its jobs run with the calling job's permissions at most, and this reads the calling job itself, as
+        """The jobs of the workflows of `tree` whose token can write packages (grants): publish and publish-prebuilt,
+        and the job publish of prepared-images-publish.yaml, which writes the same package under its own tag prefix
+        prepared-, alone. A job whose token has the repository's default permissions, where neither the job nor its
+        workflow sets any, counts too: that default can write. A workflow that starts only on workflow_call has no token
+        of its own: its jobs run with the calling job's permissions at most, and this reads the calling job itself, as
         .github/scripts/workflow-credentials does."""
         found = set()
         for path in sorted((tree / ".github" / "workflows").iterdir()):
@@ -2300,11 +2276,22 @@ shutil.copyfile(home / "archive", args[args.index("-o") + 1])
                 default = "permissions" not in job and "permissions" not in workflow and not called_only
                 if default or self.grants(workflow, name, "packages") == "write":
                     found.add((path.name, name))
-        self.assertEqual(found, {(self.PUBLISH, "publish"), (self.PUBLISH, "publish-prebuilt")},
+        self.assertEqual(found, {(self.PUBLISH, "publish"), (self.PUBLISH, "publish-prebuilt"),
+                                 ("prepared-images-publish.yaml", "publish")},
                          "the jobs of the workflows whose token can write packages")
 
-    def test_only_publish_and_publish_prebuilt_can_write_packages(self):
+    def test_only_publish_publish_prebuilt_and_the_prepared_images_publish_can_write_packages(self):
         self.writers_case()
+
+    def test_control_the_prepared_images_builder_with_packages_write(self):
+        # prepared-images.yaml's prepare runs the code of src/ and the inventory's Dockerfiles.
+        self.passes_unchanged(self.writers_case)
+        changed = self.copy_tree("changed", [(".github/workflows/prepared-images.yaml", self.in_job(
+            "prepare", "    permissions:\n", "    permissions:\n      packages: write\n"))])
+        with self.assertRaises(AssertionError) as caught:
+            self.writers_case(changed)
+        self.assertIn("the jobs of the workflows whose token can write packages", str(caught.exception))
+        self.assertIn("('prepared-images.yaml', 'prepare')", str(caught.exception))
 
     def test_control_prebuilt_with_packages_write(self):
         # prebuilt of toolchain-images.yaml runs the code of a pull request, and runs on pull_request.
@@ -3689,8 +3676,7 @@ with open(os.environ["FAKE_PROBE_CALLS"], "a") as calls:
 
     def test_control_publish_prebuilt_does_not_wait_for_remake_prebuilt(self):
         caught = self.prebuilt_fails((f".github/workflows/{self.PUBLISH}", self.in_job(
-            "publish-prebuilt", "    needs: [main-commit, rows, remake-prebuilt]\n",
-            "    needs: [main-commit, rows]\n")))
+            "publish-prebuilt", "    needs: [rows, remake-prebuilt]\n", "    needs: rows\n")))
         self.assertIn("the jobs that publish-prebuilt waits for (needs)", caught)
 
     def test_control_publish_prebuilt_checks_out_main(self):

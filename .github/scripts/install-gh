@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Copyright 2026 Theorem Labs, PBC
+# SPDX-License-Identifier: Apache-2.0
+#
+# install-gh: installs gh VERSION, a step of a job: cli/cli's release archive for linux amd64, checked against SHA256
+# before it is unpacked, goes to $RUNNER_TEMP/gh, and its bin to $GITHUB_PATH, which puts it first on PATH for the
+# job's later steps. .github/scripts/prepared-images-verify needs gh 2.102.0 or later, and a runner image's own gh can be
+# any release. SHA256 is the line of the archive in the release's gh_2.106.0_checksums.txt, read on 2026-12-15; the
+# release's API gives the same digest for the asset. tests/test_install_gh.py runs this with a stand-in curl.
+set -euo pipefail
+
+VERSION=2.106.0
+SHA256=a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033
+
+top=gh_${VERSION}_linux_amd64
+dir=$RUNNER_TEMP/gh
+mkdir -p "$dir"
+curl -fsSL --retry 3 -o "$dir/$top.tar.gz" "https://github.com/cli/cli/releases/download/v$VERSION/$top.tar.gz"
+echo "$SHA256  $dir/$top.tar.gz" | sha256sum -c --quiet
+tar -xzf "$dir/$top.tar.gz" -C "$dir" --strip-components=1 "$top/bin/gh"
+"$dir/bin/gh" --version
+echo "$dir/bin" >> "$GITHUB_PATH"

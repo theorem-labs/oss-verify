@@ -869,9 +869,7 @@ class GoogleIdentities(unittest.TestCase):
     # Each pool that a job can sign in through: the number of its project, its one provider, and the accounts that its
     # jobs can act as (any account of a project, as "*@<the project's domain>", or one account).
     POOLS = {"github": ("844532188053", "github-ossv", "*@theorem-agent-root.iam.gserviceaccount.com"),
-             "review-screen": ("805240912354", "github", "review-screen@theorem-agent-infra.iam.gserviceaccount.com"),
-             "ossv-prepared-publisher": ("844532188053", "ossv-prepared-publisher",
-                                         "ossv-prepared-publisher@theorem-agent-root.iam.gserviceaccount.com")}
+             "review-screen": ("805240912354", "github", "review-screen@theorem-agent-infra.iam.gserviceaccount.com")}
     PROVIDER = r"projects/([0-9]+)/locations/global/workloadIdentityPools/([^/]+)/providers/([^/]+)"
     # Where a job names a provider or an account: these environment variables, and these inputs of a step
     # (google-github-actions/auth's).
@@ -880,8 +878,7 @@ class GoogleIdentities(unittest.TestCase):
     INPUTS = {"workload_identity_provider": "provider", "service_account": "account"}
     # The jobs that sign in to Google, by file. The test must find each of them, so that it cannot pass on no job.
     JOBS = {("review.yml", "screen"), ("review.yml", "review"), ("review.yml", "hold"), ("review.yml", "comment"),
-            ("review.yml", "triage"), ("enroll-dispatch.yml", "dispatch"), ("required-checks.yml", "post"),
-            ("prepared-images-publish.yaml", "publish")}
+            ("review.yml", "triage"), ("enroll-dispatch.yml", "dispatch"), ("required-checks.yml", "post")}
 
     def identities(self):
         """The (file, job) pairs of the workflows of .github/workflows that name a provider or an account, and each way
@@ -4196,7 +4193,7 @@ class Owners(unittest.TestCase):
             "codeql-actions.yml", "codeql-c-cpp.yml", "codeql-python.yml", "codeql.yml",
             "enroll-dispatch.yml", "held-runs.yml", "prepared-images-publish.yaml", "required-checks.yml",
             "review.yml", "toolchain-images-publish.yaml")])
-        self.assertIn(".github/scripts/prepared-images-publish", reads[".github/workflows/prepared-images-publish.yaml"])
+        self.assertIn(".github/scripts/prepared-images-gate", reads[".github/workflows/prepared-images-publish.yaml"])
         self.assertIn(".github/scripts/review-gather", reads[".github/workflows/review.yml"])
         # The poster's post job reads the script that its read job ran, through its outputs: both owned.
         self.assertIn(".github/scripts/required-check", reads[".github/workflows/required-checks.yml"])

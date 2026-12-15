@@ -66,13 +66,14 @@ name: "Tests"
 #           of the base branch (the step that checks out the merge checks it is one), and runs it with python3 -I,
 #           which reads no PYTHONPATH (the job's names the merge's src/), so no module of the fork shadows one it
 #           imports and no step runs a fork's code; while that commit has no script, a fork's run skips the check.
-#           Then the tests in tests/ but the Docker
-#           tests (DOCKER_TESTS, below), oss-verify validate on every project, actionlint and shellcheck over the
-#           workflows, and the package's wheel, built, installed and run.
+#           Then the tests in tests/ but the Docker tests (DOCKER_TESTS, below), with the gh of .github/scripts/install-gh
+#           for the tests of .github/scripts/prepared-images-verify, oss-verify validate on every project, actionlint
+#           and shellcheck over the workflows, and the package's wheel, built, installed and run.
 #   docker  The Docker tests: every test of DOCKER_TESTS, on the newest toolchain images of infra/toolchains.tsv, on the
 #           frame-pointer images that it makes as toolchain-images.yaml does from two base rows, which are not the
 #           newest rows, on the images of those base rows (the base row of the shard c, oss-fuzz-theorems-2026.10, also
-#           gives AllocationFailureOnCjson the release's C image), and with qemu-riscv64-static. A matrix of shards,
+#           gives AllocationFailureOnCjson the release's C image), with qemu-riscv64-static, and on each image of
+#           infra/prepared-images.tsv that .github/scripts/prepared-images-verify accepts on ghcr.io. A matrix of shards,
 #           each on a runner of its own: each shard runs the classes or files that its entry names, on the images that
 #           its entry names, those its classes need. Every test of DOCKER_TESTS is in exactly one shard, and each class
 #           of a shard finds there the images it needs (tests/test_routed_workflows.py checks both). Its first step
@@ -123,8 +124,7 @@ name: "Tests"
 # No job gets a secret, cache, artifact or write permission. Never add one. The contents: read token goes to
 # actions/checkout and to suite's step that asks the API where the merge's first parent is, never to a step that runs
 # the branch's code. docker pulls only public images, and its registry, a service container on its runner, holds only
-# what the job makes: the frame-pointer images, and the images and records that tests/test_prepared_docker.py prepares
-# and publishes there. Nothing in it outlives the runner.
+# what the job makes there, and nothing in it outlives the runner.
 #
 # There is no run by hand: no workflow that starts by hand builds code (tests/test_trigger_move.py, case (x)), and
 # docker builds the fixtures. Push a commit to a pull request to run it.
@@ -257,6 +257,12 @@ jobs:
       - name: Install PyYAML, pytest, pytest-xdist and strace
         if: steps.fork.outputs.enrollment != 'true'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml python3-pytest python3-pytest-xdist strace
+
+      # gh 2.102.0 or later, for tests/test_prepared_verify.py, which runs .github/scripts/prepared-images-verify: the
+      # runner image's own gh can be older.
+      - name: Install gh
+        if: steps.fork.outputs.enrollment != 'true'
+        run: .github/scripts/install-gh
 
       # The binary checks' rules (oss_verify.binary_isa, oss_verify.syscall_shapes) are tested against the files of the
       # public process model at the commit they were written against, fetched anonymously. Each python3 -c and -m here
@@ -414,16 +420,16 @@ jobs:
     services:
       registry:
         # docker.io/library/registry:2, pinned by the digest of its image index, the image of toolchain-images.yaml's
-        # registry (tests/test_routed_workflows.py compares them). crane puts the frame-pointer images in it, and
-        # tests/test_prepared_docker.py the producer's images and the publisher's images and records.
+        # registry (tests/test_routed_workflows.py compares them). crane puts the frame-pointer images in it, and the
+        # Docker tests the images that they prepare.
         image: registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
         ports:
           - 5000:5000
     env:
       PYTHONPATH: ${{ github.workspace }}/src
-      # 1 turns the public prepared-image store on: the Docker tests take each stable fixture's builder and project
-      # image from it when it holds a verified preparation of the same inputs (src/oss_verify/prepared.py), with no
-      # credential; else they build it.
+      # 1 turns reuse on: the Docker tests take each image of infra/prepared-images.tsv with the same inputs from ghcr.io
+      # by the digest that the step "Accept the prepared images that main's publisher attested" accepted, and build every
+      # other image themselves (src/oss_verify/prepared.py). They pull with no credential, and write nothing to ghcr.io.
       OSS_VERIFY_PREPARED_STORE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)
@@ -480,6 +486,11 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           echo "$RUNNER_TEMP/qemu/usr/bin" >> "$GITHUB_PATH"
 
+      # gh 2.102.0 or later, for .github/scripts/prepared-images-verify: the runner image's own gh can be older.
+      - name: Install gh
+        if: steps.fork.outputs.enrollment != 'true'
+        run: .github/scripts/install-gh
+
       # The toolchain images of this shard (the matrix above): the newest toolchain image of each of its languages
       # (oss_verify.check_build.newest_toolchain), which the Docker tests build on, each pinned by its digest. Then the
       # frame-pointer images of its frame_pointers rows, for FramePointersC and FramePointersRust
@@ -534,6 +545,16 @@ jobs:
           done
           df -h /
 
+      # The tags of infra/prepared-images.tsv on ghcr.io, and of them the digests that main's publisher attested, in
+      # $RUNNER_TEMP/prepared-accepted.json, read with no credential. python3 -I: the verify step reads no PYTHONPATH,
+      # so no module of src/, which has no code owner, shadows one that it imports.
+      - name: Accept the prepared images that main's publisher attested
+        if: steps.fork.outputs.enrollment != 'true'
+        run: |
+          python3 -P -m oss_verify.prepared tags --out "$RUNNER_TEMP/prepared-tags.json"
+          python3 -I .github/scripts/prepared-images-verify \
+            --list "$RUNNER_TEMP/prepared-tags.json" --out "$RUNNER_TEMP/prepared-accepted.json"
+
       # The tests of this shard (the matrix above), on its pytest-xdist workers. --dist loadscope keeps the tests of a
       # class on one worker, so that its setUpClass builds its images once; each class runs the builds of its fixture at
       # once (tests/test_builder.py, compile_builds). A skip fails the step, as in suite.
@@ -548,6 +569,7 @@ jobs:
         if: steps.fork.outputs.enrollment != 'true'
         env:
           OV_DOCKER_TESTS: "1"
+          OSS_VERIFY_PREPARED_ACCEPTED: ${{ runner.temp }}/prepared-accepted.json
           OV_FP_TOOLCHAIN_C: ${{ steps.images.outputs.c }}
           OV_FP_TOOLCHAIN_RUST: ${{ steps.images.outputs.rust }}
           PYTHONSAFEPATH: "1"

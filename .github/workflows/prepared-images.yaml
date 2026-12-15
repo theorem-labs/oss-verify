@@ -1,15 +1,18 @@
 # Copyright 2026 Theorem Labs, PBC
 # SPDX-License-Identifier: Apache-2.0
 name: "Prepared images"
-# Prepares, on each push to main, the builder and project images that CI's consumers take from the public store
-# us-west1-docker.pkg.dev/theorem-app-ossv-prepared/prepared (src/oss_verify/prepared.py): the public inventory of
-# infra/prepared-images.tsv, each built by the same steps that oss-verify check builds it with. An image whose verified
-# record the store holds already is not built again. It holds no credential and no write permission: it hands each
-# missing image to prepared-images-publish.yaml as the artifact prepared-images (an OCI layout per image without the
-# toolchain's blobs, and prepared.json), and that workflow, which runs main's copy and none of src/, publishes it.
+# Builds, on each push to main, the prepared images of infra/prepared-images.tsv that CI's consumers reuse: each
+# builder and project image, by the steps that oss-verify check builds it with (src/oss_verify/prepared.py). It lists
+# their tags on ghcr.io, and .github/scripts/prepared-images-verify accepts a tag only when GitHub's attestation shows
+# that prepared-images-publish.yaml made its digest on main, and the image's input-hash label is the tag's hash; a read
+# of ghcr.io that fails for another reason than not-found fails the run. It builds each image whose tag was not
+# accepted, with no registry cache, on a builder image that was accepted or that it built, and labels it with its input
+# hash. It holds no credential and no write permission: it hands each image it built to prepared-images-publish.yaml as
+# the artifact prepared-images (an OCI layout per image without the toolchain's blobs, and prepared.json), and that
+# workflow, which runs main's copy and none of src/, pushes and attests it.
 #
-# It builds images only, never fuzz targets, and decides no test: a consumer that finds no record prepares the image
-# itself, and every consumer still compiles each build twice and runs every required test.
+# It builds images only, never fuzz targets, and decides no test: a consumer whose tag is not accepted prepares the
+# image itself, and every consumer still compiles each build twice and runs every required test.
 on:
   push:
     branches: [main]
@@ -30,8 +33,8 @@ jobs:
   prepare:
     if: github.repository_id == 1429568498
     runs-on: ubuntu-24.04
-    # An empty store has the whole inventory to prepare: on a GitHub-hosted ubuntu-24.04 runner its 14 images took
-    # 655 s, and their layouts held 45 MB. Later runs prepare only what the store lacks.
+    # With no tag accepted, the whole inventory is prepared: on a GitHub-hosted ubuntu-24.04 runner its 14 images took
+    # 655 s, and their layouts held 45 MB. Later runs prepare only the images whose tag was not accepted.
     timeout-minutes: 45
     permissions:
       contents: read
@@ -59,8 +62,21 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$CRANE_ARCHIVE" -C "$RUNNER_TEMP/bin" crane
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
-      - name: Prepare the images that the store does not hold
-        run: python3 -P -m oss_verify.prepared produce --registry localhost:5000 --out "$RUNNER_TEMP/prepared"
+      - name: Install gh
+        run: .github/scripts/install-gh
+
+      # python3 -I: the verify step reads no PYTHONPATH, so no module of src/, which has no code owner, shadows one that
+      # it imports.
+      - name: Accept the prepared images that main's publisher attested
+        run: |
+          python3 -P -m oss_verify.prepared tags --out "$RUNNER_TEMP/prepared-tags.json"
+          python3 -I .github/scripts/prepared-images-verify --fail-on-read-error \
+            --list "$RUNNER_TEMP/prepared-tags.json" --out "$RUNNER_TEMP/prepared-accepted.json"
+
+      - name: Prepare the images whose tag was not accepted
+        run: >-
+          python3 -P -m oss_verify.prepared produce --registry localhost:5000 --out "$RUNNER_TEMP/prepared"
+          --accepted "$RUNNER_TEMP/prepared-accepted.json"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -70,3 +86,5 @@ jobs:
             ${{ runner.temp }}/prepared/layouts
           if-no-files-found: error
           retention-days: 1
+          # A re-run of the job replaces the artifact of its run's earlier attempt, which has the same name.
+          overwrite: true
