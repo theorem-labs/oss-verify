@@ -100,10 +100,11 @@ name: "Build"
 #     `docker run --network=none` or qemu-riscv64 (oss-verify check --checks), never as a step of their own on the
 #     runner.
 #
-# project-builds builds code from anyone. The toolchain images in infra/toolchains.tsv are public, so the job pulls the
-# one image oss-verify check will build FROM without signing in, for every pull request, before the pull request's
-# Dockerfile or build.sh runs. Never add a secret, a cache, an artifact, an identity token or a write permission to that
-# job. Its results reach the other jobs only as job outputs, which this repository's tools write: text, never code.
+# project-builds builds code from anyone. The toolchain images in infra/toolchains.tsv and the prepared images on
+# ghcr.io are public, so the job pulls the toolchain that oss-verify check builds FROM, and each prepared image that the
+# verify step accepted, by its digest, without signing in, before the pull request's Dockerfile or build.sh runs. Never
+# add a secret, a cache, an artifact, an identity token or a write permission to that job. Its results reach the other
+# jobs only as job outputs, which this repository's tools write: text, never code.
 #
 # The review runs in .github/workflows/review.yml, from main's copy, after this run completes (workflow_run). It reads
 # the pull request from the API, and this run's results only as data, the artifact build-results. The jobs that sign

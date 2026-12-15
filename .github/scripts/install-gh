@@ -15,7 +15,7 @@ SHA256=a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033
 top=gh_${VERSION}_linux_amd64
 dir=$RUNNER_TEMP/gh
 mkdir -p "$dir"
-curl -fsSL -o "$dir/$top.tar.gz" "https://github.com/cli/cli/releases/download/v$VERSION/$top.tar.gz"
+curl -fsSL --retry 3 -o "$dir/$top.tar.gz" "https://github.com/cli/cli/releases/download/v$VERSION/$top.tar.gz"
 echo "$SHA256  $dir/$top.tar.gz" | sha256sum -c --quiet
 tar -xzf "$dir/$top.tar.gz" -C "$dir" --strip-components=1 "$top/bin/gh"
 "$dir/bin/gh" --version

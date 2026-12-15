@@ -67,8 +67,8 @@ The move:
        pushes nothing else. Two prebuilt rows of one language get two tags. It fails
        unless the image on ghcr.io holds one directory <flav>-<key> of the runtime of each flav. Only publish and
        publish-prebuilt, and the job publish of prepared-images-publish.yaml (its images under the tag prefix
-       prepared-, and their toolchains by digest), can write packages, and remake-prebuilt's token writes nothing.
-       publish-prebuilt runs no docker
+       prepared-, their attestations, and their toolchains by digest), can write packages, and remake-prebuilt's token
+       writes nothing. publish-prebuilt runs no docker
        and no script of the repository. In both jobs the token goes to the pinned download of the digest alone, and in
        publish-prebuilt to the push step's env too; each action is pinned by its commit, each checkout keeps no copy of
        the token (persist-credentials: false), remake-prebuilt's make runs with no token in its environment and no
@@ -2263,10 +2263,10 @@ shutil.copyfile(home / "archive", args[args.index("-o") + 1])
     def writers_case(self, tree=ROOT):
         """The jobs of the workflows of `tree` whose token can write packages (grants): publish and publish-prebuilt,
         and the job publish of prepared-images-publish.yaml, which writes the same package (its images under the tag
-        prefix prepared-, and their toolchains by digest), alone. A job whose token has the repository's default
-        permissions, where neither the job nor its workflow sets any, counts too: that default can write. A workflow
-        that starts only on workflow_call has no token of its own: its jobs run with the calling job's permissions at
-        most, and this reads the calling job itself, as .github/scripts/workflow-credentials does."""
+        prefix prepared-, their attestations, and their toolchains by digest), alone. A job whose token has the
+        repository's default permissions, where neither the job nor its workflow sets any, counts too: that default can
+        write. A workflow that starts only on workflow_call has no token of its own: its jobs run with the calling job's
+        permissions at most, and this reads the calling job itself, as .github/scripts/workflow-credentials does."""
         found = set()
         for path in sorted((tree / ".github" / "workflows").iterdir()):
             if path.suffix not in (".yml", ".yaml"):
