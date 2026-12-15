@@ -1,33 +1,81 @@
 # Copyright 2026 Theorem Labs, PBC
 # SPDX-License-Identifier: Apache-2.0
-"""The producer's handoff and the publisher's script, on a registry of this machine, as far as a consumer reads them,
-and the build context that docker build gets:
+"""The builder's handoff, the publisher's push, an attestation beside each pushed digest, the verify step and a
+consumer, on a registry of this machine, and the build context that docker build gets:
 
     OV_DOCKER_TESTS=1 uv run pytest tests/test_prepared_docker.py
 
-It needs Docker, the newest C toolchain image pulled from its registry, crane and jq on PATH, and a registry at
-localhost:5000, as the job docker of .github/workflows/tests.yaml has. The attestation is a stand-in file: GitHub's
-verifier of a real one is tests/test_prepared.py's and the after-merge check's, not this file's."""
+It needs Docker, the newest C toolchain image pulled from its registry, crane and gh 2.102.0 or later on PATH, and a
+registry at localhost:5000, as the job docker of .github/workflows/tests.yaml has. The attestations are the test
+authority's (tests/prepared_authority.py), which the verify step accepts only through --test-trusted-root: before the
+merge no publisher on main exists to make a real one."""
+import hashlib
 import json
 import os
 import pathlib
 import re
 import shutil
 import subprocess
+import urllib.request
 
 import pytest
 
 from oss_verify import check_build, prepared
+from prepared_authority import BUNDLE_TYPE, Authority
 from test_builder import docker_ready
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / ".github" / "scripts" / "prepared-images-publish"
+PUBLISH = ROOT / ".github" / "scripts" / "prepared-images-publish"
+VERIFY = ROOT / ".github" / "scripts" / "prepared-images-verify"
 REGISTRY = "localhost:5000"
-STORE = f"{REGISTRY}/prepared"
+# The repository of this registry that stands for the package: the producer's export copies the toolchain's blobs into
+# it (prepared.export), as the toolchain's own package holds them on ghcr.io.
+PACKAGE = f"{REGISTRY}/prepared/images"
+OCI_MANIFEST, OCI_INDEX = "application/vnd.oci.image.manifest.v1+json", "application/vnd.oci.image.index.v1+json"
+
+
+def put_blob(data):
+    """Push `data` to PACKAGE as a blob, and return its descriptor's digest and size."""
+    digest = "sha256:" + hashlib.sha256(data).hexdigest()
+    name = PACKAGE.partition("/")[2]
+    with urllib.request.urlopen(urllib.request.Request(f"http://{REGISTRY}/v2/{name}/blobs/uploads/", method="POST"),
+                                timeout=60) as started:
+        location = started.headers["Location"]
+    url = location if location.startswith("http") else f"http://{REGISTRY}{location}"
+    url += ("&" if "?" in url else "?") + f"digest={digest}"
+    urllib.request.urlopen(urllib.request.Request(url, data=data, method="PUT",
+                                                  headers={"Content-Type": "application/octet-stream"}), timeout=60)
+    return digest, len(data)
+
+
+def put_manifest(reference, manifest, media_type):
+    """Push `manifest` to PACKAGE under `reference`, and return its digest and size."""
+    data = json.dumps(manifest).encode()
+    name = PACKAGE.partition("/")[2]
+    urllib.request.urlopen(urllib.request.Request(f"http://{REGISTRY}/v2/{name}/manifests/{reference}", data=data,
+                                                  method="PUT", headers={"Content-Type": media_type}), timeout=60)
+    return "sha256:" + hashlib.sha256(data).hexdigest(), len(data)
+
+
+def attest(subject, bundle):
+    """Store `bundle` beside the digest `subject` as actions/attest stores it on ghcr.io, which has no referrers API: a
+    manifest of the bundle, and an index of it under the referrers tag sha256-<hex>."""
+    subject_size = len(subprocess.run(["crane", "manifest", f"{PACKAGE}@{subject}"], capture_output=True, check=True,
+                                      timeout=60).stdout)
+    empty, layer = put_blob(b"{}"), put_blob(bundle)
+    digest, size = put_manifest("bundle-" + hashlib.sha256(bundle).hexdigest()[:12], {
+        "schemaVersion": 2, "mediaType": OCI_MANIFEST, "artifactType": BUNDLE_TYPE,
+        "config": {"mediaType": "application/vnd.oci.empty.v1+json", "digest": empty[0], "size": empty[1]},
+        "layers": [{"mediaType": BUNDLE_TYPE, "digest": layer[0], "size": layer[1]}],
+        "subject": {"mediaType": OCI_MANIFEST, "digest": subject, "size": subject_size}}, OCI_MANIFEST)
+    put_manifest("sha256-" + subject.removeprefix("sha256:"), {
+        "schemaVersion": 2, "mediaType": OCI_INDEX,
+        "manifests": [{"mediaType": OCI_MANIFEST, "digest": digest, "size": size, "artifactType": BUNDLE_TYPE}]},
+        OCI_INDEX)
 
 
 @pytest.mark.skipif(os.environ.get("OV_DOCKER_TESTS") != "1" or not docker_ready() or not shutil.which("crane"),
-                    reason="set OV_DOCKER_TESTS=1, with Docker, the toolchain image, crane and a registry at "
+                    reason="set OV_DOCKER_TESTS=1, with Docker, the toolchain image, crane, gh and a registry at "
                            "localhost:5000")
 class TestPublication:
     @pytest.fixture(scope="class", autouse=True)
@@ -36,91 +84,84 @@ class TestPublication:
         cls.work = tmp_path_factory.mktemp("ov-test-prepared")
         cls.toolchain = check_build.newest_toolchain()
         cls.row = next(row for row in prepared.inventory() if row[0].name == "example" and row[2] == cls.toolchain)
-        cls.handoff = cls.work / "handoff"
-        entries = prepared.produce(STORE, REGISTRY, cls.handoff, [cls.row])
-        builder = next(entry for entry in entries if entry["inputs"]["kind"] == "builder")
-        cls.inputs, cls.digest = builder["inputs"], builder["digest"]
-        cls.hex = builder["key"].removeprefix("sha256:")
-        cls.environment = {**os.environ, "REPOSITORY_ID": prepared.PUBLISHER_REPOSITORY_ID, "HEAD_SHA": "c" * 40,
-                           "RUN_ID": "7", "RUN_ATTEMPT": "1"}
+        handoff = cls.work / "handoff"
+        cls.entries = prepared.produce(REGISTRY, handoff, [cls.row], [])
+        assert sorted(entry["kind"] for entry in cls.entries) == ["builder", "project"]
+        authority = Authority()
+        cls.root = cls.work / "trusted-root.jsonl"
+        cls.root.write_text(authority.trusted_root())
+        for entry in cls.entries:
+            output = cls.work / f"output-{entry['tag']}"
+            pushed = subprocess.run([str(PUBLISH), "push", str(handoff), entry["tag"], PACKAGE], capture_output=True,
+                                    text=True, timeout=600, env={**os.environ, "GITHUB_OUTPUT": str(output)})
+            assert pushed.returncode == 0, pushed.stderr
+            assert f"digest={entry['digest']}" in output.read_text().splitlines()
+            attest(entry["digest"], authority.bundle(entry["digest"]))
+        cls.listed = cls.work / "tags.json"
+        cls.listed.write_text(json.dumps(prepared.tags([cls.row], prepared.docker_platform())))
 
-    def script(self, *arguments):
-        return subprocess.run([str(SCRIPT), *map(str, arguments)], env=self.environment, capture_output=True,
-                              text=True, timeout=600)
+    def verify(self, out):
+        done = subprocess.run([str(VERIFY), "--list", str(self.listed), "--out", str(out), "--repository", PACKAGE,
+                               "--test-trusted-root", str(self.root)], capture_output=True, text=True, timeout=600)
+        assert done.returncode == 0, done.stderr
+        return json.loads(out.read_text())
 
-    def test_a_published_record_is_what_a_consumer_reads_and_the_base_is_never_downloaded_again(self, monkeypatch):
-        records = self.work / "records"
-        staged = self.script("stage", self.handoff, STORE, records)
-        assert staged.returncode == 0, staged.stderr
-        bundle = self.work / "bundle.json"
-        bundle.write_text('{"stand-in": "attestation"}')
-        pushed = self.script("records", records, bundle, STORE)
-        assert pushed.returncode == 0, pushed.stderr
-        record, read_bundle = prepared.read_record(STORE, self.inputs)
-        assert read_bundle == bundle.read_bytes()
-        assert record == (records / self.hex / "preparation.json").read_bytes()
-        image = prepared.accepted_image(record, self.inputs, STORE)
-        assert image == f"{STORE}/images@{self.digest}"
+    def test_an_attested_image_is_what_the_builder_and_a_consumer_reuse_and_the_base_is_never_downloaded_again(
+            self, monkeypatch):
+        accepted = self.verify(self.work / "accepted.json")
+        assert sorted((entry["tag"], entry["hash"], entry["digest"]) for entry in accepted) == \
+            sorted((entry["tag"], entry["hash"], entry["digest"]) for entry in self.entries)
+        for entry in self.entries:
+            config = json.loads(subprocess.run(["crane", "config", f"{PACKAGE}@{entry['digest']}"], capture_output=True,
+                                               check=True, timeout=60).stdout)
+            assert config["config"]["Labels"][prepared.LABEL] == entry["hash"]
+        monkeypatch.setattr(prepared, "PACKAGE", PACKAGE)
+        # The builder hands over nothing that the verify step accepted.
+        assert prepared.produce(REGISTRY, self.work / "again", [self.row], accepted) == []
+        # A consumer builds nothing: each image comes by the digest of its accepted entry.
+        job, commit, toolchain = self.row
+        tag = f"oss-verify-test/prepared-consumer:{os.getpid()}"
 
-        def verify(record, bundle_path):
-            assert bundle_path.read_bytes() == bundle.read_bytes()
+        def built(*args, **kwargs):
+            raise AssertionError(f"a consumer built an image that the verify step accepted: {args}")
 
-        monkeypatch.setattr(prepared, "verify", verify)
-        reused = self.work / "reused"
-        assert prepared.produce(STORE, REGISTRY, reused, [self.row]) == []
-        assert json.loads((reused / "prepared.json").read_text()) == []
+        monkeypatch.setattr(check_build, "build_builder", built)
+        monkeypatch.setattr(check_build, "build_project", built)
+        monkeypatch.setenv(prepared.STORE_ENV, "1")
+        monkeypatch.setenv(prepared.ACCEPTED_ENV, str(self.work / "accepted.json"))
+        try:
+            prepared.prepare(job, commit, self.work / "consumer", toolchain, tag)
+            project = next(entry for entry in self.entries if entry["kind"] == "project")
+            ids = [subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", reference], capture_output=True,
+                                  text=True, check=True, timeout=60).stdout.strip()
+                   for reference in (tag, f"{PACKAGE}@{project['digest']}")]
+            assert ids[0] == ids[1]
+        finally:
+            subprocess.run(["docker", "image", "rm", "--force", tag], capture_output=True, timeout=600)
         # The consumer's engine holds the toolchain from its own registry: each of its layers is already there.
-        pulled = subprocess.run(["docker", "pull", image], capture_output=True, text=True, timeout=600)
+        builder = next(entry for entry in self.entries if entry["kind"] == "builder")
+        subprocess.run(["docker", "image", "rm", "--force", f"{PACKAGE}@{builder['digest']}"], capture_output=True,
+                       timeout=600)
+        pulled = subprocess.run(["docker", "pull", f"{PACKAGE}@{builder['digest']}"], capture_output=True, text=True,
+                                timeout=600)
         assert pulled.returncode == 0, pulled.stderr
         for layer in prepared.manifest_of(self.toolchain)["layers"]:
             short = layer["digest"].removeprefix("sha256:")[:12]
             assert re.search(rf"^{short}: Already exists$", pulled.stdout, re.M), (short, pulled.stdout)
-        # Published again, the record stands and no tag moves.
-        again = self.script("stage", self.handoff, STORE, self.work / "again")
-        assert again.returncode == 0, again.stderr
-        assert "the store holds its record" in again.stdout
-        assert not (self.work / "again" / self.hex).exists()
 
-    def test_a_tag_that_a_stopped_run_left_stays_and_the_image_is_pushed_by_its_digest(self):
-        # A run that stopped between stage and records left images:builder-<key> at another digest and no record.
-        store = f"{STORE}-stopped"
-        base = f"{STORE}/images:base-{self.toolchain.partition('@sha256:')[2]}"
-        tag = f"{store}/images:builder-{self.hex}"
-
-        def digest_of(reference):
-            done = subprocess.run(["crane", "digest", reference], capture_output=True, text=True, timeout=600)
-            return done.stdout.strip() if done.returncode == 0 else None
-
-        # Each copy stays in this registry, so it mounts the blobs that the producer's export left here.
-        for target in (base.replace(STORE, store, 1), tag):
-            assert subprocess.run(["crane", "copy", base, target], capture_output=True, timeout=600).returncode == 0
-        left = digest_of(tag)
-        assert left not in (None, self.digest)
-        records = self.work / "stopped"
-        staged = self.script("stage", self.handoff, store, records)
-        assert staged.returncode == 0, staged.stderr
-        assert "a stopped run left" in staged.stdout
-        assert digest_of(tag) == left
-        assert digest_of(f"{store}/images@{self.digest}") == self.digest
-        record = (records / self.hex / "preparation.json").read_bytes()
-        assert prepared.accepted_image(record, self.inputs, store) == f"{store}/images@{self.digest}"
-
-    def test_an_image_that_does_not_start_with_the_toolchain_s_blobs_is_refused(self):
-        # docker's own push of the builder: its first layers are the toolchain's, recompressed, so a consumer would
-        # download them again from the store.
-        local = f"{REGISTRY}/prepared/local:builder-{self.hex}"
-        handoff = self.work / "recompressed"
-        layout = handoff / "layouts" / f"builder-{self.hex}"
-        assert subprocess.run(["crane", "pull", "--format", "oci", local, str(layout)], timeout=600).returncode == 0
-        digest = subprocess.run(["crane", "digest", local], capture_output=True, text=True, check=True).stdout.strip()
-        (handoff / "prepared.json").write_text(json.dumps([{
-            "key": prepared.key(self.inputs), "inputs": self.inputs, "toolchain": self.toolchain, "digest": digest,
-            "layout": f"layouts/builder-{self.hex}"}]))
-        refused = self.script("stage", handoff, f"{STORE}-refused", self.work / "refused")
-        assert refused.returncode == 1
-        assert "does not start with the layers of" in refused.stderr
-        assert subprocess.run(["crane", "digest", f"{STORE}-refused/images:builder-{self.hex}"],
-                              capture_output=True).returncode != 0
+    def test_an_image_attested_for_another_input_hash_is_not_used(self):
+        # The builder's image under the project's tag: an attestation of the publisher, but a label of another hash.
+        builder, project = (next(entry for entry in self.entries if entry["kind"] == kind)
+                            for kind in ("builder", "project"))
+        assert subprocess.run(["crane", "tag", f"{PACKAGE}@{builder['digest']}", project["tag"]], capture_output=True,
+                              timeout=60).returncode == 0
+        try:
+            accepted = self.verify(self.work / "moved.json")
+            assert project["tag"] not in {entry["tag"] for entry in accepted}
+            assert builder["tag"] in {entry["tag"] for entry in accepted}
+        finally:
+            assert subprocess.run(["crane", "tag", f"{PACKAGE}@{project['digest']}", project["tag"]],
+                                  capture_output=True, timeout=60).returncode == 0
 
 
 @pytest.mark.skipif(os.environ.get("OV_DOCKER_TESTS") != "1" or not docker_ready(),
