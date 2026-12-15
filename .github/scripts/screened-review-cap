@@ -13,10 +13,11 @@
 # run, and charges each to one account: a run started by an event (workflow_run, issues) to the run's actor, the
 # account that opened, pushed, edited or reopened the item (a workflow_run run's actor is the actor of the Build or
 # Triage run that started it); a run started by hand to the author of the item that its name gives (`Pull request <n>`
-# or `Issue <n>`, review.yml's run-name), so that a person's re-runs use up the author's share and never the
-# starter's. A run by hand that names no item (a measurement of the screen) is charged to no one. Only review.yml's
-# runs count: no review runs in build.yaml after the merge that moved the review into review.yml, so the count started
-# again at that merge. A run counts when it is charged to an account without write access, route gave it trust
+# or `Issue <n>`, review.yml's run-name, which ends with ` · <request_id>` when `legion gh` started the run), so that a
+# person's re-runs use up the author's share and never the starter's. A run by hand that names no item (a measurement
+# of the screen) is charged to no one. Only review.yml's runs count: no review runs in build.yaml after the merge
+# that moved the review into review.yml, so the count started again at that merge. A run counts when it is charged to
+# an account without write access, route gave it trust
 # screen, and its screen job ran or may still run. Two artifacts that review.yml keeps for 2 days tell this: route's
 # step "Mark this run for the daily cap" keeps daily-cap-route when its trust is screen, and the screen job keeps
 # daily-cap-screen in its steps after its sign-ins ("Sign in to Google Cloud", then "Sign in to the screen's services",
@@ -74,7 +75,7 @@ export SINCE
 runs=$(gh api --method GET --paginate "repos/$REPO/actions/workflows/review.yml/runs" -f created=">=$SINCE" \
   -F per_page=100 --jq '.workflow_runs[] | select(.id < ($ENV.RUN_ID | tonumber) and .created_at >= $ENV.SINCE)
     | "\(.id) \(.created_at) \(.status // "-") \(.event) \(.actor.login // "-")"
-      + " \((.display_title // "" | capture("^(Pull request|Issue) (?<n>[1-9][0-9]*)$").n) // "-")"') \
+      + " \((.display_title // "" | capture("^(Pull request|Issue) (?<n>[1-9][0-9]*)( · [0-9a-f]{16})?$").n) // "-")"') \
   || fail "GitHub did not give this workflow's runs of the last 24 hours."
 # The runs that kept the artifact $1, which has not expired.
 marked() {

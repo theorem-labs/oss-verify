@@ -504,7 +504,9 @@ class TestHolds:
                                        "types": ["requested", "completed"]},
                       "workflow_dispatch": {"inputs": {"head_sha": {
                           "description": "The head commit of the open pull request into main whose four checks to post",
-                          "required": True, "type": "string"}}}}
+                          "required": True, "type": "string"}, "request_id": {
+                          "description": "The id `legion gh` gives a dispatch, which this run's title carries; leave it"
+                                         " empty", "type": "string", "required": False, "default": ""}}}}
         # The whole run, read and post, waits for the run before it for the same head, a run by hand for that head
         # included: so a run by hand cannot post an older answer over a newer run of the head's own events.
         concurrency = WORKFLOW["concurrency"]
