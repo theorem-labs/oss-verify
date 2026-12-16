@@ -1598,11 +1598,12 @@ jobs:
       # is off: the action would otherwise keep the tailscale binary in this repository's Actions cache and run it as
       # root from there, and the review job's cache holds its review session alone (above). log-mode is quiet: at the
       # pinned commit src/logging.ts silences the action's commands with any other log-mode only when the run is not
-      # in debug, so a re-run with debug logging would print to this public log the `tailscale up` command with this
-      # job's GitHub identity token, which the action does not mask (src/main.ts), and the output of `tailscale status
-      # --json`, the tailnet's nodes. quiet keeps them silent whatever the debug setting, and a command that fails
-      # still writes its error output. The job's 105 minutes hold every step's cap: join 3, the Review step's two
-      # attempts of 45 each, and logout 2.
+      # in debug, so a re-run with debug logging would print to this public log the `tailscale up` command and the
+      # output of `tailscale status --json`, the tailnet's nodes. The command's GitHub identity token would show as
+      # *** there: the Actions toolkit masks the token as it fetches it (@actions/core's OidcClient.getIDToken calls
+      # setSecret). quiet keeps them silent whatever the debug setting, and a command that fails still writes its
+      # error output. The job's 105 minutes hold every step's cap: join 3, the Review step's two attempts of 45 each,
+      # and logout 2.
       - name: Join Theorem's tailnet, to reach the model gateway and export this review's usage
         id: tailnet
         timeout-minutes: 3
