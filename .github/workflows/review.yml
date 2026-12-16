@@ -349,10 +349,10 @@ name: "Review"
 # this file's token for the node is ossv-review-yml-github (dispatch://INFRA-3746), and its client id below comes from
 # the apply of root/ for that issue on 2026-11-17. The export is tagged theorem.project=oss-verify,
 # theorem.subproject=<name> (or _change, or _issue: a project name never starts with `_`),
-# theorem.lane=enroll-review-ci and theorem.credential=oss-verify-ci. The export is a measurement and
-# never decides whether a review runs: if the job cannot join the tailnet, or the collector does not answer at its
-# address, the run's page carries a warning saying that this review's usage is not exported, and the review runs
-# without it.
+# theorem.lane=enroll-review-ci and theorem.credential=oss-verify-ci. The export is a measurement and never decides
+# whether a review runs: when the collector does not answer at its address, the run's page carries a warning saying
+# that this review's usage is not exported, and the review runs without it. A join that fails is another matter: the
+# review cannot reach the gateway without the node, so that step has no continue-on-error and fails the job.
 #
 # The review's session goes from one push to the next in the Actions cache, under the key
 # enroll-review/<pull request>/<project>/<run id>-<attempt>: ~/.claude/projects, where Claude Code keeps its sessions,
@@ -1595,14 +1595,14 @@ jobs:
       # commit, the action's action.yml gives the version input the default 1.104.2, and its src/main.ts puts
       # --accept-routes in every `tailscale up` and gives no --accept-dns, so Tailscale's DNS stays on. The test of
       # this step pins the exact set of its settings, so no version input and no args can be given at all. use-cache
-      # is off: the action would
-      # otherwise keep the tailscale binary in this repository's Actions cache and run it as root from there, and
-      # the review job's cache holds its review session alone (above). log-mode is quiet: at the pinned commit
-      # src/logging.ts silences the action's commands only when the run is not in debug, so a re-run with debug logging
-      # would print to this public log the `tailscale up` command with this job's GitHub identity token, which the
-      # action does not mask (src/main.ts), and the output of `tailscale status --json`, the tailnet's nodes. quiet
-      # keeps them silent whatever the debug setting, and a command that fails still writes its error output. The
-      # job's 105 minutes hold every step's cap: join 3, the Review step's two attempts of 45 each, and logout 2.
+      # is off: the action would otherwise keep the tailscale binary in this repository's Actions cache and run it as
+      # root from there, and the review job's cache holds its review session alone (above). log-mode is quiet: at the
+      # pinned commit src/logging.ts silences the action's commands with any other log-mode only when the run is not
+      # in debug, so a re-run with debug logging would print to this public log the `tailscale up` command with this
+      # job's GitHub identity token, which the action does not mask (src/main.ts), and the output of `tailscale status
+      # --json`, the tailnet's nodes. quiet keeps them silent whatever the debug setting, and a command that fails
+      # still writes its error output. The job's 105 minutes hold every step's cap: join 3, the Review step's two
+      # attempts of 45 each, and logout 2.
       - name: Join Theorem's tailnet, to reach the model gateway and export this review's usage
         id: tailnet
         timeout-minutes: 3
