@@ -341,14 +341,13 @@ name: "Review"
 # keeps a public endpoint with a bearer token until INFRA-832 deletes it; this job uses neither. The review job joins
 # the tailnet as an ephemeral node with the tag tag:ossv-review, and holds no token for the collector: Tailscale
 # makes the node from this job's GitHub identity token, and WireGuard authenticates and encrypts each connection.
-# The tag and its grants are declared in agent-infra's root/tailnetpolicy.go, whose policy test fails if the tag
-# reaches anything else. The tag reaches the collector's Tailscale Service svc:spend on tcp:80 (INFRA-832 S1a, merged
-# on 2026-10-30 as 99d1b5d; its bootstrap apply ran on 2026-10-31 at agent-infra c96f3d672, and the address below is
-# an output of that apply); the internal load balancer where the model gateway answers, on tcp:443 (the step that
-# joins the tailnet says how); the tailnet's DNS resolver on port 53; and the two read-only pages every node of the
-# tailnet may read (Dispatch and the results dashboard, on tcp:443). The federated identity that trades this file's
-# token for the node is ossv-review-yml-github (dispatch://INFRA-3746), and its client id below comes from the apply
-# of root/ for that issue on 2026-11-17. The
+# The tag and its grants are declared in agent-infra's root/tailnetpolicy.go. Of those grants, this job uses three:
+# the collector's Tailscale Service svc:spend on tcp:80 (INFRA-832 S1a, merged on 2026-10-30 as 99d1b5d; its bootstrap
+# apply ran on 2026-10-31 at agent-infra c96f3d672, and the address below is an output of that apply), the internal
+# load balancer where the model gateway answers, on tcp:443 (the step that joins the tailnet says how), and the
+# tailnet's DNS resolver on port 53, which every device of the tailnet may reach. The federated identity that trades
+# this file's token for the node is ossv-review-yml-github (dispatch://INFRA-3746), and its client id below comes from
+# the apply of root/ for that issue on 2026-11-17. The
 # export is tagged theorem.project=oss-verify, theorem.subproject=<name> (or _change, or _issue: a project name never
 # starts with `_`), theorem.lane=enroll-review-ci and theorem.credential=oss-verify-ci. The export is a measurement and
 # never decides whether a review runs: if the job cannot join the tailnet, or the collector does not answer at its
@@ -1579,23 +1578,24 @@ jobs:
           echo "$message" >> "$GITHUB_STEP_SUMMARY"
           exit 1
       # The node is ephemeral and preauthorized, and it carries tag:ossv-review. Without it the review cannot reach the
-      # model gateway, so a join that fails fails the review. The tag's grants are at the top of this file. The model
-      # gateway answers at an internal load balancer in Google Cloud (dispatch://INFRA-3173): Theorem's subnet routers
-      # carry the load balancer's address onto the tailnet as a subnet route, the tailnet's DNS resolves the gateway's
-      # name to that address, and agent-infra's root/tailnetpolicy.go grants tag:ossv-review the address on tcp:443
-      # alone. Dispatch's page and other Theorem services answer at the same load balancer, and each checks its own
-      # callers (the gateway checks the Google identity token of the step "Sign in to the model gateway"). The
-      # federated identity ossv-review-yml-github (dispatch://INFRA-3746) has claims that admit only this workflow of
-      # this repository, on refs/heads/main, in the environment enroll-review, on a GitHub-hosted runner. The apply of
-      # root/ for dispatch://INFRA-3746 on 2026-11-17 made the client id above. The job joins with its GitHub identity
-      # token, so no key is stored. One review job runs in a run attempt, so the run id and the attempt name the node.
-      # A Linux device takes a subnet route only with --accept-routes, and reaches a Tailscale Service's address, such
-      # as the collector's, only with Tailscale 1.94 or later or with --accept-routes (https://tailscale.com/kb/1552,
-      # "Access Tailscale Services from other devices"). It takes the tailnet's DNS unless it joins with
-      # --accept-dns=false. This action meets all three at the pinned commit: its action.yml gives the version input
-      # the default 1.104.2, and its src/main.ts puts --accept-routes in every `tailscale up` and gives no
-      # --accept-dns. The test of this step pins the exact set of its settings, so no version input and no args can be
-      # given at all. use-cache is off: the action would
+      # model gateway, so a join that fails fails the review. The grants this job uses are at the top of this file.
+      # The model gateway answers at an internal load balancer in Google Cloud (dispatch://INFRA-3173): Theorem's
+      # subnet routers carry the load balancer's address onto the tailnet as a subnet route, the tailnet's DNS
+      # resolves the gateway's name to that address, and agent-infra's root/tailnetpolicy.go grants tag:ossv-review
+      # the address on tcp:443 alone. Dispatch's page and other Theorem services answer at the same load balancer, and
+      # a service there that admits some callers alone checks the caller itself (the gateway checks the Google
+      # identity token of the step "Sign in to the model gateway"). The federated identity ossv-review-yml-github
+      # (dispatch://INFRA-3746) has claims that admit only this workflow of this repository, on refs/heads/main, in
+      # the environment enroll-review, on a GitHub-hosted runner. The apply of root/ for dispatch://INFRA-3746 on
+      # 2026-11-17 made the client id above. The job joins with its GitHub identity token, so no key is stored. One
+      # review job runs in a run attempt, so the run id and the attempt name the node. The node takes the gateway's
+      # subnet route only with --accept-routes, and the tailnet's DNS unless it joins with --accept-dns=false; from
+      # Tailscale 1.94 on, a Linux device reaches a Tailscale Service's address, such as the collector's, without
+      # --accept-routes (https://tailscale.com/kb/1552, "Access Tailscale Services from other devices"). At the pinned
+      # commit, the action's action.yml gives the version input the default 1.104.2, and its src/main.ts puts
+      # --accept-routes in every `tailscale up` and gives no --accept-dns, so Tailscale's DNS stays on. The test of
+      # this step pins the exact set of its settings, so no version input and no args can be given at all. use-cache
+      # is off: the action would
       # otherwise keep the tailscale binary in this repository's Actions cache and run it as root from there, and
       # the review job's cache holds its review session alone (above). log-mode is quiet: at the pinned commit
       # src/logging.ts silences the action's commands only when the run is not in debug, so a re-run with debug logging

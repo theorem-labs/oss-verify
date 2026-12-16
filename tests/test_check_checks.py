@@ -3252,15 +3252,15 @@ class ReviewJob(unittest.TestCase):
         # The review reaches the model gateway over the tailnet alone, so a join that fails fails the review.
         self.assertNotIn("continue-on-error", join)
         # Exactly these settings: another one, `args:` for example, would change how the node joins while the join
-        # still passed (`--accept-dns=false` would leave the gateway's name unresolved). `version:` is forbidden here
-        # too, so the action keeps its own default, 1.104.2, which is above the 1.94 a Linux device needs to reach a
-        # Tailscale Service's address; the action puts --accept-routes, which the gateway's subnet route needs, in
-        # every `tailscale up`.
+        # still passed (`--accept-dns=false` would turn off the tailnet's DNS, which resolves the gateway's name).
+        # `version:` is forbidden here too, so the action keeps its own default, 1.104.2: from 1.94 on, a Linux device
+        # reaches a Tailscale Service's address without --accept-routes. The gateway's subnet route needs
+        # --accept-routes, which the action puts in every `tailscale up`.
         self.assertEqual(set(join["with"]),
                          {"oauth-client-id", "audience", "tags", "hostname", "use-cache", "log-mode"})
-        # The node is the review's own: the one tag tag:ossv-review, whose grants the top of review.yml lists, from
-        # the federated identity whose audience names that tag. Another tag, or a second one, would give the node that
-        # tag's grants.
+        # The node is the review's own: the one tag tag:ossv-review, from the federated identity whose audience names
+        # that tag. Another tag, or a second one, would give the node that tag's grants. The top of review.yml lists
+        # the grants this job uses.
         self.assertEqual(join["with"]["tags"], "tag:ossv-review")
         self.assertEqual(join["with"]["audience"].rpartition("/")[2], join["with"]["tags"].removeprefix("tag:"))
         # This public repository's log never shows the action's commands, even on a re-run with debug logging: with
