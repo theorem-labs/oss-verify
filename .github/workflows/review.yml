@@ -1705,7 +1705,7 @@ jobs:
       # the command (src/main.ts), so a join that failed can still make the node. When the join never installed
       # tailscale, the step has nothing to log out and passes. When the runner itself is lost, Tailscale deletes the
       # node 30 to 60 minutes after its last activity. The step comes after both attempts of the review, and takes
-      # continue-on-error, as the join does: this is the measurement's own cleanup, and a failed logout must not skip
+      # continue-on-error, as the export does: this is the node's own cleanup, and a failed logout must not skip
       # the steps below it, which keep the draft, the verdicts and a held finding. The action's post step logs out
       # again at the end of the job.
       - name: Leave the tailnet
