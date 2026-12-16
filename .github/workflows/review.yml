@@ -319,10 +319,10 @@ name: "Review"
 # reaches over Theorem's tailnet alone, at the URL in the repository variable MODEL_GATEWAY_URL (ANTHROPIC_BASE_URL
 # below). The step "Check the model gateway's URL" stops the job before the sign-in unless that value is exactly
 # https://<host>: with no base URL, Claude Code would send the gateway's token to Anthropic's own API. The review job
-# signs in with no
-# stored key: Google's workload identity provider (Theorem's infrastructure code) trades the job's GitHub identity
-# token for a Google identity token of the service account oss-verify-ci, audience model-gateway-gce, which the gateway
-# serves as its team oss-verify-ci with model calls only, and which the Review step gives Claude Code as its API key.
+# signs in with no stored key: Google's workload identity provider (Theorem's infrastructure code) trades the job's
+# GitHub identity token for a Google identity token of the service account oss-verify-ci, audience model-gateway-gce,
+# which the gateway serves as its team oss-verify-ci with model calls only, and which the Review step gives Claude
+# Code as its API key.
 # Google's identity token lives one hour, longer than the Review step's 45 minutes, and the sign-in runs just before it;
 # "Review again" signs in again before it runs.
 # The provider admits this file, on refs/heads/main, from its own events. The review, screen, hold, comment and
@@ -347,9 +347,9 @@ name: "Review"
 # load balancer where the model gateway answers, on tcp:443 (the step that joins the tailnet says how), and the
 # tailnet's DNS resolver on port 53, which every device of the tailnet may reach. The federated identity that trades
 # this file's token for the node is ossv-review-yml-github (dispatch://INFRA-3746), and its client id below comes from
-# the apply of root/ for that issue on 2026-11-17. The
-# export is tagged theorem.project=oss-verify, theorem.subproject=<name> (or _change, or _issue: a project name never
-# starts with `_`), theorem.lane=enroll-review-ci and theorem.credential=oss-verify-ci. The export is a measurement and
+# the apply of root/ for that issue on 2026-11-17. The export is tagged theorem.project=oss-verify,
+# theorem.subproject=<name> (or _change, or _issue: a project name never starts with `_`),
+# theorem.lane=enroll-review-ci and theorem.credential=oss-verify-ci. The export is a measurement and
 # never decides whether a review runs: if the job cannot join the tailnet, or the collector does not answer at its
 # address, the run's page carries a warning saying that this review's usage is not exported, and the review runs
 # without it.
