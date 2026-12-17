@@ -5925,6 +5925,20 @@ class HeldRuns(Stand):
         self.jobs = {931: "success"}
         self.assertEqual(self.go(), [], self.log)
 
+    def test_held_runs_a_run_by_hand_that_legion_gh_keyed_counts_as_a_screen(self):
+        """`legion gh` ends the title of a run it starts with " · <request_id>", 16 lowercase hex digits: that run
+        screens the pull request that the title names before it. Another ending names no pull request."""
+        sha = "5" * 40
+        self.pulls = [self.pull(41, "erin/oss-verify", "f", sha)]
+        self.held = [self.held_run(4101, sha, "erin/oss-verify", "f", 180)]
+        self.reviews = [self.by_hand(931, "Pull request 41 · 0123456789abcdef", 60)]
+        self.jobs = {931: "success"}
+        self.assertEqual(self.go(), [], self.log)
+        for title in ("Pull request 41 · 0123456789ABCDEF", "Pull request 41 · 0123456789abcde",
+                      "Pull request 41 0123456789abcdef", "Pull request 410 · 0123456789abcdef"):
+            self.reviews = [self.by_hand(931, title, 60)]
+            self.assertEqual(self.go(), [self.starts("review.yml", 41)], (title, self.log))
+
     def test_held_runs_a_run_with_no_verdict_starts_the_head_again_at_most_once_an_hour(self):
         sha = "6" * 40
         for label, minutes, screen, held_at, again in (

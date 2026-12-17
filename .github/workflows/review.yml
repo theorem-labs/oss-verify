@@ -437,7 +437,10 @@ name: "Review"
 # starts the review of that head in this file (workflow_run). Held runs starts it also for a merged pull request whose
 # run of enroll-merged.yml GitHub holds, and the comment job of that run replays the merge.
 
-run-name: ${{ inputs.measure && 'Measure the screen' || (github.event_name == 'workflow_run' && format('Review of run {0}', github.event.workflow_run.id)) || ((inputs.issue || github.event.issue.number) && format('Issue {0}', inputs.issue || github.event.issue.number)) || format('Pull request {0}', inputs.pr) }}
+# A dispatch's request_id, which `legion gh` sends once cybermonklabs/legion#9592 lands, and finds this run by after a
+# lost answer, ends the title; a run with none keeps the title before it. enroll-dispatch, screened-review-cap
+# and Held runs read a run by hand's title with or without it.
+run-name: ${{ inputs.measure && 'Measure the screen' || (github.event_name == 'workflow_run' && format('Review of run {0}', github.event.workflow_run.id)) || ((inputs.issue || github.event.issue.number) && format('Issue {0}', inputs.issue || github.event.issue.number)) || format('Pull request {0}', inputs.pr) }}${{ inputs.request_id && format(' · {0}', inputs.request_id) || '' }}
 
 on:
   workflow_run:
@@ -469,6 +472,11 @@ on:
         description: "How many times each check answers each text of the set (1 to 5)"
         type: number
         default: 3
+      request_id:
+        description: The id `legion gh` gives a dispatch, which this run's title carries; leave it empty
+        type: string
+        required: false
+        default: ""
 
 permissions: {}
 # No job reads or writes the Actions cache unless it says so: the gather job restores the review's session, and the

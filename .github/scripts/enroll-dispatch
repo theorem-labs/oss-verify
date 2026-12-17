@@ -41,8 +41,9 @@ no pull request:
     the run that its title names, which must be a run of build.yaml on pull_request. review.yml's comment job writes
     the check run Enrollment review in the Review run, so the Review run's completion, not the Build run's, has this
     decide.
-  - A Review run started by hand on main (gh workflow run review.yml -f pr=<n>, title "Pull request <n>") is about the
-    head commit and the head of pull request <n>. That is how a maintainer has this look again at a pull request.
+  - A Review run started by hand on main (gh workflow run review.yml -f pr=<n>, title "Pull request <n>", or "Pull
+    request <n> · <request_id>" when `legion gh` started it) is about the head commit and the head of pull request <n>.
+    That is how a maintainer has this look again at a pull request.
 
 Any other run, but a merge's (below), is none. Among them: a Review run whose title names a Triage run or no run, a
 Review run of an issue ("Issue <n>") or of a measurement ("Measure the screen"), and a run by hand of another file.
@@ -216,10 +217,11 @@ REVIEW_APP = 5447700
 NOT_REVIEWED = "not yet reviewed"
 # Review: its comment job writes REVIEW_CHECK, and its completion runs this. A run on workflow_run, and a run by hand on
 # main, is main's copy. Its title (review.yml's run-name) names what it reviewed: the run after which it ran, or the
-# pull request that a run by hand names.
+# pull request that a run by hand names. A run by hand that `legion gh` started ends with " · <request_id>", 16
+# lowercase hex digits; a run on workflow_run has no request_id.
 REVIEW_WORKFLOW = ".github/workflows/review.yml"
 REVIEW_RUN_TITLE = re.compile(r"Review of run ([1-9][0-9]*)")
-REVIEW_PULL_TITLE = re.compile(r"Pull request ([1-9][0-9]*)")
+REVIEW_PULL_TITLE = re.compile(r"Pull request ([1-9][0-9]*)(?: · [0-9a-f]{16})?")
 # The label that someone other than the author, who can label (a member of theorem-labs, or one of its Apps), puts on an enrollment whose author the maintainer check does not show (a
 # pull request that our bot opened at a maintainer's request, for one): with it, the check is skipped. Putting it on
 # runs .github/workflows/maintainer-confirmed.yml, whose completion runs this again.
