@@ -153,10 +153,11 @@ def prepare(job, commit, work, toolchain, tag, token=None):
     """`job`'s project image `tag` at `commit`. With the switch on (chosen_store), it, or else the builder that it is
     built on, comes from the accepted file that ACCEPTED_ENV names, by the digest of the entry whose tag and input hash
     are its own; else, and with no such file or one that cannot be read, each is built here. The project is built FROM
-    a builder tag that only this run holds, which the pull of the accepted digest or the builder's own build sets:
-    another run on this engine can move the builder's shared tag. Return the id of that builder, the one that the
-    project image was built on; or None when the project image came from an accepted entry: it stands on the builder
-    that the publisher used, whose digest need not be the builder entry's now, and this run prepares none."""
+    the builder tag `<tag>-builder`, named after `tag`, which carries a hash of this run's work directory
+    (check_build.project_tag); the pull of the accepted digest or the builder's own build sets it, since another run on
+    this engine can move the builder's shared tag. Return the id of that builder, the one that the project image was
+    built on; or None when the project image came from an accepted entry: it stands on the builder that the publisher
+    used, whose digest need not be the builder entry's now, and this run prepares none."""
     entries = None
     if chosen_store():
         path = os.environ.get(ACCEPTED_ENV, "")

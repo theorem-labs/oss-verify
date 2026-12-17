@@ -30,7 +30,7 @@ PLATFORM = "linux/amd64"
 PACKAGE = "ghcr.io/theorem-labs/oss-fuzz-theorems-toolchain"
 BUILDER_DIGEST = "sha256:" + "6" * 64
 PROJECT_DIGEST = "sha256:" + "7" * 64
-# The builder tag that only the run of the project image "project:tag" holds.
+# The builder tag of a run whose project image is "project:tag".
 RUN_BUILDER = "project:tag-builder"
 
 
