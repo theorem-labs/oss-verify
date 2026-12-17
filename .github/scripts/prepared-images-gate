@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Copyright 2026 Theorem Labs, PBC
+# SPDX-License-Identifier: Apache-2.0
+#
+# prepared-images-gate: the gate of .github/workflows/prepared-images-publish.yaml, for the builder run RUN_ID in its
+# attempt RUN_ATTEMPT (the workflow_run event's), with gh authenticated by GH_TOKEN (actions: read, contents: read).
+# It accepts only a push run of .github/workflows/prepared-images.yaml in theorem-labs/oss-verify that succeeded, on
+# the branch main exactly, in that attempt, whose commit is on refs/heads/main (.github/scripts/on-main), and writes the
+# id of that run's artifact prepared-images to GITHUB_OUTPUT as artifact-id.
+#
+# It decides from the run's own record, not from the event in an if: the record of a pushed tag main says head_branch
+# main too, an expression compares strings without case, and a short main can name a tag.
+#
+# It refuses any other run: it writes each condition that failed, with the value it read, to its log and to
+# GITHUB_STEP_SUMMARY, writes no artifact-id, and exits 0. A refusal is the expected end of every other builder run,
+# and a failed run of the publisher reaches its owner. It exits 1 only when it cannot read what it decides on: the
+# run's record, main's commit and the compare with it, or the artifact of a run that it accepts.
+set -euo pipefail
+
+REPOSITORY=theorem-labs/oss-verify
+REPOSITORY_ID=1429568498
+WORKFLOW=.github/workflows/prepared-images.yaml
+ARTIFACT=prepared-images
+
+fail() { echo "::error::$1" >&2; exit 1; }
+
+refuse() {
+  {
+    echo "Builder run $RUN_ID, attempt $RUN_ATTEMPT, is not accepted: nothing is published."
+    printf -- '- %s\n' "$@"
+  } | tee -a "$GITHUB_STEP_SUMMARY"
+  exit 0
+}
+
+record() {
+  local read
+  read=$(gh api "repos/$REPOSITORY/actions/runs/$RUN_ID") || fail "the record of run $RUN_ID is not read"
+  jq -e 'type == "object"' <<< "$read" > /dev/null 2>&1 || fail "the record of run $RUN_ID is no JSON object"
+  printf '%s\n' "$read"
+}
+
+[[ ${RUN_ID:-} =~ ^[1-9][0-9]*$ ]] || fail "RUN_ID '${RUN_ID:-}' is no run id"
+[[ ${RUN_ATTEMPT:-} =~ ^[1-9][0-9]*$ ]] || fail "RUN_ATTEMPT '${RUN_ATTEMPT:-}' is no attempt"
+: "${GITHUB_OUTPUT:?}" "${GITHUB_STEP_SUMMARY:?}"
+
+run=$(record)
+reasons=$(jq -r --argjson id "$REPOSITORY_ID" --arg name "$REPOSITORY" --arg path "$WORKFLOW" \
+  --argjson attempt "$RUN_ATTEMPT" '
+  def need($what; $read; $want):
+    if $read == $want then empty else "\($what) is \($read | tojson), not \($want | tojson)" end;
+  need("event"; .event; "push"),
+  need("repository.id"; .repository.id; $id),
+  need("repository.full_name"; .repository.full_name; $name),
+  need("head_repository.id"; .head_repository.id; $id),
+  need("path"; .path; $path),
+  need("conclusion"; .conclusion; "success"),
+  need("head_branch"; .head_branch; "main"),
+  need("run_attempt"; .run_attempt; $attempt)' <<< "$run")
+if [ -n "$reasons" ]; then
+  mapfile -t refused <<< "$reasons"
+  refuse "${refused[@]}"
+fi
+
+head_sha=$(jq -r .head_sha <<< "$run")
+status=0
+said=$(REPOSITORY=$REPOSITORY HEAD_SHA=$head_sha "$(dirname "$0")/on-main" 2>&1) || status=$?
+case $status in
+  0) echo "$said" ;;
+  3) refuse "on-main: $said" ;;
+  *) printf '%s\n' "$said" >&2; fail "on-main read no answer for $head_sha (exit $status)" ;;
+esac
+
+artifacts=$(gh api "repos/$REPOSITORY/actions/runs/$RUN_ID/artifacts?name=$ARTIFACT") \
+  || fail "the artifacts of run $RUN_ID are not read"
+id=$(jq -r --arg name "$ARTIFACT" --argjson run "$RUN_ID" --arg sha "$head_sha" '
+  [.artifacts[]? | select(.name == $name)]
+  | if length == 1 and (.[0] | .expired == false and .workflow_run.id == $run and .workflow_run.head_sha == $sha
+                        and (.id | type) == "number")
+    then .[0].id else empty end' <<< "$artifacts" 2> /dev/null) || id=
+[ -n "$id" ] || fail "run $RUN_ID has not one unexpired artifact $ARTIFACT of its commit $head_sha"
+
+# A re-run replaces the artifact under the same name, so the one listed is the judged attempt's only while no later
+# attempt had started when it was listed.
+attempt=$(record | jq -c .run_attempt)
+[ "$attempt" = "$RUN_ATTEMPT" ] || refuse "run_attempt is $attempt, not $RUN_ATTEMPT, once the artifact list was read"
+
+echo "artifact-id=$id" >> "$GITHUB_OUTPUT"
+echo "Builder run $RUN_ID, attempt $RUN_ATTEMPT, at $head_sha is accepted: its artifact $ARTIFACT is $id." \
+  | tee -a "$GITHUB_STEP_SUMMARY"

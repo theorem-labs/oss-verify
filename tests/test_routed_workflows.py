@@ -12,7 +12,9 @@ route may skip reports a required check), and the routes' own steps, run on made
 job, which reports its required check and runs on every event. tests.yaml has the jobs suite and docker, which run on
 every event, and the job tests, which reports the required check after both. These also run the steps of tests.yaml's
 jobs: the checks of a pull request's base, the step that keeps a fork's change to projects/ from running any code, the
-steps that run the tests, and the step of the job tests.
+steps that run the tests, and the step of the job tests. And they run the step of each job that takes prepared images
+(build.yaml's build, tests.yaml's docker and prepared-images.yaml's builder) that runs
+.github/scripts/prepared-images-verify.
 """
 import importlib.util
 import itertools
@@ -1242,6 +1244,129 @@ def test_the_docker_job_makes_the_images_as_toolchain_images_yaml_does():
     made = [row for entry in tests["jobs"]["docker"]["strategy"]["matrix"]["include"]
             for row in entry["frame_pointers"].split()]
     assert sorted(made) == sorted(row for row, _ in FRAME_POINTER_IMAGES.values())
+
+
+# --- the prepared images: the step of each consumer, and of the builder, that runs the verify step ---
+
+
+# The step of each job that takes prepared images from ghcr.io: the inventory's tags, then
+# .github/scripts/prepared-images-verify on them.
+ACCEPT_STEP = "Accept the prepared images that main's publisher attested"
+# Each such job, and its step after ACCEPT_STEP that takes the accepted file: the CLI's in build.yaml, pytest's in
+# tests.yaml, and the builder's produce.
+ACCEPTING_JOBS = [
+    ("build.yaml", "project-builds",
+     "Prepare the project image once, compile it twice with oss-verify check, and measure its checks"),
+    ("tests.yaml", "docker", TESTS_STEP["docker"]),
+    ("prepared-images.yaml", "prepare", "Prepare the images whose tag was not accepted"),
+]
+# A stand-in oss_verify.prepared: it logs its arguments, and tags writes one entry to the file --out names.
+PREPARED_STAND_IN = f"""import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["CALLS"], "a") as calls:
+    calls.write(json.dumps({{"prepared": args}}) + "\\n")
+if args[0] == "tags":
+    with open(args[args.index("--out") + 1], "w") as out:
+        json.dump([{{"tag": "prepared-builder-{'a' * 64}", "hash": "sha256:{'a' * 64}"}}], out)
+"""
+# A stand-in .github/scripts/prepared-images-verify: it logs its arguments and whether the job's src/ ($SRC) is on its
+# module search path, and accepts each entry of the file --list names, with a digest, in the file --out names.
+VERIFY_STAND_IN = f"""import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["CALLS"], "a") as calls:
+    calls.write(json.dumps({{"verify": args, "src on its path": os.environ["SRC"] in sys.path}}) + "\\n")
+with open(args[args.index("--list") + 1]) as listed:
+    accepted = [{{**entry, "digest": "sha256:{'b' * 64}"}} for entry in json.load(listed)]
+with open(args[args.index("--out") + 1], "w") as out:
+    json.dump(accepted, out)
+"""
+
+
+def given(arguments, option):
+    """The arguments that give `option`: itself, as option=value, or as a prefix of it that argparse takes for it."""
+    return [argument for argument in arguments if argument.startswith("--")
+            and len(name := argument.split("=", 1)[0]) > 2 and option.startswith(name)]
+
+
+def accepting_case(tmp_path, name, job_name, consumer, edit=lambda text: text):
+    """Run ACCEPT_STEP of the job `job_name` of the workflow `name` (its script through `edit`), and for the builder its
+    step `consumer` too, in a checkout whose src/oss_verify/prepared.py and .github/scripts/prepared-images-verify are
+    PREPARED_STAND_IN and VERIFY_STAND_IN, with the job's env, its PYTHONPATH naming that src/, and python3 the
+    interpreter of these tests. Check that the step runs tags, then the verify step on the file that tags wrote, with no
+    custom trusted root, with --fail-on-read-error only in the builder, and without the job's src/ on its module search
+    path; that the verify step's accepted file is the one `consumer` takes; and that the job installs gh before."""
+    checkout, temp = tmp_path / "checkout", tmp_path / "runner-temp"
+    for path, text in (("src/oss_verify/__init__.py", ""), ("src/oss_verify/prepared.py", PREPARED_STAND_IN),
+                       (".github/scripts/prepared-images-verify", VERIFY_STAND_IN)):
+        (checkout / path).parent.mkdir(parents=True, exist_ok=True)
+        (checkout / path).write_text(text)
+    temp.mkdir()
+    bin = tmp_path / "bin"
+    bin.mkdir()
+    (bin / "python3").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+    (bin / "python3").chmod(0o755)
+    flow = workflow(name)
+    job = flow["jobs"][job_name]
+    ctx = {"github.workspace": str(checkout), "runner.temp": str(temp)}
+    calls = tmp_path / "calls"
+    job_env = {key: interpolated(str(value), ctx) for key, value in (job.get("env") or {}).items()}
+    environment = {**os.environ, **job_env, "PATH": f"{bin}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": str(temp),
+                   "CALLS": str(calls), "SRC": str(checkout / "src")}
+    assert environment["PYTHONPATH"] == str(checkout / "src"), environment["PYTHONPATH"]
+    names = [s.get("name") for s in job["steps"]]
+    assert names.index("Install gh") < names.index(ACCEPT_STEP) < names.index(consumer), names
+    run = subprocess.run(["bash", "-e", "-c", edit(step(job, ACCEPT_STEP)["run"])], cwd=checkout, env=environment,
+                         capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stdout + run.stderr
+    taking = step(job, consumer)
+    builder = name == "prepared-images.yaml"
+    if builder:
+        run = subprocess.run(["bash", "-e", "-c", taking["run"]], cwd=checkout, env=environment, capture_output=True,
+                             text=True, timeout=60)
+        assert run.returncode == 0, run.stdout + run.stderr
+    logged = [json.loads(line) for line in calls.read_text().splitlines()]
+    assert [next(iter(call)) for call in logged] == ["prepared", "verify"] + (["prepared"] if builder else []), logged
+    tags, verify = logged[0]["prepared"], logged[1]["verify"]
+    assert tags[:2] == ["tags", "--out"] and len(tags) == 3, tags
+    assert verify[verify.index("--list") + 1] == tags[2], verify
+    assert not given(verify, "--test-trusted-root"), f"{name}: the verify step gets a custom trusted root: {verify}"
+    assert bool(given(verify, "--fail-on-read-error")) == builder, verify
+    assert logged[1]["src on its path"] is False, \
+        f"{name}: the verify step has the job's src/ on its module search path"
+    accepted = verify[verify.index("--out") + 1]
+    assert json.loads(pathlib.Path(accepted).read_text())[0]["digest"] == "sha256:" + "b" * 64
+    if builder:
+        produce = logged[2]["prepared"]
+        assert produce[0] == "produce" and produce[produce.index("--accepted") + 1] == accepted, produce
+    else:
+        assert interpolated(taking["env"]["OSS_VERIFY_PREPARED_ACCEPTED"], ctx) == accepted, taking["env"]
+        assert interpolated(str(taking["env"].get("OSS_VERIFY_PREPARED_STORE", job["env"].get(
+            "OSS_VERIFY_PREPARED_STORE"))), ctx) == "1", taking["env"]
+
+
+@pytest.mark.parametrize("name, job, consumer", ACCEPTING_JOBS)
+def test_each_job_that_takes_prepared_images_takes_only_what_the_verify_step_accepted(tmp_path, name, job, consumer):
+    accepting_case(tmp_path, name, job, consumer)
+
+
+@pytest.mark.parametrize("old, new, said", [
+    ('--out "$RUNNER_TEMP/prepared-accepted.json"',
+     '--out "$RUNNER_TEMP/prepared-accepted.json" --test-trusted-root "$RUNNER_TEMP/root.json"',
+     "gets a custom trusted root"),
+    ('--out "$RUNNER_TEMP/prepared-accepted.json"',
+     '--out "$RUNNER_TEMP/prepared-accepted.json" --test-trusted="$RUNNER_TEMP/root.json"',
+     "gets a custom trusted root"),
+    ("python3 -I .github/scripts/prepared-images-verify", "python3 -P .github/scripts/prepared-images-verify",
+     "has the job's src/ on its module search path"),
+], ids=["a custom trusted root", "one by an abbreviation", "PYTHONPATH read"])
+@pytest.mark.parametrize("name, job, consumer", ACCEPTING_JOBS)
+def test_control_a_verify_step_with_a_test_root_or_the_jobs_src(tmp_path, name, job, consumer, old, new, said):
+    def edit(text):
+        assert text.count(old) == 1, text
+        return text.replace(old, new)
+
+    with pytest.raises(AssertionError, match=said):
+        accepting_case(tmp_path, name, job, consumer, edit)
 
 
 # --- the triage comment: triage.yaml's one job, and review.yml's route after it ---

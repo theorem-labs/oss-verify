@@ -66,7 +66,9 @@ The move:
        cannot read stops it before its push step. When ghcr.io holds the image, publish-prebuilt tags it there, and
        pushes nothing else. Two prebuilt rows of one language get two tags. It fails
        unless the image on ghcr.io holds one directory <flav>-<key> of the runtime of each flav. Only publish and
-       publish-prebuilt can write packages, and remake-prebuilt's token writes nothing. publish-prebuilt runs no docker
+       publish-prebuilt, and the job publish of prepared-images-publish.yaml (its images under the tag prefix
+       prepared-, their attestations, and their toolchains by digest), can write packages, and remake-prebuilt's token
+       writes nothing. publish-prebuilt runs no docker
        and no script of the repository. In both jobs the token goes to the pinned download of the digest alone, and in
        publish-prebuilt to the push step's env too; each action is pinned by its commit, each checkout keeps no copy of
        the token (persist-credentials: false), remake-prebuilt's make runs with no token in its environment and no
@@ -2259,11 +2261,12 @@ shutil.copyfile(home / "archive", args[args.index("-o") + 1])
         self.assertIn("publish-prebuilt: the steps whose script reads GITHUB_SHA", str(caught.exception))
 
     def writers_case(self, tree=ROOT):
-        """The jobs of the workflows of `tree` whose token can write packages (grants): publish and publish-prebuilt
-        alone. A job whose token has the repository's default permissions, where neither the job nor its workflow sets
-        any, counts too: that default can write. A workflow that starts only on workflow_call has no token of its own:
-        its jobs run with the calling job's permissions at most, and this reads the calling job itself, as
-        .github/scripts/workflow-credentials does."""
+        """The jobs of the workflows of `tree` whose token can write packages (grants): publish and publish-prebuilt,
+        and the job publish of prepared-images-publish.yaml, which writes the same package (its images under the tag
+        prefix prepared-, their attestations, and their toolchains by digest), alone. A job whose token has the
+        repository's default permissions, where neither the job nor its workflow sets any, counts too: that default can
+        write. A workflow that starts only on workflow_call has no token of its own: its jobs run with the calling job's
+        permissions at most, and this reads the calling job itself, as .github/scripts/workflow-credentials does."""
         found = set()
         for path in sorted((tree / ".github" / "workflows").iterdir()):
             if path.suffix not in (".yml", ".yaml"):
@@ -2274,11 +2277,22 @@ shutil.copyfile(home / "archive", args[args.index("-o") + 1])
                 default = "permissions" not in job and "permissions" not in workflow and not called_only
                 if default or self.grants(workflow, name, "packages") == "write":
                     found.add((path.name, name))
-        self.assertEqual(found, {(self.PUBLISH, "publish"), (self.PUBLISH, "publish-prebuilt")},
+        self.assertEqual(found, {(self.PUBLISH, "publish"), (self.PUBLISH, "publish-prebuilt"),
+                                 ("prepared-images-publish.yaml", "publish")},
                          "the jobs of the workflows whose token can write packages")
 
-    def test_only_publish_and_publish_prebuilt_can_write_packages(self):
+    def test_only_publish_publish_prebuilt_and_the_prepared_images_publish_can_write_packages(self):
         self.writers_case()
+
+    def test_control_the_prepared_images_builder_with_packages_write(self):
+        # prepared-images.yaml's prepare runs the code of src/ and the inventory's Dockerfiles.
+        self.passes_unchanged(self.writers_case)
+        changed = self.copy_tree("changed", [(".github/workflows/prepared-images.yaml", self.in_job(
+            "prepare", "    permissions:\n", "    permissions:\n      packages: write\n"))])
+        with self.assertRaises(AssertionError) as caught:
+            self.writers_case(changed)
+        self.assertIn("the jobs of the workflows whose token can write packages", str(caught.exception))
+        self.assertIn("('prepared-images.yaml', 'prepare')", str(caught.exception))
 
     def test_control_prebuilt_with_packages_write(self):
         # prebuilt of toolchain-images.yaml runs the code of a pull request, and runs on pull_request.
@@ -4678,8 +4692,8 @@ class WorkflowRunNames(Stand):
     one workflow file of .github/workflows."""
 
     # The files that listen to a workflow_run at the head.
-    LISTENERS = {"enroll-dispatch.yml", "held-runs.yml", "required-checks.yml", "review.yml",
-                 "toolchain-images-publish.yaml"}
+    LISTENERS = {"enroll-dispatch.yml", "held-runs.yml", "prepared-images-publish.yaml", "required-checks.yml",
+                 "review.yml", "toolchain-images-publish.yaml"}
 
     def case(self, tree=ROOT):
         """Each workflow file of `tree` with a workflow_run trigger, and each name in its workflows: exactly one

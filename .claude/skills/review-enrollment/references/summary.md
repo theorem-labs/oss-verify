@@ -10,7 +10,7 @@ Opened by <login> on <date>. <Draft or ready>. Repository <owner/repo> at `<ref>
 ## Facts
 | fuzz target | build | .text bytes | file bytes | static |
 <one row for each binary>
-Language: <language>. Reproducible: <yes or no>. `publish`: <value, or after_fixes by default>. `patch_style.md`: <beside project.yaml, in the repository, or none>.
+Language: <language>. Two fresh compilations from one prepared project image produce identical published binaries: <yes or no>. `publish`: <value, or after_fixes by default>. `patch_style.md`: <beside project.yaml, in the repository, or none>.
 
 ## Verdicts
 | check | verdict | evidence |

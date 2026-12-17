@@ -19,21 +19,27 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BUILDER_DIR = ROOT / "infra" / "base-builder"
+# Python's bytecode caches. An import writes one beside a module of a build context, so the hashes of a context leave
+# out each entry of this name (tree_hash), and docker build gets a copy without them (sent_context): a cache in the
+# image would be code that no hash holds.
+BYTECODE_CACHE = "__pycache__"
 CACHE = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or "~/.cache").expanduser() / "oss-verify-check"
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 TOOLCHAINS = ROOT / "infra" / "toolchains.tsv"
 # How a toolchain's UBSan builds choose their checks: the release's fixed flags, or the project's ubsan_checks.
 UBSAN_MODES = ("fixed", "checks")
-# In the work directory of an `oss-verify check` run: the tags of the project images that run built, one a line
-# (record_image).
+# In the work directory of an `oss-verify check` run: the tags of its project images and of their builders
+# (`<project tag>-builder`), one a line (record_image).
 IMAGES = "images"
 # The label on every container that an `oss-verify check` run starts: its work directory (work_label).
 WORK_LABEL = "oss-verify-check.work"
@@ -446,8 +452,10 @@ def in_checkout(checkout, path):
 
 
 def tree_hash(directory):
-    """A hash of every file under `directory` (less Python's bytecode caches): its relative path, its mode and its
-    bytes. A symbolic link counts as the text of the link, not what it points to, as `docker build` sends it. Each
+    """A hash of what docker build gets of `directory` (sent_context): each entry's path, kind and permission bits, a
+    file's bytes and a link's text, ignore files included. A symbolic link counts as the text of the link, not what it
+    points to. Modification times are left out: a checkout sets each to the time of that checkout, so they would give
+    every runner a hash of its own. So are the entries named BYTECODE_CACHE, which docker build does not get. Each
     field goes in with its length in front, so no two trees give one stream (a file whose bytes look like the next
     file's path cannot pass for two files), and a file's bytes go in by their own SHA-256, read in chunks."""
     digest = hashlib.sha256()
@@ -455,22 +463,44 @@ def tree_hash(directory):
     def field(data):
         digest.update(len(data).to_bytes(8, "big") + data)
 
-    for path in sorted(directory.rglob("*")):
-        relative = path.relative_to(directory)
-        if "__pycache__" in relative.parts:
-            continue
-        if path.is_symlink():
-            for data in (b"link", os.fsencode(relative), os.fsencode(os.readlink(path))):
-                field(data)
-        elif path.is_file():
+    entries = []
+    for top, names, files in os.walk(directory, followlinks=False):
+        names[:] = sorted(name for name in names if name != BYTECODE_CACHE)
+        entries += [pathlib.Path(top, name) for name in names + files if name != BYTECODE_CACHE]
+    for path in sorted(entries):
+        mode = path.lstat().st_mode
+        fields = [os.fsencode(path.relative_to(directory)), f"{stat.S_IMODE(mode):o}".encode()]
+        if stat.S_ISLNK(mode):
+            fields = [b"link", *fields, os.fsencode(os.readlink(path))]
+        elif stat.S_ISDIR(mode):
+            fields = [b"directory", *fields]
+        elif stat.S_ISREG(mode):
             content = hashlib.sha256()
             with open(path, "rb") as handle:
                 while chunk := handle.read(1 << 20):
                     content.update(chunk)
-            for data in (b"file", os.fsencode(relative), f"{path.stat().st_mode & 0o111:o}".encode(),
-                         content.digest()):
-                field(data)
+            fields = [b"file", *fields, content.digest()]
+        else:
+            fields = [b"other", *fields]
+        for data in fields:
+            field(data)
     return digest.hexdigest()
+
+
+@contextlib.contextmanager
+def sent_context(directory, work):
+    """A copy of the build context `directory` for docker build, without its BYTECODE_CACHE entries. The copy keeps
+    what tree_hash hashes of the rest: each entry's path, kind and permission bits, a file's bytes, a
+    symbolic link as a link, and the ignore files. It is made in the run's directory `work`, whose files the run's
+    docker commands already read, and not in the system's temporary directory: a Docker client with a private /tmp,
+    as Docker's snap package has, cannot read a path there."""
+    work.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="context-", dir=work) as scratch:
+        copy = pathlib.Path(scratch) / "context"
+        # A work directory inside the context (--dir in the project's directory) holds this copy too: leave it out.
+        shutil.copytree(directory, copy, symlinks=True, ignore=lambda where, names: [
+            name for name in names if name == BYTECODE_CACHE or pathlib.Path(where, name) == pathlib.Path(scratch)])
+        yield copy
 
 
 @contextlib.contextmanager
@@ -604,35 +634,46 @@ def build_environment():
     return {**os.environ, "BUILDX_NO_DEFAULT_ATTESTATIONS": "1"}
 
 
-def build_builder(image=None, suffix="", no_cache=False):
-    """Build the builder image from infra/base-builder, FROM the toolchain `image` (the newest for C if None). Return
-    its tag. Two runs on this host that build the same builder at once take turns (cache_lock), and the second finds
-    the first's layers in Docker's build cache: two BuildKit builds that export one tag together fail the second with
-    "image ... already exists" (Docker 29's containerd image store). The turn is a courtesy to another run: where the
-    cache directory cannot hold its lock (a read-only home), the build goes on without it."""
+def builder_tag(image):
+    """The local tag of the builder made FROM the toolchain `image`, which every run on this engine shares: it names
+    infra/base-builder's content and the toolchain. A local build writes it, and so does prepared.produce's pull of an
+    accepted builder, so another run can move it. `oss-verify check` builds its project FROM a builder tag named after
+    its project image's tag (prepared.prepare); prepared.produce, alone on the builder workflow's runner, builds FROM
+    this one."""
+    return f"oss-verify-base-builder:{tree_hash(BUILDER_DIR)[:16]}-{toolchain_id(image)}"
+
+
+def build_builder(image=None, *, work, own=None):
+    """Build the builder image from infra/base-builder, FROM the toolchain `image` (the newest for C if None), with
+    the copy of its context in the run's directory `work` (sent_context). Return the shared tag (builder_tag). `own`,
+    the calling run's tag for the builder of its project, names the image of the same build too: another run on this
+    engine can move the shared tag. Two runs on this host that build the same builder at once take turns (cache_lock),
+    and the second finds the first's layers in Docker's build cache: two BuildKit builds that export one tag together
+    fail the second with "image ... already exists" (Docker 29's containerd image store). The turn is a courtesy to
+    another run: where the cache directory cannot hold its lock (a read-only home), the build goes on without it."""
     image = image or newest_toolchain()
-    tag = f"oss-verify-base-builder:{tree_hash(BUILDER_DIR)[:16]}-{toolchain_id(image)}{suffix}"
+    tag = builder_tag(image)
     require_buildkit()
     step(f"docker build: the builder ({tag}), FROM {image}")
-    cache = ["--no-cache"] if no_cache else []
     with contextlib.ExitStack() as turn:
         try:
             turn.enter_context(cache_lock(CACHE / "builders" / tag))
         except OSError as error:
             say(f"note: no turn for the builder: {error}. Another run that builds it at the same time can fail.")
-        if run("docker", "build", "--progress=plain", *cache, "--build-arg", f"TOOLCHAIN={image}", "-t", tag,
-               str(BUILDER_DIR), env=build_environment()) != 0:
+        context = turn.enter_context(sent_context(BUILDER_DIR, work))
+        if run("docker", "build", "--progress=plain", "--build-arg", f"TOOLCHAIN={image}", "-t", tag,
+               *(("-t", own) if own else ()), str(context), env=build_environment()) != 0:
             raise Failed("the builder image does not build (is the toolchain image available?)")
     return tag
 
 
-def project_tag(job, commit, builder, home, suffix=""):
+def project_tag(job, commit, builder, home):
     """The tag of the project image: the upstream commit, and a hash of what this repository puts into the image (the
     project's directory, and the builder it is built FROM, whose tag hashes infra/base-builder and the toolchain) and
     of the run's work directory `home`. So no two runs on one Docker host share a tag, and removing one run's tag never
     takes another's image; the same inputs still reuse docker's layer cache."""
     inputs = hashlib.sha256(f"{tree_hash(job.directory)}\0{builder}\0{home}".encode()).hexdigest()
-    return f"oss-verify-check/{job.name}:{commit[:12]}-{inputs[:12]}{suffix}"
+    return f"oss-verify-check/{job.name}:{commit[:12]}-{inputs[:12]}"
 
 
 def work_label(home):
@@ -792,8 +833,9 @@ def containers_stopped():
 
 
 def record_image(record, tag):
-    """Add `tag` to the file `record`, one tag a line, before the image is built: the project images this run makes,
-    for a caller to remove those and no other run's."""
+    """Add `tag` to the file `record`, one tag a line, before the image is built or tagged: the tags of the project
+    images and builders that this run makes, each named after a hash of its work directory (project_tag), for a caller
+    to remove those and no other run's."""
     with open(record, "a", encoding="utf-8") as handle:
         handle.write(f"{tag}\n")
 
@@ -1058,7 +1100,7 @@ def check_secret_mount(dockerfile, text, token, where):
                      "credential. A public library is fetched with none: take the mount off.")
 
 
-def build_project(job, commit, builder, tag, work, no_cache=False, token=None):
+def build_project(job, commit, builder, tag, work, token=None):
     """Build the project's Dockerfile on the builder, with network access, into image `tag`.
 
     `token`, for a library in infra/private-libraries.tsv, goes to docker as the BuildKit secret oss-verify-git-token
@@ -1071,27 +1113,28 @@ def build_project(job, commit, builder, tag, work, no_cache=False, token=None):
     if token:
         args += ["--secret", f"id={GIT_TOKEN_SECRET},env={GIT_TOKEN_ENV}"]
         environment[GIT_TOKEN_ENV] = token
-    if job.dockerfile:
-        checkout = work / "src"
-        step(f"clone {job.repo} at {commit}")
-        clone(job.repo, commit, checkout, token)
-        dockerfile = in_checkout(checkout, job.dockerfile)
-        if not dockerfile.is_file():
-            raise Failed(f"no Dockerfile at {job.dockerfile} in the repository")
-        if not (dockerfile.parent / "build.sh").is_file():
-            say(f"note: no build.sh beside {job.dockerfile}: the Dockerfile must create $SRC/build.sh itself")
-        where = ["-f", str(dockerfile), str(checkout)]
-        say(f"Dockerfile: the repository's own, {job.dockerfile}; the build context is the repository")
-    else:
-        dockerfile = job.directory / "Dockerfile"
-        where = ["-f", str(dockerfile), str(job.directory)]
-        say(f"Dockerfile: the one beside project.yaml; the build context is projects/{job.name}/")
-    check_secret_mount(dockerfile, dockerfile.read_text(encoding="utf-8", errors="replace"), token, job.repo)
-    step(f"docker build: the project ({tag}); the network is available")
-    cache = ["--no-cache"] if no_cache else []
-    if run("docker", "build", "--progress=plain", *cache, *args, "-t", tag, *where,
-           env=environment, token=token) != 0:
-        raise Failed("docker build of the project's Dockerfile failed")
+    with contextlib.ExitStack() as stack:
+        if job.dockerfile:
+            checkout = work / "src"
+            step(f"clone {job.repo} at {commit}")
+            clone(job.repo, commit, checkout, token)
+            dockerfile = in_checkout(checkout, job.dockerfile)
+            if not dockerfile.is_file():
+                raise Failed(f"no Dockerfile at {job.dockerfile} in the repository")
+            if not (dockerfile.parent / "build.sh").is_file():
+                say(f"note: no build.sh beside {job.dockerfile}: the Dockerfile must create $SRC/build.sh itself")
+            where = ["-f", str(dockerfile), str(checkout)]
+            say(f"Dockerfile: the repository's own, {job.dockerfile}; the build context is the repository")
+        else:
+            dockerfile = job.directory / "Dockerfile"
+            context = stack.enter_context(sent_context(job.directory, work))
+            where = ["-f", str(context / "Dockerfile"), str(context)]
+            say(f"Dockerfile: the one beside project.yaml; the build context is projects/{job.name}/")
+        check_secret_mount(dockerfile, dockerfile.read_text(encoding="utf-8", errors="replace"), token, job.repo)
+        step(f"docker build: the project ({tag}); the network is available")
+        if run("docker", "build", "--progress=plain", *args, "-t", tag, *where,
+               env=environment, token=token) != 0:
+            raise Failed("docker build of the project's Dockerfile failed")
 
 
 def sources(tag, *, labels):

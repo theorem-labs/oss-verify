@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+# Copyright 2026 Theorem Labs, PBC
+# SPDX-License-Identifier: Apache-2.0
+"""prepared-images-verify --list LIST --out ACCEPTED [--repository REF] [--fail-on-read-error]
+                       [--test-trusted-root FILE]
+
+The check of origin of the prepared images, and the only one: src/ uses a prepared image only by a digest that this
+accepted. LIST is the JSON array of {"tag", "hash"} that `python3 -P -m oss_verify.prepared tags` writes. For each
+tag, this reads the tag's manifest once from REF (default ghcr.io/theorem-labs/oss-fuzz-theorems-toolchain), and from
+then on works only by its digest, the SHA-256 of the bytes read: it reads the manifest again by that digest, the
+configuration blob that the manifest names, and the attestation bundles stored for the digest. It accepts the digest
+when gh attestation verify passes one bundle, as GitHub's attestation of the manifest by the publisher's workflow on
+refs/heads/main of theorem-labs/oss-verify, and the configuration's label oss-verify.prepared.input-hash is the listed
+hash. It writes ACCEPTED, always: the JSON array of {"tag", "hash", "digest"} of the accepted tags. Each tag gets one
+line of log, which says that it is accepted or why it is not.
+
+Every read is anonymous. A failure rejects its tag alone, and a rejected tag's image is prepared where it is needed.
+Under --fail-on-read-error, which the builder passes, a registry read that failed for another reason than not-found
+(no whole answer in time, or an HTTP status other than 404) also makes the exit status 1, after ACCEPTED is written:
+the registry then said nothing of what it holds, and the builder stops rather than prepare and publish again images
+that it may hold. An answer that the registry served whole is no failed read, since whoever pushed the tag chose it.
+--test-trusted-root FILE gives gh that custom trusted root in place of its own, and only tests pass it.
+"""
+import argparse
+import hashlib
+import http.client
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+REPOSITORY = "theorem-labs/oss-verify"
+PUBLISHER = "https://github.com/theorem-labs/oss-verify/.github/workflows/prepared-images-publish.yaml@refs/heads/main"
+SOURCE_REF = "refs/heads/main"
+# gh 2.68.0 to 2.101.0 compare --source-ref without case (GHSA-4mq3-hpgx-9cx8), so they pass a certificate whose
+# source ref is refs/heads/Main.
+GH_MINIMUM = (2, 102, 0)
+PACKAGE = "ghcr.io/theorem-labs/oss-fuzz-theorems-toolchain"
+LABEL = "oss-verify.prepared.input-hash"
+TAG = re.compile(r"prepared-(?:builder|project)-([0-9a-f]{64})")
+DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+SMALL = 1 << 20  # the most bytes of a manifest, a configuration, a referrers index or a bundle that this reads
+REFERRERS = 64  # the most referrers of one digest that this reads
+READ_SECONDS = 60  # the longest that one registry read may take, its token's read included
+GH_SECONDS = 120  # the longest that one run of gh may take
+MANIFESTS = ("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json")
+INDEXES = ("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json")
+BUNDLE_TYPES = "application/vnd.dev.sigstore.bundle."
+NETWORK_ERRORS = (OSError, http.client.HTTPException, ValueError)
+
+
+class Rejected(Exception):
+    """The tag's image is not used."""
+
+
+class Missing(Rejected):
+    """The registry answered 404."""
+
+
+class ReadFailed(Rejected):
+    """A registry read failed for another reason than not-found."""
+
+
+def sha256(data):
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def field(value, *names):
+    """value[names[0]][names[1]]..., or None where a value on the way is no JSON object or lacks the name."""
+    for name in names:
+        value = value.get(name) if isinstance(value, dict) else None
+    return value
+
+
+def parse(data, what):
+    try:
+        return json.loads(data)
+    except (ValueError, RecursionError):
+        raise Rejected(f"{what} is no JSON") from None
+
+
+def bounded(response, deadline, url):
+    """The body of `response`, which must be at most SMALL bytes and come before `deadline`."""
+    data = b""
+    while len(data) <= SMALL:
+        if time.monotonic() > deadline:
+            raise ReadFailed(f"{url}: no whole answer within {READ_SECONDS} seconds")
+        chunk = response.read1(SMALL + 1 - len(data))
+        if not chunk:
+            return data
+        data += chunk
+    raise Rejected(f"{url}: an answer of more than {SMALL} bytes")
+
+
+def seconds_left(deadline, url):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise ReadFailed(f"{url}: no whole answer within {READ_SECONDS} seconds")
+    return left
+
+
+class Registry:
+    """Anonymous reads of the repository `reference` (host/name). A registry on this machine speaks http, as Docker
+    allows for it; any other speaks https."""
+
+    def __init__(self, reference):
+        host, _, name = reference.partition("/")
+        self.scheme = "http" if host.partition(":")[0] in ("localhost", "127.0.0.1") else "https"
+        self.base = f"{self.scheme}://{host}/v2/{name}/"
+        self.authorization = None
+
+    def get(self, path, accept=()):
+        """The body of GET <base><path>. The registry's bearer challenge is answered with a token asked for with no
+        credential. Raise Missing, ReadFailed or Rejected."""
+        url = self.base + path
+        deadline = time.monotonic() + READ_SECONDS
+        for attempt in range(2):
+            headers = {"Accept": ", ".join(accept)} if accept else {}
+            if self.authorization:
+                headers["Authorization"] = self.authorization
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, headers=headers),
+                                            timeout=seconds_left(deadline, url)) as response:
+                    return bounded(response, deadline, url)
+            except urllib.error.HTTPError as error:
+                challenge = error.headers.get("WWW-Authenticate", "")
+                error.close()
+                if error.code == 404:
+                    raise Missing(f"{url}: not found") from None
+                if error.code != 401 or attempt or not challenge.lower().startswith("bearer "):
+                    raise ReadFailed(f"{url}: HTTP {error.code}") from None
+                self.authorization = self.token(challenge, deadline, url)
+            except NETWORK_ERRORS as error:
+                raise ReadFailed(f"{url}: {error}") from None
+
+    def token(self, challenge, deadline, url):
+        fields = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
+        realm = fields.get("realm", "")
+        # The registry names the realm, and urlopen also opens file: and data: addresses.
+        if urllib.parse.urlsplit(realm).scheme not in ("https", self.scheme):
+            raise ReadFailed(f"{url}: the bearer challenge's realm {realm!r} is not https")
+        query = urllib.parse.urlencode({name: fields[name] for name in ("service", "scope") if name in fields})
+        try:
+            with urllib.request.urlopen(f"{realm}?{query}", timeout=seconds_left(deadline, realm)) as response:
+                answer = json.loads(bounded(response, deadline, realm))
+        except (*NETWORK_ERRORS, RecursionError) as error:
+            raise ReadFailed(f"{realm}: no token: {error}") from None
+        token = field(answer, "token") or field(answer, "access_token")
+        if not isinstance(token, str):
+            raise ReadFailed(f"{realm}: the answer holds no token")
+        return f"Bearer {token}"
+
+
+def blob(registry, digest):
+    data = registry.get(f"blobs/{digest}")
+    if sha256(data) != digest:
+        raise Rejected(f"the blob {digest} does not have its digest")
+    return data
+
+
+def referred_bundle(registry, entry):
+    """The bundle that the referrer `entry`, a descriptor of an index, holds as its manifest's one layer."""
+    digest = field(entry, "digest")
+    if not str(field(entry, "artifactType")).startswith(BUNDLE_TYPES) or not DIGEST.fullmatch(str(digest)):
+        raise Rejected("no bundle")
+    manifest = registry.get(f"manifests/{digest}", MANIFESTS)
+    layers = field(parse(manifest, "a referrer"), "layers")
+    if sha256(manifest) != digest or not isinstance(layers, list) or len(layers) != 1 \
+            or not DIGEST.fullmatch(str(field(layers[0], "digest"))):
+        raise Rejected("no bundle")
+    return blob(registry, layers[0]["digest"])
+
+
+def bundles_of(registry, digest):
+    """The attestation bundles that the registry stores for `digest`: its referrers by the referrers API, or, where
+    that API answers 404 as ghcr.io's does, by the referrers tag sha256-<hex>, where actions/attest stores them. A
+    referrer that is not one bundle is left out, so that a fake one beside the publisher's stops nothing."""
+    try:
+        index = registry.get(f"referrers/{digest}", INDEXES[:1])
+    except Missing:
+        try:
+            index = registry.get(f"manifests/sha256-{digest.removeprefix('sha256:')}", INDEXES)
+        except Missing:
+            return []
+    entries = field(parse(index, "the referrers index"), "manifests")
+    if not isinstance(entries, list):
+        raise Rejected(f"the referrers of {digest} are no index")
+    if len(entries) > REFERRERS:
+        raise Rejected(f"{digest} has more than {REFERRERS} referrers")
+    bundles = []
+    for entry in entries:
+        try:
+            bundles.append(referred_bundle(registry, entry))
+        except ReadFailed:
+            raise
+        except Rejected:
+            continue
+    return bundles
+
+
+def attest(gh, manifest, bundle, root, environment):
+    """Why gh attestation verify does not pass `bundle` as the publisher's attestation of the file `manifest`, or
+    nothing when it does."""
+    command = [gh, "attestation", "verify", str(manifest), "--bundle", str(bundle), "--repo", REPOSITORY,
+               "--cert-identity", PUBLISHER, "--source-ref", SOURCE_REF]
+    if root is not None:
+        command += ["--custom-trusted-root", str(root)]
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=GH_SECONDS,
+                              env=environment, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return f"gh attestation verify did not run: {error}"
+    if done.returncode != 0:
+        return f"gh attestation verify refused it: {' '.join(done.stderr.split())[-300:]}"
+    return ""
+
+
+def check(registry, tag, listed, gh, root, environment, scratch):
+    """The digest of `tag`'s image, which this accepts for the input hash `listed`; else raise Rejected."""
+    try:
+        digest = sha256(registry.get(f"manifests/{tag}", MANIFESTS + INDEXES))
+    except Missing:
+        raise Missing("no such tag") from None
+    manifest = registry.get(f"manifests/{digest}", MANIFESTS + INDEXES)
+    if sha256(manifest) != digest:
+        raise Rejected(f"the manifest read by its digest {digest} does not have that digest")
+    document = parse(manifest, f"the manifest {digest}")
+    if field(document, "mediaType") in INDEXES or field(document, "manifests") is not None:
+        raise Rejected(f"{digest} is an index, not one image manifest")
+    config = field(document, "config", "digest")
+    if field(document, "schemaVersion") != 2 or field(document, "mediaType") not in MANIFESTS \
+            or not DIGEST.fullmatch(str(config)) or not isinstance(field(document, "layers"), list):
+        raise Rejected(f"{digest} is not one image manifest")
+    label = field(parse(blob(registry, config), f"the configuration of {digest}"), "config", "Labels", LABEL)
+    if label != listed:
+        raise Rejected(f"the label {LABEL} of {digest} is {label!r}, not {listed}")
+    bundles = bundles_of(registry, digest)
+    if not bundles:
+        raise Rejected(f"no attestation is stored for {digest}")
+    (scratch / "manifest.json").write_bytes(manifest)
+    for number, bundle in enumerate(bundles):
+        (scratch / f"bundle-{number}.json").write_bytes(bundle)
+        why = attest(gh, scratch / "manifest.json", scratch / f"bundle-{number}.json", root, environment)
+        if not why:
+            return digest
+    raise Rejected(f"no bundle of {len(bundles)} for {digest} passes: {why}")
+
+
+def usable_gh(environment):
+    """(the path of gh, None) when the gh on PATH is GH_MINIMUM or later, else (None, why not)."""
+    gh = shutil.which("gh", path=environment.get("PATH"))
+    if gh is None:
+        return None, "no gh on PATH"
+    try:
+        done = subprocess.run([gh, "--version"], capture_output=True, text=True, errors="replace",
+                              timeout=GH_SECONDS, env=environment, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return None, f"gh --version did not run: {error}"
+    version = re.match(r"gh version (\d+)\.(\d+)\.(\d+)", done.stdout)
+    if done.returncode != 0 or not version or tuple(map(int, version.groups())) < GH_MINIMUM:
+        said = done.stdout.strip().splitlines()[:1]
+        return None, f"gh says {said[0] if said else 'nothing'!r}, not {'.'.join(map(str, GH_MINIMUM))} or later"
+    return gh, None
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="prepared-images-verify")
+    parser.add_argument("--list", type=pathlib.Path, required=True)
+    parser.add_argument("--out", type=pathlib.Path, required=True)
+    parser.add_argument("--repository", default=PACKAGE)
+    parser.add_argument("--fail-on-read-error", action="store_true")
+    parser.add_argument("--test-trusted-root", type=pathlib.Path)
+    options = parser.parse_args(argv)
+    accepted, failed = [], False
+    try:
+        entries = json.loads(options.list.read_text(encoding="utf-8"))
+        if not isinstance(entries, list):
+            raise ValueError("it is no JSON array")
+    except (OSError, ValueError, RecursionError) as error:
+        options.out.write_text("[]\n", encoding="utf-8")
+        print(f"prepared-images-verify: {options.list} is no list of tags: {error}", file=sys.stderr)
+        return 1
+    environment = {name: value for name, value in os.environ.items()
+                   if name not in ("GH_TOKEN", "GITHUB_TOKEN", "GH_HOST")}
+    gh, unusable = usable_gh(environment)
+    registry = Registry(options.repository)
+    try:
+        with tempfile.TemporaryDirectory(prefix="prepared-images-verify-") as scratch:
+            for number, entry in enumerate(entries):
+                tag, listed = field(entry, "tag"), field(entry, "hash")
+                matched = TAG.fullmatch(tag) if isinstance(tag, str) else None
+                name = tag if matched else repr(entry)
+                try:
+                    if not matched or listed != f"sha256:{matched[1]}":
+                        raise Rejected("the entry is no tag prepared-<kind>-<hex> with its hash sha256:<hex>")
+                    if unusable:
+                        raise Rejected(unusable)
+                    directory = pathlib.Path(scratch) / str(number)
+                    directory.mkdir()
+                    digest = check(registry, tag, listed, gh, options.test_trusted_root, environment, directory)
+                except Rejected as why:
+                    failed = failed or isinstance(why, ReadFailed)
+                    print(f"{name}: rejected: {why}", flush=True)
+                else:
+                    accepted.append({"tag": tag, "hash": listed, "digest": digest})
+                    print(f"{name}: accepted {digest}", flush=True)
+    finally:
+        options.out.write_text(json.dumps(accepted, indent=1) + "\n", encoding="utf-8")
+    return 1 if failed and options.fail_on_read_error else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

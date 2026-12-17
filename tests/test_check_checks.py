@@ -3905,7 +3905,7 @@ def main_only_on_pull_request(path, job, holds):
     credential with `holds` and declares no environment."""
     where = f"{path}: the job {job} can get a credential ({holds})"
     return [f"{where} and declares no environment, so a run of any branch gets it: it must declare one of comment, "
-            "enroll-review, required-checks, review-screen, whose one deployment branch is main",
+            "enroll-review, prepared-images, required-checks, review-screen, whose one deployment branch is main",
             f"{where} and its workflow starts on pull_request, where it would run beside a pull request's code"]
 
 
@@ -4191,8 +4191,9 @@ class Owners(unittest.TestCase):
         # The workflows with a credential today: the check reads them, so it can fail.
         self.assertEqual(sorted(reads), [f".github/workflows/{name}" for name in (
             "codeql-actions.yml", "codeql-c-cpp.yml", "codeql-python.yml", "codeql.yml",
-            "enroll-dispatch.yml", "held-runs.yml", "required-checks.yml", "review.yml",
-            "toolchain-images-publish.yaml")])
+            "enroll-dispatch.yml", "held-runs.yml", "prepared-images-publish.yaml", "required-checks.yml",
+            "review.yml", "toolchain-images-publish.yaml")])
+        self.assertIn(".github/scripts/prepared-images-gate", reads[".github/workflows/prepared-images-publish.yaml"])
         self.assertIn(".github/scripts/review-gather", reads[".github/workflows/review.yml"])
         # The poster's post job reads the script that its read job ran, through its outputs: both owned.
         self.assertIn(".github/scripts/required-check", reads[".github/workflows/required-checks.yml"])
@@ -4712,8 +4713,9 @@ CREDENTIALED_JOBS = {
     (".github/workflows/review.yml", "triage", "comment"),
     (".github/workflows/enroll-dispatch.yml", "dispatch", "comment"),
     (".github/workflows/required-checks.yml", "post", "required-checks"),
+    (".github/workflows/prepared-images-publish.yaml", "publish", "prepared-images"),
 }
-MAIN_ONLY = "comment, enroll-review, required-checks, review-screen"
+MAIN_ONLY = "comment, enroll-review, prepared-images, required-checks, review-screen"
 NO_ENVIRONMENT = (" and declares no environment, so a run of any branch gets it: it must declare one of "
                   f"{MAIN_ONLY}, whose one deployment branch is main")
 # What (m) says of a run that can put other code than its run's own commit in the workspace.
@@ -4786,7 +4788,8 @@ def test_each_credentialed_job_is_listed_with_its_environment():
 
 def test_each_main_only_environment_has_main_as_its_one_branch():
     """The list in the script is the environments whose deployment-branch policies GitHub gave as main alone, saved by
-    gh api repos/theorem-labs/oss-verify/environments/<name>/deployment-branch-policies on 2026-11-26."""
+    gh api repos/theorem-labs/oss-verify/environments/<name>/deployment-branch-policies on 2026-11-26, and on
+    2026-12-17 for prepared-images."""
     saved = sorted(path.stem for path in (CREDENTIAL_FIXTURES / "environments").glob("*.json"))
     assert saved == sorted(workflow_credentials().MAIN_ONLY_ENVIRONMENTS)
     for name in saved:

@@ -1,9 +1,10 @@
 # Copyright 2026 Theorem Labs, PBC
 # SPDX-License-Identifier: Apache-2.0
 """Build tests/fixtures/example with the link records of oss-verify check --checks, and check what the records and the
-runs of the checks of the binaries give. TestProgram runs oss-verify check on tests/fixtures/program, a port of one
-whole program, and checks what it records and refuses, and the environment that the program's build sees. Needs Docker
-and the toolchain image:
+runs of the checks of the binaries give; and run oss-verify check --twice --checks, whose checks of the binaries read
+the first compilation's records. TestProgram runs oss-verify check on tests/fixtures/program, a port of one whole
+program, and checks what it records and refuses, and the environment that the program's build sees. Needs Docker and
+the toolchain image:
 
     OV_DOCKER_TESTS=1 uv run pytest
 
@@ -30,10 +31,11 @@ from oss_verify import check_binaries
 from oss_verify import check_build
 from oss_verify import check_links
 from oss_verify import manifest
+from oss_verify import prepared
 from oss_verify import validate
-from test_builder import RUN, at_once, compile_builds, docker_ready
+from test_builder import (ONE_TARGET, RUN, at_once, check_twice, compile_builds, docker_ready, example_copy,
+                          inventory_job, remove_images)
 
-FIXTURE = pathlib.Path(__file__).resolve().parent / "fixtures" / "example"
 TAG = f"oss-verify-test/example-records:{RUN}"
 QEMU = shutil.which("qemu-riscv64-static")
 BUILDS = ["plain", "ubsan", "asan"]
@@ -87,11 +89,10 @@ class TestRecords:
         cls = request.cls
         cls.work = tmp_path_factory.mktemp("ov-test-records")
         # A finalizer runs when this fixture fails too, so a compile failure removes this process's image as well.
-        request.addfinalizer(lambda: subprocess.run(["docker", "image", "rm", TAG], capture_output=True))
-        job = check_build.Job(name="example", directory=FIXTURE, repo="https://example.invalid/example", ref="",
-                              dockerfile="", builds=BUILDS, fuzz_targets=None)
-        builder = check_build.build_builder()
-        check_build.build_project(job, "0" * 40, builder, TAG, cls.work)
+        request.addfinalizer(lambda: subprocess.run(["docker", "image", "rm", TAG, f"{TAG}-builder"],
+                                                    capture_output=True))
+        job, commit = inventory_job("example", check_build.newest_toolchain(), builds=BUILDS)
+        prepared.prepare(job, commit, cls.work, check_build.newest_toolchain(), TAG)
         labels = check_build.work_label(cls.work)
         # The six compiles at once: the recorded and the unrecorded builds read nothing of each other.
         at_once(lambda kind: compile_builds(TAG, {build: cls.work / kind / build for build in BUILDS}, labels,
@@ -181,6 +182,35 @@ class TestRecords:
             if build == "asan":
                 # The AddressSanitizer runtime's shadow: a mapping of 4 GiB or more, which qemu's log cannot print.
                 assert any(int(fields[3], 16) >= 1 << 32 for fields in mmaps), mmaps[:5]
+
+
+@pytest.mark.skipif(os.environ.get("OV_DOCKER_TESTS") != "1" or not docker_ready(),
+                    reason="set OV_DOCKER_TESTS=1, with Docker and the toolchain image, to build the fixture")
+class TestTwiceWithChecks:
+    def test_the_checks_of_the_binaries_read_the_first_compilation(self, tmp_path):
+        """oss-verify check --twice --checks: the first compilation records its links and the second records none, the
+        two make the same bytes, and the checks of the binaries read the first one's records into manifest.yaml,
+        beside the rebuild block."""
+        job = check_build.Job(name="example", directory=example_copy(tmp_path / "project", ONE_TARGET),
+                              repo="https://example.invalid/example", ref="0" * 40, dockerfile="", builds=["plain"],
+                              fuzz_targets=None)
+        work, report = tmp_path / "work", tmp_path / "checks.md"
+        try:
+            code = check_twice(job, work, "--checks", str(report), "--checks-budget", "1")
+        finally:
+            remove_images(work)
+        assert code == 0
+        data = yaml.safe_load((work / "manifest.yaml").read_text())
+        assert data["rebuild"]["result"] == "identical"
+        assert (work / "raw" / "plain" / ".records").is_dir()
+        assert not (work / "twice" / "raw" / "plain" / ".records").exists()
+        instrumented = data["binary_checks"]["targets"]["example_fuzzer"]["plain"]["instrumented"]
+        assert instrumented["result"] == "plain", instrumented
+        listing = data["targets"]["example_fuzzer"]["builds"]["plain"]["uninstrumented"]
+        assert "libc" in {entry["kind"] for entry in listing}, listing
+        text = report.read_text()
+        assert "### The checks of the binaries" in text, text
+        assert "could not run them" not in text, text
 
 
 @dataclasses.dataclass
@@ -346,9 +376,9 @@ class TestProgram:
 
     @staticmethod
     def remove_images(work):
-        """Remove the project images of the oss-verify check run with the work directory `work`, which it lists in
-        work/images (check_build.record_image), as tests/test_append_docker.py does. The builder images stay, as the
-        other Docker tests leave them."""
+        """Remove the tags that the oss-verify check run with the work directory `work` lists in work/images
+        (check_build.record_image), its project images and its own builder tag, as tests/test_append_docker.py does.
+        The builder images stay, as the other Docker tests leave them."""
         tags = check_build.recorded_images(work / check_build.IMAGES)
         if tags:
             subprocess.run(["docker", "image", "rm", *tags], capture_output=True)
