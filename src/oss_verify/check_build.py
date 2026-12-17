@@ -38,8 +38,8 @@ FULL_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 TOOLCHAINS = ROOT / "infra" / "toolchains.tsv"
 # How a toolchain's UBSan builds choose their checks: the release's fixed flags, or the project's ubsan_checks.
 UBSAN_MODES = ("fixed", "checks")
-# In the work directory of an `oss-verify check` run: the tags of the project images that run built, one a line
-# (record_image).
+# In the work directory of an `oss-verify check` run: the tags of its project images, and the builder tag that only it
+# holds, one a line (record_image).
 IMAGES = "images"
 # The label on every container that an `oss-verify check` run starts: its work directory (work_label).
 WORK_LABEL = "oss-verify-check.work"
@@ -635,18 +635,20 @@ def build_environment():
 
 
 def builder_tag(image):
-    """The local tag of the builder made FROM the toolchain `image`: it names infra/base-builder's content and the
-    toolchain, so a run can look for a prepared builder before it builds one."""
+    """The local tag of the builder made FROM the toolchain `image`, which every run on this engine shares: it names
+    infra/base-builder's content and the toolchain. A local build writes it, so another run can move it while a run
+    builds on it: a run builds its project FROM a builder tag of its own (prepared.prepare)."""
     return f"oss-verify-base-builder:{tree_hash(BUILDER_DIR)[:16]}-{toolchain_id(image)}"
 
 
-def build_builder(image=None, *, work):
+def build_builder(image=None, *, work, own=None):
     """Build the builder image from infra/base-builder, FROM the toolchain `image` (the newest for C if None), with
-    the copy of its context in the run's directory `work` (sent_context). Return its tag. Two runs on this host that
-    build the same builder at once take turns (cache_lock), and the second finds the first's layers in Docker's build
-    cache: two BuildKit builds that export one tag together fail the second with "image ... already exists" (Docker
-    29's containerd image store). The turn is a courtesy to another run: where the cache directory cannot hold its
-    lock (a read-only home), the build goes on without it."""
+    the copy of its context in the run's directory `work` (sent_context). Return its tag. `own`, a tag that only the
+    calling run holds, names the image of the same build too: another run on this engine can move the shared tag.
+    Two runs on this host that build the same builder at once take turns (cache_lock), and the second finds the
+    first's layers in Docker's build cache: two BuildKit builds that export one tag together fail the second with
+    "image ... already exists" (Docker 29's containerd image store). The turn is a courtesy to another run: where the
+    cache directory cannot hold its lock (a read-only home), the build goes on without it."""
     image = image or newest_toolchain()
     tag = builder_tag(image)
     require_buildkit()
@@ -658,7 +660,7 @@ def build_builder(image=None, *, work):
             say(f"note: no turn for the builder: {error}. Another run that builds it at the same time can fail.")
         context = turn.enter_context(sent_context(BUILDER_DIR, work))
         if run("docker", "build", "--progress=plain", "--build-arg", f"TOOLCHAIN={image}", "-t", tag,
-               str(context), env=build_environment()) != 0:
+               *(("-t", own) if own else ()), str(context), env=build_environment()) != 0:
             raise Failed("the builder image does not build (is the toolchain image available?)")
     return tag
 
@@ -829,8 +831,8 @@ def containers_stopped():
 
 
 def record_image(record, tag):
-    """Add `tag` to the file `record`, one tag a line, before the image is built: the project images this run makes,
-    for a caller to remove those and no other run's."""
+    """Add `tag` to the file `record`, one tag a line, before the image is built or tagged: the tags that only this run
+    holds, for a caller to remove those and no other run's."""
     with open(record, "a", encoding="utf-8") as handle:
         handle.write(f"{tag}\n")
 

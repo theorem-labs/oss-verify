@@ -250,7 +250,8 @@ def check_twice(job, work, *options):
 
 
 def remove_images(*works):
-    """Remove each project image that the oss-verify check runs in the work directories `works` recorded."""
+    """Remove each tag that the oss-verify check runs in the work directories `works` recorded: their project images and
+    their own builder tags."""
     for work in works:
         for image in check_build.recorded_images(work / check_build.IMAGES):
             subprocess.run(["docker", "image", "rm", image], capture_output=True)
@@ -264,7 +265,7 @@ class Builder(unittest.TestCase):
         cls.scratch = tempfile.TemporaryDirectory(prefix="ov-test-builder.")
         # Class cleanups run last first, so the image goes before its scratch directory.
         cls.addClassCleanup(cls.scratch.cleanup)
-        cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", TAG], capture_output=True)
+        cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", TAG, f"{TAG}-builder"], capture_output=True)
         cls.work = pathlib.Path(cls.scratch.name)
         cls.job, commit = inventory_job("example", check_build.newest_toolchain(), builds=BUILDS)
         prepared.prepare(cls.job, commit, cls.work, check_build.newest_toolchain(), TAG)
@@ -426,8 +427,9 @@ class Builder(unittest.TestCase):
                 data = yaml.safe_load((work / "manifest.yaml").read_text())
                 # The repository at the commit was the build context: the image holds its checkout.
                 self.assertEqual(data["sources"], {"/src/example": commit})
-                [tag] = check_build.recorded_images(work / check_build.IMAGES)
+                tag, builder = check_build.recorded_images(work / check_build.IMAGES)
                 self.assertEqual(data["builder"]["project_image"], check_build.image_id(tag))
+                self.assertEqual(data["builder"]["image"], check_build.image_id(builder))
                 self.assertEqual(data["rebuild"]["builder"], data["builder"])
                 self.assertEqual(data["rebuild"]["result"], "identical")
                 self.assertEqual(data["rebuild"]["targets"], data["targets"])
@@ -499,7 +501,7 @@ class UbsanChecks(unittest.TestCase):
                           'echo "${c#/in/} $?"; done')
                 done = run_in_container(tag, runner, (inputs, "/in"), (raw, "/raw"))
             finally:
-                subprocess.run(["docker", "image", "rm", tag], capture_output=True)
+                subprocess.run(["docker", "image", "rm", tag, f"{tag}-builder"], capture_output=True)
         results = dict(line.split() for line in done.stdout.splitlines())
         self.assertEqual(results, {"case-n": "132", "case-o": "0"})
 
@@ -535,7 +537,7 @@ class UbsanChecks(unittest.TestCase):
                 for (build, _, checks), found in zip(variants, at_once(compile_and_run, variants)):
                     results[build, checks[-1]] = found
             finally:
-                subprocess.run(["docker", "image", "rm", tag], capture_output=True)
+                subprocess.run(["docker", "image", "rm", tag, f"{tag}-builder"], capture_output=True)
         for build in ("ubsan", "asan-ubsan"):
             self.assertEqual(results[build, "array-bounds"], {"case-f": "0", "case-l": "0", "case-m": "0"}, build)
             self.assertEqual(results[build, "strict-flex-arrays"], {"case-f": "132", "case-l": "0", "case-m": "0"},
@@ -567,7 +569,8 @@ class PythonBuilder(unittest.TestCase):
     def setUpClass(cls):
         cls.scratch = tempfile.TemporaryDirectory(prefix="ov-test-python.")
         cls.addClassCleanup(cls.scratch.cleanup)
-        cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", PYTHON_TAG], capture_output=True)
+        cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", PYTHON_TAG, f"{PYTHON_TAG}-builder"],
+                            capture_output=True)
         cls.work = pathlib.Path(cls.scratch.name)
         job, commit = inventory_job("python-example", check_build.newest_toolchain("python"), builds=BUILDS,
                                     fuzz_targets=["fuzz_example"], language="python")
@@ -813,7 +816,8 @@ class RustBuilder(unittest.TestCase):
     def setUpClass(cls):
         cls.scratch = tempfile.TemporaryDirectory(prefix="ov-test-rust.")
         cls.addClassCleanup(cls.scratch.cleanup)
-        cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", RUST_TAG], capture_output=True)
+        cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", RUST_TAG, f"{RUST_TAG}-builder"],
+                            capture_output=True)
         cls.work = pathlib.Path(cls.scratch.name)
         job, commit = inventory_job("rust-example", check_build.newest_toolchain("rust"), builds=BUILDS,
                                     fuzz_targets=["example_fuzzer"], language="rust")
@@ -874,7 +878,7 @@ class GoBuilder(unittest.TestCase):
     def setUpClass(cls):
         cls.scratch = tempfile.TemporaryDirectory(prefix="ov-test-go.")
         cls.addClassCleanup(cls.scratch.cleanup)
-        cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", GO_TAG], capture_output=True)
+        cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", GO_TAG, f"{GO_TAG}-builder"], capture_output=True)
         cls.work = pathlib.Path(cls.scratch.name)
         job, commit = inventory_job("go-example", check_build.newest_toolchain("go"), builds=["plain"],
                                     fuzz_targets=["example_fuzzer"], language="go")
@@ -968,7 +972,8 @@ class AllocationFailureOnCjson(unittest.TestCase):
     def setUpClass(cls):
         cls.scratch = tempfile.TemporaryDirectory(prefix="ov-test-cjson.")
         cls.addClassCleanup(cls.scratch.cleanup)
-        cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", CJSON_TAG], capture_output=True)
+        cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", CJSON_TAG, f"{CJSON_TAG}-builder"],
+                            capture_output=True)
         cls.work = pathlib.Path(cls.scratch.name)
         job, commit = inventory_job("cjson", row_image(RELEASE_C_ROW), builds=BUILDS)
         prepared.prepare(job, commit, cls.work, row_image(RELEASE_C_ROW), CJSON_TAG)
@@ -1075,7 +1080,7 @@ class FramePointers:
         toolchains = {"base": row_image(row), "fp": os.environ[variable]}
         cls.tags = {kind: f"oss-verify-test/{job.name}-frame-pointers:{kind}-{RUN}" for kind in toolchains}
         for tag in cls.tags.values():
-            cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", tag], capture_output=True)
+            cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", tag, f"{tag}-builder"], capture_output=True)
         at_once(lambda kind: prepared.prepare(job, commit, cls.work, toolchains[kind], cls.tags[kind]), toolchains)
         cls.results = dict(zip(cls.runs, at_once(cls.compile, cls.runs)))
 

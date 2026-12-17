@@ -40,7 +40,8 @@ class TestTargetSettings:
         cls = request.cls
         work = tmp_path_factory.mktemp("ov-test-target-settings")
         # A finalizer runs when this fixture fails too, so a failed build removes this process's image as well.
-        request.addfinalizer(lambda: subprocess.run(["docker", "image", "rm", TAG], capture_output=True))
+        request.addfinalizer(lambda: subprocess.run(["docker", "image", "rm", TAG, f"{TAG}-builder"],
+                                                    capture_output=True))
         job, commit = inventory_job("target-settings", check_build.newest_toolchain(), builds=BUILDS)
         prepared.prepare(job, commit, work, check_build.newest_toolchain(), TAG)
         labels = check_build.work_label(work)

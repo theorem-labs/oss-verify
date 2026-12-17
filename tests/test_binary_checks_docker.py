@@ -89,7 +89,8 @@ class TestRecords:
         cls = request.cls
         cls.work = tmp_path_factory.mktemp("ov-test-records")
         # A finalizer runs when this fixture fails too, so a compile failure removes this process's image as well.
-        request.addfinalizer(lambda: subprocess.run(["docker", "image", "rm", TAG], capture_output=True))
+        request.addfinalizer(lambda: subprocess.run(["docker", "image", "rm", TAG, f"{TAG}-builder"],
+                                                    capture_output=True))
         job, commit = inventory_job("example", check_build.newest_toolchain(), builds=BUILDS)
         prepared.prepare(job, commit, cls.work, check_build.newest_toolchain(), TAG)
         labels = check_build.work_label(cls.work)
@@ -375,9 +376,9 @@ class TestProgram:
 
     @staticmethod
     def remove_images(work):
-        """Remove the project images of the oss-verify check run with the work directory `work`, which it lists in
-        work/images (check_build.record_image), as tests/test_append_docker.py does. The builder images stay, as the
-        other Docker tests leave them."""
+        """Remove the tags that the oss-verify check run with the work directory `work` lists in work/images
+        (check_build.record_image), its project images and its own builder tag, as tests/test_append_docker.py does.
+        The builder images stay, as the other Docker tests leave them."""
         tags = check_build.recorded_images(work / check_build.IMAGES)
         if tags:
             subprocess.run(["docker", "image", "rm", *tags], capture_output=True)

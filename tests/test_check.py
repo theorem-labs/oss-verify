@@ -1020,11 +1020,12 @@ class TestProjectTag:
                               language="c")
         with pytest.MonkeyPatch.context() as patch:
             patch.delenv(prepared.STORE_ENV, raising=False)
-            patch.setattr(check_build, "build_builder", lambda *args, work: self.BUILDER)
+            patch.setattr(check_build, "build_builder", lambda *args, work, own: self.BUILDER)
             patch.setattr(check_build, "build_project", build_project)
             with pytest.raises(check_build.Failed):
                 check_tool.prepare(job, self.COMMIT, home, TOOLCHAIN)
-        assert seen == [[check_build.project_tag(job, self.COMMIT, check_build.builder_tag(TOOLCHAIN), home)]]
+        tag = check_build.project_tag(job, self.COMMIT, check_build.builder_tag(TOOLCHAIN), home)
+        assert seen == [[tag, f"{tag}-builder"]]
 
     def test_every_container_carries_the_work_label(self):
         label = check_build.work_label(self.HOME)

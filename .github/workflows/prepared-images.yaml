@@ -33,8 +33,8 @@ jobs:
   prepare:
     if: github.repository_id == 1429568498
     runs-on: ubuntu-24.04
-    # With no tag accepted, the whole inventory is prepared: on a GitHub-hosted ubuntu-24.04 runner its 14 images took
-    # 655 s, and their layouts held 45 MB. Later runs prepare only the images whose tag was not accepted.
+    # With no tag accepted, the whole inventory is prepared. Later runs prepare only the images whose tag was not
+    # accepted.
     timeout-minutes: 45
     permissions:
       contents: read

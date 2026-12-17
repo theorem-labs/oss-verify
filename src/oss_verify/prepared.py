@@ -152,10 +152,11 @@ def chosen_store():
 def prepare(job, commit, work, toolchain, tag, token=None):
     """`job`'s project image `tag` at `commit`. With the switch on (chosen_store), it, or else the builder that it is
     built on, comes from the accepted file that ACCEPTED_ENV names, by the digest of the entry whose tag and input hash
-    are its own; else, and with no such file or one that cannot be read, each is built here. Return the id of the
-    builder that the project image was built on, read before another run on this engine can move the builder's shared
-    tag; or None when the project image came from an accepted entry: it stands on the builder that the publisher used,
-    whose digest need not be the builder entry's now, and this run prepares none."""
+    are its own; else, and with no such file or one that cannot be read, each is built here. The project is built FROM
+    a builder tag that only this run holds, which the pull of the accepted digest or the builder's own build sets:
+    another run on this engine can move the builder's shared tag. Return the id of that builder, the one that the
+    project image was built on; or None when the project image came from an accepted entry: it stands on the builder
+    that the publisher used, whose digest need not be the builder entry's now, and this run prepares none."""
     entries = None
     if chosen_store():
         path = os.environ.get(ACCEPTED_ENV, "")
@@ -167,14 +168,15 @@ def prepare(job, commit, work, toolchain, tag, token=None):
         else:
             say(f"{ACCEPTED_ENV} names no accepted file: preparing each image here")
     platform = docker_platform() if entries is not None else ""
-    builder = check_build.builder_tag(toolchain)
     builder_identity = builder_inputs(toolchain, platform) if entries is not None else None
     project_identity = project_inputs(job, commit=commit, toolchain=toolchain, builder=key(builder_identity),
                                       platform=platform)
     if use_accepted(project_identity, entries, tag):
         return None
+    builder = f"{tag}-builder"
+    check_build.record_image(work / check_build.IMAGES, builder)
     if not use_accepted(builder_identity, entries, builder):
-        check_build.build_builder(toolchain, work=work)
+        check_build.build_builder(toolchain, work=work, own=builder)
     check_build.build_project(job, commit, builder, tag, work, token=token)
     return check_build.image_id(builder)
 

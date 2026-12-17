@@ -67,7 +67,8 @@ class TestSeedRuns:
         cls = request.cls
         cls.work = tmp_path_factory.mktemp("ov-test-seed-runs")
         # A finalizer runs when this fixture fails too, so a compile failure removes this process's image as well.
-        request.addfinalizer(lambda: subprocess.run(["docker", "image", "rm", TAG], capture_output=True))
+        request.addfinalizer(lambda: subprocess.run(["docker", "image", "rm", TAG, f"{TAG}-builder"],
+                                                    capture_output=True))
         cls.labels = check_build.work_label(cls.work)
         job, commit = inventory_job("example", check_build.newest_toolchain(), builds=[BUILD])
         prepared.prepare(job, commit, cls.work, check_build.newest_toolchain(), TAG)

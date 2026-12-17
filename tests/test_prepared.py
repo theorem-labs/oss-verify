@@ -30,6 +30,8 @@ PLATFORM = "linux/amd64"
 PACKAGE = "ghcr.io/theorem-labs/oss-fuzz-theorems-toolchain"
 BUILDER_DIGEST = "sha256:" + "6" * 64
 PROJECT_DIGEST = "sha256:" + "7" * 64
+# The builder tag that only the run of the project image "project:tag" holds.
+RUN_BUILDER = "project:tag-builder"
 
 
 @pytest.fixture
@@ -281,10 +283,11 @@ def docker(monkeypatch):
 
 @pytest.fixture
 def builds(monkeypatch):
-    """The builds that ran, in order: ("builder", toolchain) and ("project", builder tag, tag, token). An image's id is
-    "id of <tag>"."""
+    """The builds that ran, in order: ("builder", toolchain, the run's own tag) and ("project", builder tag, tag,
+    token). An image's id is "id of <tag>"."""
     made = []
-    monkeypatch.setattr(check_build, "build_builder", lambda toolchain, work: made.append(("builder", toolchain)))
+    monkeypatch.setattr(check_build, "build_builder", lambda toolchain, work, own=None:
+                        made.append(("builder", toolchain, own)))
     monkeypatch.setattr(check_build, "build_project", lambda job, commit, builder, tag, work, token=None:
                         made.append(("project", builder, tag, token)))
     monkeypatch.setattr(check_build, "image_id", lambda tag: f"id of {tag}")
@@ -325,7 +328,6 @@ def test_an_accepted_project_image_is_pulled_by_digest_and_no_builder_is_prepare
 def test_an_image_with_no_usable_accepted_entry_of_its_tag_and_hash_is_built_here(project, tmp_path, docker, builds,
                                                                                 reuse, monkeypatch, capsys, case):
     builder, project_inputs = pair(project)
-    builder_tag = check_build.builder_tag(TOOLCHAIN)
     entries = [entry(builder, BUILDER_DIGEST), entry(project_inputs, PROJECT_DIGEST)]
     if case == "other-hash":
         # A tag that a pull request moved to an image that main built for other inputs: its label is theirs.
@@ -337,9 +339,9 @@ def test_an_image_with_no_usable_accepted_entry_of_its_tag_and_hash_is_built_her
         # The stand-in docker answers 0 to anything: a pull or an inspect of the tag would find an image.
         entries = []
     elif case == "failed-pull":
-        docker.refused = {pulled(BUILDER_DIGEST, builder_tag)[0], pulled(PROJECT_DIGEST, "project:tag")[0]}
+        docker.refused = {pulled(BUILDER_DIGEST, RUN_BUILDER)[0], pulled(PROJECT_DIGEST, "project:tag")[0]}
     elif case == "failed-tag":
-        docker.refused = {pulled(BUILDER_DIGEST, builder_tag)[1], pulled(PROJECT_DIGEST, "project:tag")[1]}
+        docker.refused = {pulled(BUILDER_DIGEST, RUN_BUILDER)[1], pulled(PROJECT_DIGEST, "project:tag")[1]}
     path = reuse(*entries)
     if case == "no-file":
         monkeypatch.delenv("OSS_VERIFY_PREPARED_ACCEPTED")
@@ -347,8 +349,8 @@ def test_an_image_with_no_usable_accepted_entry_of_its_tag_and_hash_is_built_her
         path.unlink()
     elif case == "switch-off":
         monkeypatch.delenv("OSS_VERIFY_PREPARED_STORE")
-    assert prepared.prepare(project, COMMIT, tmp_path, TOOLCHAIN, "project:tag") == f"id of {builder_tag}"
-    assert builds == [("builder", TOOLCHAIN), ("project", builder_tag, "project:tag", None)]
+    assert prepared.prepare(project, COMMIT, tmp_path, TOOLCHAIN, "project:tag") == f"id of {RUN_BUILDER}"
+    assert builds == [("builder", TOOLCHAIN, RUN_BUILDER), ("project", RUN_BUILDER, "project:tag", None)]
     tags = (tag_for(builder), tag_for(project_inputs))
     assert not [command for command in docker.commands for tag in tags if any(tag in part for part in command)]
     if case in ("no-file", "missing-file"):
@@ -358,11 +360,78 @@ def test_an_image_with_no_usable_accepted_entry_of_its_tag_and_hash_is_built_her
 def test_a_rejected_project_builds_on_the_accepted_builder(project, tmp_path, docker, builds, reuse):
     builder, _ = pair(project)
     reuse(entry(builder, BUILDER_DIGEST))
-    builder_tag = check_build.builder_tag(TOOLCHAIN)
     with contextlib.redirect_stdout(io.StringIO()):
-        assert prepared.prepare(project, COMMIT, tmp_path, TOOLCHAIN, "project:tag") == f"id of {builder_tag}"
-    assert docker.commands == pulled(BUILDER_DIGEST, builder_tag)
-    assert builds == [("project", builder_tag, "project:tag", None)]
+        assert prepared.prepare(project, COMMIT, tmp_path, TOOLCHAIN, "project:tag") == f"id of {RUN_BUILDER}"
+    assert docker.commands == pulled(BUILDER_DIGEST, RUN_BUILDER)
+    assert builds == [("project", RUN_BUILDER, "project:tag", None)]
+
+
+class Engine:
+    """check_build.run's stand-in for one Docker engine, whose tags another run on it moves: right after this run
+    builds or tags its builder, right before its project build resolves its FROM, or while that build runs, the other
+    run points the builder's shared tag at a builder of its own. `bases` is the image that each project build stood on,
+    and `recorded` the run's record of its tags each time the run's own builder tag is written."""
+
+    def __init__(self, moment, record):
+        self.moment, self.record, self.tags, self.bases, self.recorded = moment, record, {}, [], []
+
+    def __call__(self, *argv, **options):
+        command = argv[2:] if argv[0] == "timeout" else argv
+        if command[:2] == ("docker", "pull"):
+            self.tags[command[2]] = command[2].partition("@")[2]
+        elif command[:2] == ("docker", "tag"):
+            self.write(command[3], self.tags[command[2]])
+            self.move("prepared")
+        elif command[:2] == ("docker", "build") and "--help" not in command:
+            image = "the builder that this run built"
+            base = next((argument.removeprefix("BASE_BUILDER=") for argument in command
+                         if argument.startswith("BASE_BUILDER=")), None)
+            if base is not None:
+                self.move("before")
+                self.bases.append(self.tags[base])
+                self.move("during")
+                image = f"a project on {self.bases[-1]}"
+            for at, argument in enumerate(command):
+                if argument == "-t":
+                    self.write(command[at + 1], image)
+            if base is None:
+                self.move("prepared")
+        return 0
+
+    def write(self, tag, image):
+        if tag == RUN_BUILDER:
+            self.recorded.append(check_build.recorded_images(self.record))
+        self.tags[tag] = image
+
+    def move(self, moment):
+        if moment == self.moment:
+            self.tags[check_build.builder_tag(TOOLCHAIN)] = "another run's builder"
+
+
+@pytest.mark.parametrize("moment", ["prepared", "before", "during"])
+@pytest.mark.parametrize("source", ["pulled", "built"])
+def test_another_run_that_moves_the_shared_builder_tag_moves_neither_the_base_nor_the_named_builder(
+        project, tmp_path, monkeypatch, reuse, source, moment):
+    directory = tmp_path / "builder"
+    directory.mkdir()
+    (directory / "Dockerfile").write_text("ARG TOOLCHAIN\nFROM ${TOOLCHAIN}\n")
+    monkeypatch.setattr(check_build, "BUILDER_DIR", directory)
+    monkeypatch.setattr(check_build, "CACHE", tmp_path / "cache")
+    monkeypatch.setattr(check_build, "require_buildkit", lambda: None)
+    monkeypatch.setattr(prepared, "docker_platform", lambda: PLATFORM)
+    work = tmp_path / "work"
+    work.mkdir()
+    engine = Engine(moment, work / check_build.IMAGES)
+    monkeypatch.setattr(check_build, "run", engine)
+    monkeypatch.setattr(check_build, "image_id", lambda tag: engine.tags[tag])
+    builder, _ = pair(project)
+    reuse(*([entry(builder, BUILDER_DIGEST)] if source == "pulled" else []))
+    with contextlib.redirect_stdout(io.StringIO()):
+        named = prepared.prepare(project, COMMIT, work, TOOLCHAIN, "project:tag")
+    chosen = BUILDER_DIGEST if source == "pulled" else "the builder that this run built"
+    assert engine.bases == [chosen]
+    assert named == chosen
+    assert engine.recorded == [[RUN_BUILDER]]
 
 
 def test_a_private_project_is_built_here_with_its_token(project, tmp_path, docker, builds, reuse):
@@ -371,7 +440,7 @@ def test_a_private_project_is_built_here_with_its_token(project, tmp_path, docke
     reuse(entry(builder, BUILDER_DIGEST))
     with contextlib.redirect_stdout(io.StringIO()):
         prepared.prepare(private, COMMIT, tmp_path, TOOLCHAIN, "project:tag", token="t0ken")
-    assert builds == [("project", check_build.builder_tag(TOOLCHAIN), "project:tag", "t0ken")]
+    assert builds == [("project", RUN_BUILDER, "project:tag", "t0ken")]
 
 
 MALFORMED = ["{", '{"tag": "prepared-builder-1"}', '["prepared-builder-1"]',
@@ -384,7 +453,7 @@ def test_an_accepted_file_that_is_no_list_of_entries_is_a_failed_check_and_both_
     path = reuse()
     path.write_text(text)
     prepared.prepare(project, COMMIT, tmp_path, TOOLCHAIN, "project:tag")
-    assert builds == [("builder", TOOLCHAIN), ("project", check_build.builder_tag(TOOLCHAIN), "project:tag", None)]
+    assert builds == [("builder", TOOLCHAIN, RUN_BUILDER), ("project", RUN_BUILDER, "project:tag", None)]
     assert docker.commands == []
     said = capsys.readouterr().out
     assert f"the accepted file {path}" in said and "preparing each image here" in said
@@ -427,7 +496,7 @@ def test_with_the_switch_off_nothing_is_read_and_both_images_are_built(project, 
     monkeypatch.delenv("OSS_VERIFY_PREPARED_STORE", raising=False)
     monkeypatch.setattr(prepared, "docker_platform", lambda: pytest.fail("docker was asked with the switch off"))
     prepared.prepare(project, COMMIT, tmp_path, TOOLCHAIN, "project:tag")
-    assert builds == [("builder", TOOLCHAIN), ("project", check_build.builder_tag(TOOLCHAIN), "project:tag", None)]
+    assert builds == [("builder", TOOLCHAIN, RUN_BUILDER), ("project", RUN_BUILDER, "project:tag", None)]
 
 
 def test_tags_lists_each_identity_of_the_inventory_once_with_its_tag_and_hash(project, tmp_path, monkeypatch):
