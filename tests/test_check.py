@@ -15,7 +15,6 @@ import shutil
 import subprocess
 import sys
 import threading
-import time
 
 import pytest
 import yaml
@@ -26,6 +25,7 @@ from oss_verify import check_build
 from oss_verify import check_checks
 from oss_verify import manifest
 from oss_verify import model_release
+from oss_verify import prepared
 from oss_verify import validate
 from test_layout import layout as layout_script, out_tree
 from test_manifest import PT_DYNAMIC, PT_INTERP, PT_LOAD, elf
@@ -52,6 +52,10 @@ TOOLCHAIN_ENV = [
     "OFT_DEP_CFLAGS=-march=rv64g -mabi=lp64d -Os -g -ffunction-sections -fdata-sections -fno-stack-protector -fPIC",
     "OFT_DEP_CXX=/opt/oft/bin/riscv64-linux-musl-clang++-plain",
 ]
+# What --twice prints before its second round, and after it when the two rounds give the same bytes.
+SECOND_ROUND = "--twice: compile again in fresh containers from the same project image"
+IDENTICAL = ("Two fresh compilations from one prepared project image produced identical published binaries, programs "
+             "and link maps.")
 
 
 def entries(sha256s):
@@ -159,14 +163,16 @@ class Project:
         (self.project / "build.sh").write_text("#!/bin/bash\n")
         self.work = tmp_path / "work"
 
-    def main(self, options, build_all):
-        """Run oss-verify check with these options and build_all in place of the builds: (exit code, output, errors)."""
+    def main(self, options, compile_all, builder_image="sha256:builder"):
+        """Run oss-verify check with these options, one prepared project image on the builder `builder_image` and
+        compile_all in place of the compilations: (exit code, output, errors)."""
         argv = ["oss-verify", "--no-shell", "--toolchain", TOOLCHAIN, "--dir", str(self.work), *options,
                 str(self.project)]
         with contextlib.ExitStack() as stack:
             patch = stack.enter_context(pytest.MonkeyPatch.context())
             patch.setattr(sys, "argv", argv)
-            patch.setattr(check_tool, "build_all", build_all)
+            patch.setattr(check_tool, "prepare", lambda *args, **kwargs: (builder_image, "project"))
+            patch.setattr(check_tool, "compile_all", compile_all)
             patch.setattr(check_build, "resolve", lambda repo, ref, token=None: COMMIT)
             patch.setattr(check_build, "image_id", lambda tag: f"sha256:{tag}")
             patch.setattr(check_build, "sources", lambda tag, *, labels: {})
@@ -184,30 +190,33 @@ class TestTwice(Project):
     def check(self, second):
         calls = []
 
-        def build_all(*args, **kwargs):
+        def compile_all(*args, **kwargs):
             calls.append(yaml.safe_load((self.work / "manifest.yaml").read_text()) if calls else None)
             if len(calls) == 1:
                 binaries(self.work / "out", FIRST)
-                return "builder", "project", ["demo_fuzzer"], FIRST
+                return ["demo_fuzzer"], FIRST
             binaries(self.work / "twice" / "out", second)
-            return "builder-twice", "project-twice", ["demo_fuzzer"], second
+            return ["demo_fuzzer"], second
 
-        code, _, _ = self.main(["--twice"], build_all)
-        # While the second build ran, the manifest had no rebuild block yet.
+        code, output, _ = self.main(["--twice"], compile_all)
+        # While the second round ran, the manifest had no rebuild block yet.
         assert len(calls) == 2
         assert "rebuild" not in calls[1]
         data = yaml.safe_load((self.work / "manifest.yaml").read_text())
-        return code, data
+        return code, data, output.splitlines()
 
     def test_identical(self):
-        code, data = self.check(entries(["1" * 64, "2" * 64, "3" * 64, "4" * 64]))
+        code, data, lines = self.check(entries(["1" * 64, "2" * 64, "3" * 64, "4" * 64]))
         assert code == 0
+        assert any(line.endswith(SECOND_ROUND) for line in lines)
+        assert lines.count(IDENTICAL) == 1
         assert list(data)[-1] == "rebuild"
         rebuild = data["rebuild"]
         assert rebuild["result"] == "identical"
         assert rebuild["kind"] == "same-host"
-        assert rebuild["builder"] == {"toolchain": TOOLCHAIN, "image": "sha256:builder-twice",
-                                      "project_image": "sha256:project-twice"}
+        assert rebuild["builder"] == data["builder"]
+        # Two equal blocks, not one object written twice: a YAML alias would make each reader resolve it.
+        assert "&id" not in (self.work / "manifest.yaml").read_text()
         assert rebuild["builds"] == BUILDS
         assert rebuild["targets"] == data["targets"]
         assert re.search(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$", rebuild["at"])
@@ -216,6 +225,17 @@ class TestTwice(Project):
                                    "project_image": "sha256:project"}
         assert data["targets"] == {"demo_fuzzer": {"builds": FIRST["demo_fuzzer"]}}
         assert manifest.load_lock(self.work / "manifest.yaml")[0] == COMMIT
+
+    def test_a_project_image_from_an_accepted_entry_names_no_builder(self):
+        # prepare gives no builder for an accepted project image, which stands on the builder that the publisher used.
+        def compile_all(*args, **kwargs):
+            binaries(self.work / "out", FIRST)
+            return ["demo_fuzzer"], FIRST
+
+        code, _, _ = self.main([], compile_all, builder_image=None)
+        assert code == 0
+        data = yaml.safe_load((self.work / "manifest.yaml").read_text())
+        assert data["builder"] == {"toolchain": TOOLCHAIN, "image": None, "project_image": "sha256:project"}
 
     def test_a_language_with_no_builder_yet(self, monkeypatch):
         text = (self.project / "project.yaml").read_text().replace("language: c", "language: javascript")
@@ -226,8 +246,9 @@ class TestTwice(Project):
         assert "which the builder cannot build yet" in str(stop.value.code)
 
     def test_differs(self):
-        code, data = self.check(entries(["1" * 64, "e" * 64, "3" * 64, "4" * 64]))
+        code, data, lines = self.check(entries(["1" * 64, "e" * 64, "3" * 64, "4" * 64]))
         assert code == check_tool.DIFFERENT
+        assert IDENTICAL not in lines
         assert data["rebuild"]["result"] == "differs"
         assert data["rebuild"]["targets"]["demo_fuzzer"]["builds"]["ubsan"]["sha256"] == "e" * 64
         assert data["targets"]["demo_fuzzer"]["builds"]["ubsan"]["sha256"] == "2" * 64
@@ -240,11 +261,11 @@ class TestBinaries(Project):
     def check(self, segments, published=None):
         summary = self.work.parent / "summary.md"
 
-        def build_all(*args, **kwargs):
+        def compile_all(*args, **kwargs):
             binaries(self.work / "out", FIRST, segments, published)
-            return "builder", "project", ["demo_fuzzer"], FIRST
+            return ["demo_fuzzer"], FIRST
 
-        code, output, errors = self.main(["--summary", str(summary)], build_all)
+        code, output, errors = self.main(["--summary", str(summary)], compile_all)
         rows = [line.split("|")[1:-1] for line in summary.read_text().splitlines()[2:]]
         data = yaml.safe_load((self.work / "manifest.yaml").read_text())
         return code, output, errors, [[cell.strip() for cell in row] for row in rows], data
@@ -288,8 +309,8 @@ class TestBinaries(Project):
 
 class TestProgram(Project):
     """oss-verify check of a port that lists a whole program: records it as the build wrote it, with its link map,
-    refuses a file that is not the pin, and checks it with the checks that apply to a program. The build_all stand-in
-    writes out/hello/hello and out/hello/hello.map, as build_all does for a program."""
+    refuses a file that is not the pin, and checks it with the checks that apply to a program. The compile_all stand-in
+    writes out/hello/hello and out/hello/hello.map, as compile_all does for a program."""
 
     PROGRAM = elf(sections=[(".text", 1234)], segments=[PT_LOAD])
     PIN = hashlib.sha256(PROGRAM).hexdigest()
@@ -301,13 +322,13 @@ class TestProgram(Project):
             "repo: https://example.org/demo\nprimary_contact: security@example.org\nlanguage: c\n"
             f"programs:\n  - file: hello\n    sha256: {pin}\n    link_map: hello.map\n")
 
-    def build_all_of(self, *builds):
-        """A build_all that writes the program that builds[n] holds on its nth call (the last one on each later call),
-        and returns what build_all returns. A build that is an exception is raised instead. Each call is in
+    def compile_all_of(self, *builds):
+        """A compile_all that writes the program that builds[n] holds on its nth call (the last one on each later call),
+        and returns what compile_all returns. A build that is an exception is raised instead. Each call is in
         self.calls, as (job, work, keyword arguments)."""
         self.calls = []
 
-        def build_all(job, commit, work, *args, **kwargs):
+        def compile_all(job, tag, work, *args, **kwargs):
             self.calls.append((job, work, kwargs))
             build = builds[min(len(self.calls), len(builds)) - 1]
             if isinstance(build, Exception):
@@ -316,9 +337,9 @@ class TestProgram(Project):
             out.mkdir(parents=True, exist_ok=True)
             (out / "hello").write_bytes(build)
             (out / "hello.map").write_bytes(self.LINK_MAP)
-            return "builder", "project", ["hello"], {"hello": {"plain": manifest.file_entry(out / "hello")}}
+            return ["hello"], {"hello": {"plain": manifest.file_entry(out / "hello")}}
 
-        return build_all
+        return compile_all
 
     def manifest(self):
         return yaml.safe_load((self.work / "manifest.yaml").read_text())
@@ -329,7 +350,7 @@ class TestProgram(Project):
     def test_a_program_is_recorded(self):
         self.pin_in(self.PIN)
         summary = self.work.parent / "summary.md"
-        code, output, errors = self.main(["--summary", str(summary)], self.build_all_of(self.PROGRAM))
+        code, output, errors = self.main(["--summary", str(summary)], self.compile_all_of(self.PROGRAM))
         assert (code, errors) == (0, "")
         (job, _, _), = self.calls
         assert job.programs == [{"file": "hello", "sha256": self.PIN, "link_map": "hello.map"}]
@@ -352,7 +373,7 @@ class TestProgram(Project):
     def test_a_program_that_is_not_the_pinned_file_exits_3(self):
         pin = "f" * 64
         self.pin_in(pin)
-        code, output, errors = self.main(["--twice"], self.build_all_of(self.PROGRAM))
+        code, output, errors = self.main(["--twice"], self.compile_all_of(self.PROGRAM))
         assert code == check_tool.DIFFERENT
         assert errors.splitlines() == [
             f"demo: program hello: the build wrote sha256 {self.PIN} ({len(self.PROGRAM)} bytes) FROM the toolchain "
@@ -367,9 +388,9 @@ class TestProgram(Project):
     def test_a_wrong_pin_is_named_when_the_second_build_fails(self):
         pin = "f" * 64
         self.pin_in(pin)
-        code, output, errors = self.main(["--twice"], self.build_all_of(self.PROGRAM, check_build.Failed("no luck")))
+        code, output, errors = self.main(["--twice"], self.compile_all_of(self.PROGRAM, check_build.Failed("no luck")))
         assert code == 1
-        assert "THE SECOND BUILD FAILED: no luck" in output
+        assert "THE SECOND COMPILATION FAILED: no luck" in output
         assert f"program hello: the build wrote sha256 {self.PIN} " in errors
         assert f"project.yaml pins {pin}" in errors
         assert "rebuild" not in self.manifest()
@@ -377,7 +398,7 @@ class TestProgram(Project):
     def test_a_dynamic_program_exits_2_before_the_pin(self):
         self.pin_in("f" * 64)
         code, output, errors = self.main(
-            ["--twice"], self.build_all_of(elf(sections=[(".text", 1234)], segments=[PT_LOAD, PT_DYNAMIC])))
+            ["--twice"], self.compile_all_of(elf(sections=[(".text", 1234)], segments=[PT_LOAD, PT_DYNAMIC])))
         assert code == 2
         assert errors.splitlines() == [
             "demo: out/hello/hello is dynamically linked: a program must be statically linked (no PT_INTERP or "
@@ -388,16 +409,16 @@ class TestProgram(Project):
     def test_the_pin_holds_with_twice_and_a_lock(self):
         self.pin_in(self.PIN)
         lock = self.work.parent / "lock.yaml"
-        assert self.main([], self.build_all_of(self.PROGRAM))[0] == 0
+        assert self.main([], self.compile_all_of(self.PROGRAM))[0] == 0
         shutil.copyfile(self.work / "manifest.yaml", lock)
-        code, output, errors = self.main(["--twice", "--lock", str(lock)], self.build_all_of(self.PROGRAM))
+        code, output, errors = self.main(["--twice", "--lock", str(lock)], self.compile_all_of(self.PROGRAM))
         assert (code, errors) == (0, "")
         assert len(self.calls) == 2
         lines = output.splitlines()
         second = f"second build: out/hello/hello sha256 {self.PIN}"
         assert lines.count(second) == 1
         # After the comparison of the two builds, and before the lock's.
-        compared = [n for n, line in enumerate(lines) if line.startswith("reproducible:")]
+        compared = [n for n, line in enumerate(lines) if line == IDENTICAL]
         locked = [n for n, line in enumerate(lines) if line.startswith("matches the lock:")]
         assert len(compared) == len(locked) == 1
         assert compared[0] < lines.index(second) < locked[0]
@@ -411,10 +432,11 @@ class TestProgram(Project):
         argv = ["--no-shell", "--toolchain", TOOLCHAIN, "--dir", str(self.work),
                 *(part for option in options for part in (option, str(base if option == "--base-layout" else tree))),
                 str(self.project)]
-        build_all = self.build_all_of(self.PROGRAM)
+        compile_all = self.compile_all_of(self.PROGRAM)
         with pytest.MonkeyPatch.context() as patch, contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()) as errors, pytest.raises(SystemExit) as stop:
-            patch.setattr(check_tool, "build_all", build_all)
+            patch.setattr(check_tool, "prepare", lambda *args, **kwargs: self.calls.append(("prepare", args)))
+            patch.setattr(check_tool, "compile_all", compile_all)
             check_tool.main(argv)
         assert stop.value.code == 2
         message = errors.getvalue().splitlines()[-1]
@@ -452,7 +474,7 @@ class TestProgram(Project):
             patch.setattr(model_release, "release_model", release_model)
             patch.setattr(model_release, "fetch", stand_in("model_release.fetch"))
             patch.setattr(check_binaries.binary_isa, "check", isa)
-            code, output, errors = self.main(["--checks", str(checks)], self.build_all_of(self.PROGRAM))
+            code, output, errors = self.main(["--checks", str(checks)], self.compile_all_of(self.PROGRAM))
         assert (code, errors, calls) == (0, "", [])
         assert seen == [str(self.work / "out" / "hello" / "hello")]
         data = self.manifest()
@@ -490,13 +512,13 @@ class TestLayoutOptions(Project):
         self.base.mkdir()
 
     def check(self, options, damage=None):
-        """Run oss-verify check with `options`, each build_all leaving raw/<build>/ for each build of the run as compile
-        does with link records (test_layout.out_tree; the second one's with a placement.tsv), with `damage` done to
-        the first one's plain record: (exit code, output, record, layout and base_layout of each build_all, with
-        build_all's default for one it is not given, and the layout tree's files when the second build ran)."""
+        """Run oss-verify check with `options`, each compile_all leaving raw/<build>/ for each build of the run as
+        compile does with link records (test_layout.out_tree; the second one's with a placement.tsv), with `damage`
+        done to the first one's plain record: (exit code, output, record, layout and base_layout of each compile_all,
+        with compile_all's default for one it is not given, and the layout tree's files when the second round ran)."""
         calls, seen = [], []
 
-        def build_all(job, commit, work, *args, **kwargs):
+        def compile_all(job, tag, work, *args, **kwargs):
             calls.append(kwargs)
             if len(calls) > 1:
                 seen.append(tree_files(self.tree) if self.tree.exists() else None)
@@ -509,9 +531,9 @@ class TestLayoutOptions(Project):
             built = {target: {build: entry for build, entry in by_build.items() if build in job.builds}
                      for target, by_build in FIRST.items()}
             binaries(work / "out", built)
-            return "builder", "project", ["demo_fuzzer"], built
+            return ["demo_fuzzer"], built
 
-        code, output, _ = self.main(options, build_all)
+        code, output, _ = self.main(options, compile_all)
         defaults = {"record": False, "layout": False, "base_layout": None}
         return code, output, [{name: kwargs.get(name, default) for name, default in defaults.items()}
                               for kwargs in calls], seen
@@ -584,7 +606,7 @@ class TestLayoutOptions(Project):
         built = []
         with pytest.MonkeyPatch.context() as patch, contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()) as errors, pytest.raises(SystemExit) as stop:
-            patch.setattr(check_tool, "build_all", lambda *args, **kwargs: built.append(args))
+            patch.setattr(check_tool, "prepare", lambda *args, **kwargs: built.append(args))
             check_tool.main(["--no-shell", "--toolchain", TOOLCHAIN, "--dir", str(self.work), *options,
                              str(self.project)])
         assert stop.value.code == 2
@@ -830,14 +852,14 @@ class TestBuildkit:
             patch.setattr(check_build, "run", run)
             patch.setattr(check_build, "step", lambda text: None)
             patch.setattr(check_build.shutil, "which", lambda name: f"/usr/bin/{name}")
-            check_build.build_builder(TOOLCHAIN)
+            check_build.build_builder(TOOLCHAIN, work=self.cache)
 
     def test_no_docker_command_stops_with_a_message_not_a_traceback(self, tmp_path):
         with pytest.MonkeyPatch.context() as patch:
             patch.setenv("PATH", str(tmp_path))  # an empty directory
             patch.setattr(check_build, "step", lambda text: None)
             with pytest.raises(check_build.Failed) as failed:
-                check_build.build_builder(TOOLCHAIN)
+                check_build.build_builder(TOOLCHAIN, work=tmp_path)
         assert "no docker command on PATH" in str(failed.value)
 
     def test_a_legacy_builder_stops_before_the_builder_is_built(self):
@@ -900,7 +922,8 @@ class TestBuilderTurns:
             patch.setattr(check_build, "step", lambda text: None)
             patch.setattr(check_build, "cache_lock", asking)
             patch.setattr(check_build.shutil, "which", lambda name: f"/usr/bin/{name}")
-            tags = check_build.in_threads(check_build.build_builder, toolchains, len(toolchains))
+            tags = check_build.in_threads(lambda toolchain: check_build.build_builder(toolchain, work=cache), toolchains,
+                                          len(toolchains))
         for tag in tags:
             if isinstance(tag, BaseException):
                 raise tag
@@ -920,7 +943,7 @@ class TestBuilderTurns:
 
     def test_a_cache_that_cannot_hold_the_lock_still_builds(self):
         """The lock is a courtesy to a second run: a run whose cache directory cannot be written (a read-only home,
-        with --dir elsewhere) still builds the builder, with --no-cache too."""
+        with --dir elsewhere) still builds the builder."""
         calls = []
 
         def run(*argv, quiet=False, env=None):
@@ -935,10 +958,9 @@ class TestBuilderTurns:
             blocked = self.scratch / "a-file"
             blocked.write_text("")
             patch.setattr(check_build, "CACHE", blocked)
-            check_build.build_builder(TOOLCHAIN, no_cache=True)
+            check_build.build_builder(TOOLCHAIN, work=self.scratch / "work")
         builds = [argv for argv in calls if "--help" not in argv]
         assert len(builds) == 1, calls
-        assert "--no-cache" in builds[0]
 
 
 class TestProjectTag:
@@ -953,14 +975,14 @@ class TestProjectTag:
     def set_up(self, tmp_path):
         self.scratch, self.count = tmp_path, itertools.count()  # a new directory for each call of tag()
 
-    def tag(self, files, builder=BUILDER, suffix="", home=HOME):
+    def tag(self, files, builder=BUILDER, home=HOME):
         directory = self.scratch / f"call{next(self.count)}" / "demo"
         directory.mkdir(parents=True)
         for name, text in files.items():
             (directory / name).write_text(text)
         job = check_build.Job(name="demo", directory=directory, repo="https://example.org/demo", ref="",
                               dockerfile="", builds=BUILDS, fuzz_targets=None, ubsan_checks=None, language="c")
-        return check_build.project_tag(job, self.COMMIT, builder, home, suffix)
+        return check_build.project_tag(job, self.COMMIT, builder, home)
 
     def test_identical_trees_give_the_same_tag(self):
         files = {"project.yaml": "repo: x\n", "Dockerfile": "FROM a\n"}
@@ -981,7 +1003,7 @@ class TestProjectTag:
         files = {"project.yaml": "repo: x\n"}
         assert self.tag(files) != self.tag(files, home=pathlib.Path("/work/other"))
 
-    def test_build_all_records_the_tag_before_the_build(self):
+    def test_prepare_records_the_tag_before_the_build(self):
         home = self.scratch / "home"
         home.mkdir()
         project = self.scratch / "project"
@@ -989,7 +1011,7 @@ class TestProjectTag:
         record = home / check_build.IMAGES
         seen = []
 
-        def build_project(job, commit, builder, tag, work, no_cache=False, token=None):
+        def build_project(job, commit, builder, tag, work, token=None):
             seen.append(check_build.recorded_images(record))
             raise check_build.Failed("stop here")
 
@@ -997,11 +1019,13 @@ class TestProjectTag:
                               ref="", dockerfile="", builds=BUILDS, fuzz_targets=None, ubsan_checks=None,
                               language="c")
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(check_build, "build_builder", lambda *args: self.BUILDER)
+            patch.delenv(prepared.STORE_ENV, raising=False)
+            patch.setattr(check_build, "build_builder", lambda *args, work, own: self.BUILDER)
             patch.setattr(check_build, "build_project", build_project)
             with pytest.raises(check_build.Failed):
-                check_tool.build_all(job, self.COMMIT, home / "twice", TOOLCHAIN, home, "-twice")
-        assert seen == [[check_build.project_tag(job, self.COMMIT, self.BUILDER, home, "-twice")]]
+                check_tool.prepare(job, self.COMMIT, home, TOOLCHAIN)
+        tag = check_build.project_tag(job, self.COMMIT, check_build.builder_tag(TOOLCHAIN), home)
+        assert seen == [[tag, f"{tag}-builder"]]
 
     def test_every_container_carries_the_work_label(self):
         label = check_build.work_label(self.HOME)
@@ -1026,12 +1050,9 @@ class TestProjectTag:
         for argv in docker_runs:
             assert f"{label[0]} {label[1]}" in " ".join(argv)
 
-    def test_the_suffix_stays_last(self):
-        assert self.tag({"project.yaml": "repo: x\n"}, suffix="-twice").endswith("-twice")
 
-
-class TestBuildAll:
-    """check.build_all, with the Docker steps of check_build replaced."""
+class TestCompileAll:
+    """check.compile_all, with the Docker steps of check_build replaced."""
 
     @pytest.fixture(autouse=True)
     def set_up(self, tmp_path):
@@ -1060,21 +1081,18 @@ class TestBuildAll:
             images.append(image)
             return TOOLCHAIN_ENV
 
-        def build_all(work, suffix=""):
-            return check_tool.build_all(job, COMMIT, work, TOOLCHAIN, self.home, suffix, record=True)
+        def compile_all(work):
+            return check_tool.compile_all(job, "project-tag", work, TOOLCHAIN, self.home, record=True)
 
         with pytest.MonkeyPatch.context() as patch, contextlib.redirect_stdout(io.StringIO()):
-            patch.setattr(check_build, "build_builder", lambda *args: "builder-tag")
-            patch.setattr(check_build, "project_tag", lambda *args: "project-tag")
-            patch.setattr(check_build, "build_project", lambda *args, **kwargs: None)
             patch.setattr(check_build, "toolchain_environment", toolchain_environment)
             patch.setattr(check_build, "compile_build", compile_build)
             # What build.sh leaves in $OUT: the programs, one link map, and a file that nothing lists.
             written.update({"hello": (elf(sections=[(".text", 10)]), 0o755), "world": (elf(), 0o755),
                             "hello.map": (b"map\n", 0o644), "env.txt": (b"A=1\n", 0o644)})
             work = self.scratch / "work"
-            builder, tag, targets, entries = build_all(work)
-            assert (builder, tag, targets) == ("builder-tag", "project-tag", ["hello", "world"])
+            targets, entries = compile_all(work)
+            assert targets == ["hello", "world"]
             # The environment of the toolchain image alone, each entry ended by a NUL byte.
             assert images == [TOOLCHAIN]
             assert (work / "program-env").read_bytes() == b"".join(f"{entry}\0".encode() for entry in TOOLCHAIN_ENV)
@@ -1088,14 +1106,14 @@ class TestBuildAll:
             assert entries["hello"]["plain"]["sha256"] == manifest.sha256_of(work / "raw" / "plain" / "hello")
             assert sorted(path.relative_to(work / "out").as_posix() for path in (work / "out").rglob("*")
                           if path.is_file()) == ["hello/hello", "hello/hello.map", "world/world"]
-            # The second build of --twice writes the environment into its own work directory.
-            build_all(work / "twice", "-twice")
+            # The second compilation of --twice writes the environment into its own work directory.
+            compile_all(work / "twice")
             assert (work / "twice" / "program-env").read_bytes() == (work / "program-env").read_bytes()
             assert len(compiles) == 2 and compiles[1][1]["program_env"] == work / "twice" / "program-env"
             # A problem of collect_programs stops the build, with its text.
             written.clear()
             with pytest.raises(check_build.Failed) as failed:
-                build_all(self.scratch / "empty")
+                compile_all(self.scratch / "empty")
         text = str(failed.value)
         assert "program hello, which project.yaml lists, is not in $OUT: build.sh did not write it" in text
         assert "program world, which project.yaml lists, is not in $OUT: build.sh did not write it" in text
@@ -1105,21 +1123,18 @@ class TestBuildAll:
                              ids=["fuzz-targets-discover", "fuzz-targets-collect", "programs"])
     def test_a_file_of_out_that_cannot_be_read_fails_the_build(self, collector):
         """An OSError of the steps that read $OUT after the compiles, for example for a file that build.sh left
-        unreadable, makes build_all raise Failed, whose message names the reason."""
+        unreadable, makes compile_all raise Failed, whose message names the reason."""
         programs = [{"file": "hello", "sha256": "1" * 64}] if collector == "collect_programs" else None
         job = check_build.Job(name="demo", directory=self.scratch / "project", repo="https://example.org/demo",
                               ref="", dockerfile="", builds=["plain"], fuzz_targets=None, ubsan_checks=None,
                               language="c", programs=programs)
         unreadable = PermissionError(13, "Permission denied", str(self.scratch / "work" / "raw" / "plain" / "hello"))
         with pytest.MonkeyPatch.context() as patch, contextlib.redirect_stdout(io.StringIO()):
-            patch.setattr(check_build, "build_builder", lambda *args: "builder-tag")
-            patch.setattr(check_build, "project_tag", lambda *args: "project-tag")
-            patch.setattr(check_build, "build_project", lambda *args, **kwargs: None)
             patch.setattr(check_build, "toolchain_environment", lambda image: TOOLCHAIN_ENV)
             patch.setattr(check_build, "compile_build", lambda *args, **kwargs: args[3].mkdir(parents=True))
             patch.setattr(manifest, collector, raises(unreadable))
             with pytest.raises(check_build.Failed) as failed:
-                check_tool.build_all(job, COMMIT, self.scratch / "work", TOOLCHAIN, self.home)
+                check_tool.compile_all(job, "project-tag", self.scratch / "work", TOOLCHAIN, self.home)
         what = "the programs" if collector == "collect_programs" else "the fuzz targets"
         assert str(failed.value) == f"{what} cannot be taken from $OUT: {unreadable}"
 

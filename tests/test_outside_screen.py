@@ -659,6 +659,20 @@ class DailyCap(Runner):
                     for i in range(12)])
         self.assertEqual(self.route("workflow_dispatch", "mallory", "alice", number="7"), ("cap", self.freed(6)))
 
+    def test_a_run_by_hand_that_legion_gh_keyed_is_charged_to_the_items_author(self):
+        """`legion gh` ends the title of a run it starts with " · <request_id>", 16 lowercase hex digits: the run is
+        charged to the author of the item that the title names before it. Another ending names no item."""
+        self.serve(f"repos/{REPO}/issues/9", {"user": {"login": "eve"}})
+        self.serve(f"repos/{REPO}/issues/7", {"user": {"login": "mallory"}})
+        bot = "legion-implementer[bot]"
+        self.runs((20, 1, "workflow_dispatch", bot, self.SCREENED, "Pull request 7 · 0123456789abcdef"),
+                  (21, 2, "workflow_dispatch", bot, self.SCREENED, "Issue 9 · 0123456789abcdef"),
+                  (22, 3, "workflow_dispatch", bot, self.SCREENED, "Measure the screen · 0123456789abcdef"),
+                  (23, 4, "workflow_dispatch", bot, self.SCREENED, "Pull request 7 · 0123456789ABCDEF"),
+                  (24, 5, "workflow_dispatch", bot, self.SCREENED, "Pull request 7 · 0123456789abcdef0"))
+        self.assertEqual(self.cap("mallory")[2], {"count": "2", "account_count": "1", "capped": "false", "free": ""})
+        self.assertEqual(self.cap("eve")[2]["account_count"], "1")
+
     def test_an_events_run_is_charged_to_the_account_that_started_it(self):
         """A writer's push to an outside account's pull request is screened, charged to the writer: the author's 12
         do not hold it, the total of 24 does."""

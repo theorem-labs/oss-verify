@@ -23,6 +23,10 @@ test skips. So does toolchain-images.yaml's job docker-tests (.github/workflows/
 classes, on the images that it makes; toolchain-images.yaml's job compare-digests fails unless they are the images of
 its job make.
 """
+import contextlib
+import dataclasses
+import io
+import json
 import os
 import pathlib
 import re
@@ -31,9 +35,14 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
+import yaml
+
+from oss_verify import check as check_tool
 from oss_verify import check_build
 from oss_verify import manifest
+from oss_verify import prepared
 from oss_verify import validate
 
 FIXTURE = pathlib.Path(__file__).resolve().parent / "fixtures" / "example"
@@ -125,6 +134,16 @@ done
 """
 
 
+def inventory_job(name, toolchain, **fields):
+    """(job, commit) of infra/prepared-images.tsv's row `name` on the toolchain image `toolchain`, with `fields` of the
+    job changed: the repository, commit and context of a Docker test's fixture are those that the producer publishes,
+    and a fixture with no row fails here. The toolchain that the caller passes to prepare is the caller's own choice."""
+    for job, commit, image in prepared.inventory():
+        if job.name == name and image == toolchain:
+            return dataclasses.replace(job, **fields), commit
+    raise AssertionError(f"infra/prepared-images.tsv has no row {name} on {toolchain}")
+
+
 def docker_ready(image=None):
     """Whether Docker runs and a toolchain image is here: `image`, else the one the fixture builds FROM (the newest for
     C)."""
@@ -192,6 +211,52 @@ def compile_builds(tag, raw, labels, **options):
                                                     **options), raw)
 
 
+# A build.sh for a copy of the example fixture (example_copy) that builds its C fuzz target alone, with no cmake: each
+# test of oss-verify check --twice compiles twice, and one fuzz target is enough for it.
+ONE_TARGET = r'''
+$CC $CFLAGS -I. -c example.c -o "$WORK/example.o"
+$CC $CFLAGS -I. -c fuzz/example_fuzzer.c -o "$WORK/example_fuzzer.o"
+$CC $CFLAGS "$WORK/example_fuzzer.o" "$WORK/example.o" -o "$OUT/example_fuzzer" $LIB_FUZZING_ENGINE
+'''
+# The negative control of oss-verify check --twice. Both compilations run this one script in like containers, so it
+# makes them differ by random values: each compilation draws two. example_fuzzer links an object that holds the first,
+# which a constructor reads so that --gc-sections keeps it, and the second names a second fuzz target. So the second
+# compilation changes example_fuzzer's bytes, leaves out the first one's drawn_<value> and adds its own.
+DRAWN = r'''
+draw() { python3 -c 'import secrets; print(secrets.token_hex(8))'; }
+printf 'static const volatile char drawn[] = "%s";\n' "$(draw)" > "$WORK/drawn.c"
+printf '__attribute__((constructor)) static void keep(void) { (void)drawn[0]; }\n' >> "$WORK/drawn.c"
+$CC $CFLAGS -c "$WORK/drawn.c" -o "$WORK/drawn.o"
+$CC $CFLAGS -I. -c example.c -o "$WORK/example.o"
+$CC $CFLAGS -I. -c fuzz/example_fuzzer.c -o "$WORK/example_fuzzer.o"
+$CC $CFLAGS "$WORK/example_fuzzer.o" "$WORK/drawn.o" "$WORK/example.o" -o "$OUT/example_fuzzer" $LIB_FUZZING_ENGINE
+$CC $CFLAGS "$WORK/example_fuzzer.o" "$WORK/example.o" -o "$OUT/drawn_$(draw)" $LIB_FUZZING_ENGINE
+'''
+
+
+def example_copy(destination, script):
+    """A copy of tests/fixtures/example at `destination`, with `script` as its build.sh."""
+    shutil.copytree(FIXTURE, destination)
+    (destination / "build.sh").write_text(script)
+    return destination
+
+
+def check_twice(job, work, *options):
+    """oss-verify check --twice --no-shell of `job`, which load() returns, in the work directory `work`, FROM the newest
+    C toolchain, with `options`: its exit status."""
+    with mock.patch.object(check_tool, "load", return_value=job):
+        return check_tool.main(["--no-shell", "--twice", "--dir", str(work), "--toolchain",
+                                check_build.newest_toolchain(), *options, str(job.directory)])
+
+
+def remove_images(*works):
+    """Remove each tag that the oss-verify check runs in the work directories `works` recorded: their project images and
+    their own builder tags."""
+    for work in works:
+        for image in check_build.recorded_images(work / check_build.IMAGES):
+            subprocess.run(["docker", "image", "rm", image], capture_output=True)
+
+
 @unittest.skipUnless(os.environ.get("OV_DOCKER_TESTS") == "1" and docker_ready(),
                      "set OV_DOCKER_TESTS=1, with Docker and the toolchain image, to build the fixture")
 class Builder(unittest.TestCase):
@@ -200,12 +265,10 @@ class Builder(unittest.TestCase):
         cls.scratch = tempfile.TemporaryDirectory(prefix="ov-test-builder.")
         # Class cleanups run last first, so the image goes before its scratch directory.
         cls.addClassCleanup(cls.scratch.cleanup)
-        cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", TAG], capture_output=True)
+        cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", TAG, f"{TAG}-builder"], capture_output=True)
         cls.work = pathlib.Path(cls.scratch.name)
-        cls.job = check_build.Job(name="example", directory=FIXTURE, repo="https://example.invalid/example", ref="",
-                                  dockerfile="", builds=BUILDS, fuzz_targets=None)
-        cls.builder = check_build.build_builder()
-        check_build.build_project(cls.job, "0" * 40, cls.builder, TAG, cls.work)
+        cls.job, commit = inventory_job("example", check_build.newest_toolchain(), builds=BUILDS)
+        prepared.prepare(cls.job, commit, cls.work, check_build.newest_toolchain(), TAG)
         cls.raw = {build: cls.work / "raw" / build for build in BUILDS}
         compile_builds(TAG, cls.raw, check_build.work_label(cls.work))
         cls.found = {build: manifest.discover(directory) for build, directory in cls.raw.items()}
@@ -229,15 +292,151 @@ class Builder(unittest.TestCase):
                 self.assertTrue(manifest.has_symbol_table(self.raw[build] / target))
 
     def test_identical_image_builds_keep_image_ids(self):
-        """A second build of the builder and of the project image, from the same inputs, gives each the image id it
-        had. Without the build environment's BUILDX_NO_DEFAULT_ATTESTATIONS (check_build.build_environment), an image
+        """A second local build of the builder and of the project image, from the same inputs, gives each the image id
+        it had. Without the build environment's BUILDX_NO_DEFAULT_ATTESTATIONS (check_build.build_environment), an image
         store that holds attestations, as the containerd image store does, gives each build a provenance attestation
-        with the build's own times, and so a new id. Docker's classic image store holds none."""
-        images = (self.builder, TAG)
+        with the build's own times, and so a new id. Docker's classic image store holds none. Both builds are local:
+        the class's own images can come from the prepared-image store."""
+        tag = f"{TAG}-local"
+        self.addCleanup(subprocess.run, ["docker", "image", "rm", tag], capture_output=True)
+        images = (check_build.build_builder(work=self.work), tag)
+        check_build.build_project(self.job, "0" * 40, images[0], tag, self.work)
         before = [check_build.image_id(image) for image in images]
-        check_build.build_builder()
-        check_build.build_project(self.job, "0" * 40, self.builder, TAG, self.work)
+        check_build.build_builder(work=self.work)
+        check_build.build_project(self.job, "0" * 40, images[0], tag, self.work)
         self.assertEqual([check_build.image_id(image) for image in images], before)
+
+    def test_twice_keeps_preparation_but_not_compilation_state(self):
+        with tempfile.TemporaryDirectory(prefix="twice.", dir=self.work) as temporary:
+            top = pathlib.Path(temporary)
+            project, work = top / "project", top / "work"
+            shutil.copytree(FIXTURE, project)
+            with (project / "Dockerfile").open("a") as handle:
+                handle.write("\nRUN python3 -c 'import uuid; print(uuid.uuid4())' > /preparation\n")
+            script = project / "build.sh"
+            script.write_text(
+                "#!/bin/bash\nset -eu\n"
+                "test ! -e \"$WORK/compiled-before\"\n"
+                "touch \"$WORK/compiled-before\"\n"
+                "test -z \"$(ls -A \"$OUT\")\"\n"
+                "cp /preparation \"$OUT/preparation\"\n"
+                "python3 -c 'import uuid; print(uuid.uuid4())' > \"$OUT/compilation\"\n"
+                "test \"$(wc -l < /proc/net/route)\" -eq 1\n"
+                + script.read_text())
+            job = check_build.Job(name="example", directory=project, repo=self.job.repo, ref="0" * 40,
+                                  dockerfile="", builds=BUILDS, fuzz_targets=None, language="c++")
+            selected = ["plain", "ubsan"]
+            choice = [argument for build in selected for argument in ("--build", build)]
+            tree, again = top / "layout", top / "again"
+            try:
+                self.assertEqual(check_twice(job, work, *choice, "--layout-out", str(tree)), 0)
+                with mock.patch.object(check_tool, "load", return_value=job):
+                    locked = check_tool.main(["--no-shell", "--lock", str(work / "manifest.yaml"), "--dir", str(again),
+                                              *choice, str(project)])
+                self.assertEqual(locked, 0)
+                data = yaml.safe_load((work / "manifest.yaml").read_text())
+                self.assertEqual(data["builds"], selected)
+                self.assertEqual(data["rebuild"]["builds"], selected)
+                self.assertEqual(data["rebuild"]["result"], "identical")
+                self.assertEqual(data["rebuild"]["builder"], data["builder"])
+                # The builder that the manifest names is the base of the project image that ran: its layers start it.
+                base, image = (json.loads(subprocess.run(
+                    ["docker", "image", "inspect", "--format", "{{json .RootFS.Layers}}", reference],
+                    capture_output=True, text=True, check=True, timeout=60).stdout)
+                    for reference in (data["builder"]["image"], data["builder"]["project_image"]))
+                self.assertEqual(image[:len(base)], base)
+                self.assertEqual(sorted(path.name for path in tree.iterdir()), selected)
+                self.assertEqual(sorted(path.name for path in (work / "twice" / "raw").iterdir()), selected)
+                for build in selected:
+                    first, second = work / "raw" / build, work / "twice" / "raw" / build
+                    self.assertEqual((first / "preparation").read_bytes(), (second / "preparation").read_bytes())
+                    self.assertNotEqual((first / "compilation").read_bytes(), (second / "compilation").read_bytes())
+                    self.assertTrue((second / ".records").is_dir(), f"{build}: the second round recorded no link")
+            finally:
+                remove_images(work, again)
+
+    def test_twice_reports_a_second_compilation_that_differs(self):
+        """The negative control: a second compilation that changes a published binary, leaves out a fuzz target and
+        adds another makes oss-verify check --twice exit 3, and its rebuild block and its report name each of them."""
+        with tempfile.TemporaryDirectory(prefix="twice-differs.", dir=self.work) as temporary:
+            top = pathlib.Path(temporary)
+            work = top / "work"
+            job = check_build.Job(name="example", directory=example_copy(top / "project", DRAWN), repo=self.job.repo,
+                                  ref="0" * 40, dockerfile="", builds=["plain"], fuzz_targets=None)
+            output = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(output):
+                    result = check_twice(job, work)
+            finally:
+                print(output.getvalue())
+                remove_images(work)
+            self.assertEqual(result, check_tool.DIFFERENT)
+            data = yaml.safe_load((work / "manifest.yaml").read_text())
+            rebuild = data["rebuild"]
+            self.assertEqual(rebuild["result"], "differs")
+            [removed] = set(data["targets"]) - {"example_fuzzer"}
+            [added] = set(rebuild["targets"]) - {"example_fuzzer"}
+            self.assertTrue(removed.startswith("drawn_") and added.startswith("drawn_"), (removed, added))
+            self.assertNotEqual(removed, added)
+            self.assertTrue((work / "out" / removed / f"{removed}.plain").is_file())
+            self.assertTrue((work / "twice" / "out" / added / f"{added}.plain").is_file())
+            first = data["targets"]["example_fuzzer"]["builds"]["plain"]["sha256"]
+            second = rebuild["targets"]["example_fuzzer"]["builds"]["plain"]["sha256"]
+            self.assertNotEqual(first, second)
+            self.assertEqual(manifest.sha256_of(work / "out" / "example_fuzzer" / "example_fuzzer.plain"), first)
+            self.assertEqual(manifest.sha256_of(work / "twice" / "out" / "example_fuzzer" / "example_fuzzer.plain"),
+                             second)
+            for line in (f"example_fuzzer.plain: sha256 {second}", f"{removed}.plain: in the lock, not in this build",
+                         f"{added}.plain: in this build, not in the lock"):
+                self.assertIn(line, output.getvalue())
+
+    def test_twice_prepares_a_repository_dockerfile_once(self):
+        """dockerfile: names a Dockerfile in the project's own repository. oss-verify check --twice clones the
+        repository and builds that Dockerfile once, in the first round, and compiles both rounds from that one project
+        image. Only the clone is replaced: it clones a local repository."""
+        with tempfile.TemporaryDirectory(prefix="twice-upstream.", dir=self.work) as temporary:
+            top = pathlib.Path(temporary)
+            upstream = example_copy(top / "upstream", 'cp /preparation "$OUT/preparation"\n' + ONE_TARGET)
+            (upstream / "project.yaml").unlink()
+            with (upstream / "Dockerfile").open("a") as handle:
+                handle.write("\nRUN python3 -c 'import uuid; print(uuid.uuid4())' > /preparation\n")
+            git = ["git", "-C", str(upstream), "-c", "init.defaultBranch=main", "-c", "user.name=test", "-c",
+                   "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
+            for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "upstream"]):
+                subprocess.run([*git, *args], check=True)
+            commit = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True,
+                                    check=True).stdout.strip()
+            project, work = top / "project", top / "work"
+            job = check_build.Job(name="upstream", directory=project, repo="https://example.invalid/upstream",
+                                  ref=commit, dockerfile="Dockerfile", builds=["plain"], fuzz_targets=None)
+            project.mkdir()
+            (project / "project.yaml").write_text(f"repo: {job.repo}\nprimary_contact: n/a\nlanguage: c\n"
+                                                  "dockerfile: Dockerfile\n")
+            clones = []
+
+            def clone(repo, commit, checkout, token=None):
+                clones.append(checkout)
+                subprocess.run(["git", "clone", "-q", "--no-checkout", str(upstream), str(checkout)], check=True)
+                subprocess.run(["git", "-C", str(checkout), "checkout", "-q", "--detach", commit], check=True)
+
+            try:
+                with mock.patch.object(check_build, "clone", clone):
+                    self.assertEqual(check_twice(job, work), 0)
+                self.assertEqual(clones, [work / "src"])
+                self.assertFalse((work / "twice" / "src").exists())
+                data = yaml.safe_load((work / "manifest.yaml").read_text())
+                # The repository at the commit was the build context: the image holds its checkout.
+                self.assertEqual(data["sources"], {"/src/example": commit})
+                tag, builder = check_build.recorded_images(work / check_build.IMAGES)
+                self.assertEqual(data["builder"]["project_image"], check_build.image_id(tag))
+                self.assertEqual(data["builder"]["image"], check_build.image_id(builder))
+                self.assertEqual(data["rebuild"]["builder"], data["builder"])
+                self.assertEqual(data["rebuild"]["result"], "identical")
+                self.assertEqual(data["rebuild"]["targets"], data["targets"])
+                self.assertEqual((work / "raw" / "plain" / "preparation").read_bytes(),
+                                 (work / "twice" / "raw" / "plain" / "preparation").read_bytes())
+            finally:
+                remove_images(work)
 
     @unittest.skipUnless(QEMU, "no qemu-riscv64 on this machine")
     def test_exit_statuses(self):
@@ -286,10 +485,9 @@ class UbsanChecks(unittest.TestCase):
         tag = f"oss-verify-test/example-ubsan:{RUN}"
         with tempfile.TemporaryDirectory(prefix="ov-test-ubsan.") as scratch:
             work = pathlib.Path(scratch)
-            job = check_build.Job(name="example", directory=FIXTURE, repo="https://example.invalid/example", ref="",
-                                  dockerfile="", builds=["ubsan"], fuzz_targets=None)
+            job, commit = inventory_job("example", check_build.newest_toolchain(), builds=["ubsan"])
             try:
-                check_build.build_project(job, "0" * 40, check_build.build_builder(), tag, work)
+                prepared.prepare(job, commit, work, check_build.newest_toolchain(), tag)
                 raw = work / "raw"
                 # null only: the null load traps, and the signed overflow, which the fixed flags catch, does not.
                 # The C compiles also leave out function, as a c++ project's do.
@@ -303,7 +501,7 @@ class UbsanChecks(unittest.TestCase):
                           'echo "${c#/in/} $?"; done')
                 done = run_in_container(tag, runner, (inputs, "/in"), (raw, "/raw"))
             finally:
-                subprocess.run(["docker", "image", "rm", tag], capture_output=True)
+                subprocess.run(["docker", "image", "rm", tag, f"{tag}-builder"], capture_output=True)
         results = dict(line.split() for line in done.stdout.splitlines())
         self.assertEqual(results, {"case-n": "132", "case-o": "0"})
 
@@ -314,8 +512,7 @@ class UbsanChecks(unittest.TestCase):
         tag = f"oss-verify-test/example-flex:{RUN}"
         with tempfile.TemporaryDirectory(prefix="ov-test-flex.") as scratch:
             work = pathlib.Path(scratch)
-            job = check_build.Job(name="example", directory=FIXTURE, repo="https://example.invalid/example", ref="",
-                                  dockerfile="", builds=["ubsan", "asan-ubsan"], fuzz_targets=None)
+            job, commit = inventory_job("example", check_build.newest_toolchain(), builds=["ubsan", "asan-ubsan"])
             inputs = work / "in"
             inputs.mkdir()
             for case in "flm":
@@ -336,18 +533,17 @@ class UbsanChecks(unittest.TestCase):
                 return dict(line.split() for line in done.stdout.splitlines())
 
             try:
-                check_build.build_project(job, "0" * 40, check_build.build_builder(), tag, work)
+                prepared.prepare(job, commit, work, check_build.newest_toolchain(), tag)
                 for (build, _, checks), found in zip(variants, at_once(compile_and_run, variants)):
                     results[build, checks[-1]] = found
             finally:
-                subprocess.run(["docker", "image", "rm", tag], capture_output=True)
+                subprocess.run(["docker", "image", "rm", tag, f"{tag}-builder"], capture_output=True)
         for build in ("ubsan", "asan-ubsan"):
             self.assertEqual(results[build, "array-bounds"], {"case-f": "0", "case-l": "0", "case-m": "0"}, build)
             self.assertEqual(results[build, "strict-flex-arrays"], {"case-f": "132", "case-l": "0", "case-m": "0"},
                              build)
 
 
-PYTHON_FIXTURE = pathlib.Path(__file__).resolve().parent / "fixtures" / "python-example"
 PYTHON_TAG = f"oss-verify-test/python-example:{RUN}"
 # Payload first byte -> exit status in each build of the Python fixture (fixtures/python-example/pkg/example): an
 # uncaught exception exits 79, a MemoryError 2, a SystemExit 77. The same in all four builds.
@@ -373,13 +569,12 @@ class PythonBuilder(unittest.TestCase):
     def setUpClass(cls):
         cls.scratch = tempfile.TemporaryDirectory(prefix="ov-test-python.")
         cls.addClassCleanup(cls.scratch.cleanup)
-        cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", PYTHON_TAG], capture_output=True)
+        cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", PYTHON_TAG, f"{PYTHON_TAG}-builder"],
+                            capture_output=True)
         cls.work = pathlib.Path(cls.scratch.name)
-        job = check_build.Job(name="python-example", directory=PYTHON_FIXTURE,
-                              repo="https://example.invalid/python-example", ref="", dockerfile="", builds=BUILDS,
-                              fuzz_targets=["fuzz_example"], language="python")
-        builder = check_build.build_builder(check_build.newest_toolchain("python"))
-        check_build.build_project(job, "0" * 40, builder, PYTHON_TAG, cls.work)
+        job, commit = inventory_job("python-example", check_build.newest_toolchain("python"), builds=BUILDS,
+                                    fuzz_targets=["fuzz_example"], language="python")
+        prepared.prepare(job, commit, cls.work, check_build.newest_toolchain("python"), PYTHON_TAG)
         cls.raw = {build: cls.work / "raw" / build for build in BUILDS}
         compile_builds(PYTHON_TAG, cls.raw, check_build.work_label(cls.work))
         found = {build: manifest.discover(directory) for build, directory in cls.raw.items()}
@@ -595,7 +790,6 @@ class CheckoutModes(unittest.TestCase):
         self.assertEqual([line for line in after if line not in before], [f"meta {KEYED_SCRIPT} 640 0:0", after[-1]])
 
 
-RUST_FIXTURE = pathlib.Path(__file__).resolve().parent / "fixtures" / "rust-example"
 RUST_TAG = f"oss-verify-test/rust-example:{RUN}"
 # Payload first byte -> exit status in each build (plain, ubsan, asan, asan-ubsan) of the Rust fixture
 # (fixtures/rust-example/crate/src/lib.rs): a panic, a capacity overflow and a UB check exit 79; handle_alloc_error
@@ -622,12 +816,12 @@ class RustBuilder(unittest.TestCase):
     def setUpClass(cls):
         cls.scratch = tempfile.TemporaryDirectory(prefix="ov-test-rust.")
         cls.addClassCleanup(cls.scratch.cleanup)
-        cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", RUST_TAG], capture_output=True)
+        cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", RUST_TAG, f"{RUST_TAG}-builder"],
+                            capture_output=True)
         cls.work = pathlib.Path(cls.scratch.name)
-        job = check_build.Job(name="rust-example", directory=RUST_FIXTURE, repo="https://example.invalid/rust-example",
-                              ref="", dockerfile="", builds=BUILDS, fuzz_targets=["example_fuzzer"], language="rust")
-        builder = check_build.build_builder(check_build.newest_toolchain("rust"))
-        check_build.build_project(job, "0" * 40, builder, RUST_TAG, cls.work)
+        job, commit = inventory_job("rust-example", check_build.newest_toolchain("rust"), builds=BUILDS,
+                                    fuzz_targets=["example_fuzzer"], language="rust")
+        prepared.prepare(job, commit, cls.work, check_build.newest_toolchain("rust"), RUST_TAG)
         cls.raw = {build: cls.work / "raw" / build for build in BUILDS}
         compile_builds(RUST_TAG, cls.raw, check_build.work_label(cls.work))
         found = {build: manifest.discover(directory) for build, directory in cls.raw.items()}
@@ -667,7 +861,6 @@ class RustBuilder(unittest.TestCase):
             self.assertEqual(results[(build, "printed")], "-1,", build)
 
 
-GO_FIXTURE = pathlib.Path(__file__).resolve().parent / "fixtures" / "go-example"
 GO_TAG = f"oss-verify-test/go-example:{RUN}"
 # Payload first byte -> exit status of the Go fixture's plain build (fixtures/go-example/example/fuzz.go): a panic, a
 # runtime error and a make() larger than the runtime's limit exit 79, a load through a nil pointer is a segmentation
@@ -685,12 +878,11 @@ class GoBuilder(unittest.TestCase):
     def setUpClass(cls):
         cls.scratch = tempfile.TemporaryDirectory(prefix="ov-test-go.")
         cls.addClassCleanup(cls.scratch.cleanup)
-        cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", GO_TAG], capture_output=True)
+        cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", GO_TAG, f"{GO_TAG}-builder"], capture_output=True)
         cls.work = pathlib.Path(cls.scratch.name)
-        job = check_build.Job(name="go-example", directory=GO_FIXTURE, repo="https://example.invalid/go-example",
-                              ref="", dockerfile="", builds=["plain"], fuzz_targets=["example_fuzzer"], language="go")
-        builder = check_build.build_builder(check_build.newest_toolchain("go"))
-        check_build.build_project(job, "0" * 40, builder, GO_TAG, cls.work)
+        job, commit = inventory_job("go-example", check_build.newest_toolchain("go"), builds=["plain"],
+                                    fuzz_targets=["example_fuzzer"], language="go")
+        prepared.prepare(job, commit, cls.work, check_build.newest_toolchain("go"), GO_TAG)
         cls.raw = {"plain": cls.work / "raw" / "plain"}
         check_build.compile_build(GO_TAG, "plain", "none", cls.raw["plain"], labels=check_build.work_label(cls.work))
         found = {build: manifest.discover(directory) for build, directory in cls.raw.items()}
@@ -734,10 +926,8 @@ class GoBuilder(unittest.TestCase):
         self.assertEqual(results["printed"], "-1,")
 
 
-CJSON = pathlib.Path(__file__).resolve().parent / "fixtures" / "cjson"
 CJSON_TAG = f"oss-verify-test/cjson:{RUN}"
 # cJSON 1.7.18, as the oss-fuzz-theorems 2026.10 release built it.
-CJSON_COMMIT = "acc76239bee01d8e9c858ae2cab296704e52d916"
 # That release's cjson_read_fuzzer binaries (its projects/cjson/cjson_read_fuzzer/harness.yaml).
 CJSON_RELEASE = {
     "plain": "b40ed189a37beb50da46f04a457ec144b05319a845fa3b0639d7a117ffd1696d",
@@ -782,12 +972,11 @@ class AllocationFailureOnCjson(unittest.TestCase):
     def setUpClass(cls):
         cls.scratch = tempfile.TemporaryDirectory(prefix="ov-test-cjson.")
         cls.addClassCleanup(cls.scratch.cleanup)
-        cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", CJSON_TAG], capture_output=True)
+        cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", CJSON_TAG, f"{CJSON_TAG}-builder"],
+                            capture_output=True)
         cls.work = pathlib.Path(cls.scratch.name)
-        job = check_build.Job(name="cjson", directory=CJSON, repo="https://github.com/DaveGamble/cJSON", ref="",
-                              dockerfile="", builds=BUILDS, fuzz_targets=None)
-        builder = check_build.build_builder(row_image(RELEASE_C_ROW))
-        check_build.build_project(job, CJSON_COMMIT, builder, CJSON_TAG, cls.work)
+        job, commit = inventory_job("cjson", row_image(RELEASE_C_ROW), builds=BUILDS)
+        prepared.prepare(job, commit, cls.work, row_image(RELEASE_C_ROW), CJSON_TAG)
         raw = {build: cls.work / "raw" / build for build in BUILDS}
         compile_builds(CJSON_TAG, raw, check_build.work_label(cls.work))
         found = {build: manifest.discover(directory) for build, directory in raw.items()}
@@ -881,21 +1070,18 @@ class FramePointers:
         cls.addClassCleanup(cls.scratch.cleanup)
         cls.work = pathlib.Path(cls.scratch.name)
         cls.labels = check_build.work_label(cls.work)
-        if cls.language == "rust":
-            job = check_build.Job(name="rust-example", directory=RUST_FIXTURE,
-                                  repo="https://example.invalid/rust-example", ref="", dockerfile="", builds=["plain"],
-                                  fuzz_targets=["example_fuzzer"], language="rust")
-        else:
-            job = check_build.Job(name="example", directory=FIXTURE, repo="https://example.invalid/example", ref="",
-                                  dockerfile="", builds=["plain"], fuzz_targets=None)
         row, variable = FRAME_POINTER_IMAGES[cls.language]
+        if cls.language == "rust":
+            job, commit = inventory_job("rust-example", row_image(row), builds=["plain"],
+                                        fuzz_targets=["example_fuzzer"], language="rust")
+        else:
+            job, commit = inventory_job("example", row_image(row), builds=["plain"])
         # The project image of the fixture, on the base image ("base") and on the frame-pointer image ("fp").
         toolchains = {"base": row_image(row), "fp": os.environ[variable]}
         cls.tags = {kind: f"oss-verify-test/{job.name}-frame-pointers:{kind}-{RUN}" for kind in toolchains}
         for tag in cls.tags.values():
-            cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", tag], capture_output=True)
-        at_once(lambda kind: check_build.build_project(job, "0" * 40, check_build.build_builder(toolchains[kind]),
-                                                       cls.tags[kind], cls.work), toolchains)
+            cls.addClassCleanup(subprocess.run, ["docker", "image", "rm", tag, f"{tag}-builder"], capture_output=True)
+        at_once(lambda kind: prepared.prepare(job, commit, cls.work, toolchains[kind], cls.tags[kind]), toolchains)
         cls.results = dict(zip(cls.runs, at_once(cls.compile, cls.runs)))
 
     @classmethod

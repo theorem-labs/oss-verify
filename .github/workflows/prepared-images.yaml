@@ -1,0 +1,90 @@
+# Copyright 2026 Theorem Labs, PBC
+# SPDX-License-Identifier: Apache-2.0
+name: "Prepared images"
+# Builds, on each push to main, the prepared images of infra/prepared-images.tsv that CI's consumers reuse: each
+# builder and project image, by the steps that oss-verify check builds it with (src/oss_verify/prepared.py). It lists
+# their tags on ghcr.io, and .github/scripts/prepared-images-verify accepts a tag only when GitHub's attestation shows
+# that prepared-images-publish.yaml made its digest on main, and the image's input-hash label is the tag's hash; a read
+# of ghcr.io that fails for another reason than not-found fails the run. It builds each image whose tag was not
+# accepted, with no registry cache, on a builder image that was accepted or that it built, and labels it with its input
+# hash. It holds no credential and no write permission: it hands each image it built to prepared-images-publish.yaml as
+# the artifact prepared-images (an OCI layout per image without the toolchain's blobs, and prepared.json), and that
+# workflow, which runs main's copy and none of src/, pushes and attests it.
+#
+# It builds images only, never fuzz targets, and decides no test: a consumer whose tag is not accepted prepares the
+# image itself, and every consumer still compiles each build twice and runs every required test.
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+cache-mode: none
+
+concurrency:
+  group: prepared-images-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  CRANE_VERSION: v0.22.1
+  CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+  CRANE_ARCHIVE: go-containerregistry_Linux_x86_64.tar.gz
+
+jobs:
+  prepare:
+    if: github.repository_id == 1429568498
+    runs-on: ubuntu-24.04
+    # With no tag accepted, the whole inventory is prepared. Later runs prepare only the images whose tag was not
+    # accepted.
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    services:
+      registry:
+        # The image of the registry of toolchain-images.yaml's jobs, pinned by the same digest. The producer pushes each
+        # image here, rebases it onto the toolchain's own blobs and reads it back as an OCI layout.
+        image: registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+        ports:
+          - 5000:5000
+    env:
+      PYTHONPATH: ${{ github.workspace }}/src
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install crane
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/$CRANE_ARCHIVE" \
+            "https://github.com/google/go-containerregistry/releases/download/$CRANE_VERSION/$CRANE_ARCHIVE"
+          echo "$CRANE_SHA256  $RUNNER_TEMP/$CRANE_ARCHIVE" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/$CRANE_ARCHIVE" -C "$RUNNER_TEMP/bin" crane
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Install gh
+        run: .github/scripts/install-gh
+
+      # python3 -I: the verify step reads no PYTHONPATH, so no module of src/, which has no code owner, shadows one that
+      # it imports.
+      - name: Accept the prepared images that main's publisher attested
+        run: |
+          python3 -P -m oss_verify.prepared tags --out "$RUNNER_TEMP/prepared-tags.json"
+          python3 -I .github/scripts/prepared-images-verify --fail-on-read-error \
+            --list "$RUNNER_TEMP/prepared-tags.json" --out "$RUNNER_TEMP/prepared-accepted.json"
+
+      - name: Prepare the images whose tag was not accepted
+        run: >-
+          python3 -P -m oss_verify.prepared produce --registry localhost:5000 --out "$RUNNER_TEMP/prepared"
+          --accepted "$RUNNER_TEMP/prepared-accepted.json"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prepared-images
+          path: |
+            ${{ runner.temp }}/prepared/prepared.json
+            ${{ runner.temp }}/prepared/layouts
+          if-no-files-found: error
+          retention-days: 1
+          # Without it a re-run of the job fails: the run's earlier attempt holds an artifact of the same name.
+          overwrite: true

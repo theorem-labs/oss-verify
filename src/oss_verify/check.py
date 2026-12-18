@@ -10,7 +10,7 @@ build manifest.
     oss-verify check <name>                    build projects/<name>: every build its project.yaml asks for
     oss-verify check --build asan <name>       only some builds (repeat --build; plain, ubsan, asan, asan-ubsan); out/
                                                then holds only these builds' binaries
-    oss-verify check --twice <name>            then build it all again from scratch, and compare every byte
+    oss-verify check --twice <name>            compile twice in fresh containers from one prepared image, then compare
     oss-verify check --lock <file> <name>      compare with a lock: a manifest from an earlier check, or a harness.yaml
                                                (repeat --lock to compare with several, such as one harness.yaml each)
     oss-verify check --toolchain <image> <name>
@@ -46,12 +46,21 @@ It runs these steps:
        repository and this one build (infra/github-read-token, or OSS_VERIFY_GIT_TOKEN_COMMAND). Every other
        library is read with no credential at all, as it always has been.
     3. Resolve repo#ref to a full commit id (git ls-remote), unless the ref is one. With --lock, the lock's commit.
-    4. Build the builder image from infra/base-builder, FROM a toolchain image: the lock's, with --lock; else the newest
-       for the project's language in infra/toolchains.tsv (docs/build-contract.md, "Toolchains").
-    5. Build the project's Dockerfile on it with --build-arg COMMIT=<commit> (and REPO, BASE_BUILDER). The network
-       is available. The build context is projects/<name>/, or your repository at that commit if dockerfile: is set.
-       A private library's token goes with it as the BuildKit secret oss-verify-git-token, which its Dockerfile
-       mounts on the fetch step; it is in no build argument, no layer and no log.
+    4. Unless step 5 takes the project image from an accepted entry, prepare the builder image (infra/base-builder,
+       FROM a toolchain image: the lock's, with --lock; else the newest for the project's language in
+       infra/toolchains.tsv, docs/build-contract.md, "Toolchains"). With OSS_VERIFY_PREPARED_STORE=1, which turns
+       reuse of prepared images on, pull the image of the same inputs instead, by its digest, when the accepted file
+       that OSS_VERIFY_PREPARED_ACCEPTED names holds an entry of its tag and input hash.
+       .github/scripts/prepared-images-verify writes that file, and lists in it only a digest that the publisher on
+       main attested and whose label is that input hash (docs/build-contract.md, "Prepared images"). Else build it
+       here.
+    5. Prepare the project image the same way: from an accepted entry of its own tag and input hash, whose builder
+       is the publisher's, and manifest.yaml then names no builder image; else build the project's Dockerfile on the
+       builder with --build-arg COMMIT=<commit> (and REPO, BASE_BUILDER).
+       The network is available. The build context is projects/<name>/, or your repository at that commit if
+       dockerfile: is set. A private library is never taken from a prepared image: its token goes with the build as
+       the BuildKit secret oss-verify-git-token, which its Dockerfile mounts on the fetch step; it is in no build
+       argument, no layer and no log.
     6. Run `compile` once per build, each in a fresh container with no network (docker run --network=none). With
        --checks, the first build also records each fuzz target's link (infra/base-builder/link-fuzz-target). With
        --layout-out, each build records them, with the functions each link wraps (OV_LAYOUT=1). With --base-layout,
@@ -67,12 +76,12 @@ It runs these steps:
        project.yaml lists, and the link map that its entry names, from the plain build's $OUT instead: the file as the
        build wrote it, nothing stripped, as out/<name>/<name> and out/<name>/<link map>. Stop, with exit code 1, if
        $OUT does not hold one, or if a listed file is not an executable ELF file.
-    8. Write manifest.yaml: the repository, ref and commit, this repository's commit, the builder and the toolchain
-       image it was built FROM, the git checkouts in the image, and the file, size and SHA-256 of every target in
-       every build, with the .text size and linkage of each one (and, for a program, the mark kind: program and the
-       SHA-256 of its link map). List each binary with these values; stop if one is not statically linked. Then
-       compare each program with the SHA-256 that project.yaml pins: a program that is not that file is named, and
-       the exit code is 3, but the check goes on.
+    8. Write manifest.yaml: the repository, ref and commit, this repository's commit, the builder (none for an
+       accepted project image) and the toolchain image it was built FROM, the git checkouts in the image, and the
+       file, size and SHA-256 of every target in every build, with the .text size and linkage of each one (and, for
+       a program, the mark kind: program and the SHA-256 of its link map). List each binary with these values; stop
+       if one is not statically linked. Then compare each program with the SHA-256 that project.yaml pins: a program
+       that is not that file is named, and the exit code is 3, but the check goes on.
     9. With --layout-out, write the layout tree of the build to <dir> (python3 infra/base-builder/layout.py collect,
        on the $OUT in raw/ of each build of this run alone); stop, with exit code 1, if it cannot be written, though
        the build succeeded. Before anything is built, a <dir> that is there and is not an empty directory, or that is
@@ -80,13 +89,14 @@ It runs these steps:
        python3 infra/base-builder/layout.py check <base> <dir>, which compares two layout trees, a base and an append
        build, compares each entry that both hold. A project that lists programs refuses --layout-out and
        --base-layout, because it has no link record.
-   10. With --twice, build everything again from scratch (steps 4 to 7, with docker build --no-cache), compare every
-       byte, and only then add the rebuild block to manifest.yaml: this host, the time, the second builder, the file,
-       size and SHA-256 of every binary the second build made (and the SHA-256 of each program's link map), and
-       result: identical or differs. With --layout-out, the second build records its links as the first did, and with
-       --base-layout it is an append build too, so the comparison tests that the append mode makes the same bytes. The
-       layout tree is the first build's. For a project that lists programs, the log then holds the SHA-256 of each
-       program of the second build, as `second build: out/<name>/<name> sha256 <value>`.
+   10. With --twice, compile each selected build again in fresh network-disabled containers from the same project
+       image (steps 6 to 7), with separate writable state and empty output. Compare every published binary, program
+       and program link map, then add the rebuild block to manifest.yaml: this host, the time, the same builder and
+       project image, each second compilation's file, size and SHA-256 (and the SHA-256 of each program's link map),
+       and result: identical or differs. Image preparation, its downloads and Dockerfile reproducibility are not
+       compared. With --layout-out, the second round records its links, and with --base-layout it is an append build
+       too. The layout tree is the first round's. For a project that lists programs, the log then holds the SHA-256 of
+       each program of the second round, as `second build: out/<name>/<name> sha256 <value>`.
    11. With --checks, check each binary (src/oss_verify/check_binaries.py; docs/build-contract.md, "The checks of the
        binaries"): its ELF header and instructions, its system calls against the process model of the published
        proofs, its quiet twin, and the code it links uninstrumented. Write the results into manifest.yaml (each
@@ -128,6 +138,7 @@ from . import check_binaries
 from . import check_build
 from . import check_checks
 from . import manifest
+from . import prepared
 from . import validate
 from .check_build import Failed, Job, say, step
 
@@ -215,6 +226,15 @@ def ubsan_settings(job, toolchain):
     return (list(checks), sorted(set(validate.TRAP_EXCEPTIONS) - set(checks)), c_left_out)
 
 
+def prepare(job, commit, work, toolchain, token=None):
+    """Prepare one project image, from the accepted prepared image of the same inputs when reuse is on
+    (src/oss_verify/prepared.py). Record its tag in the work directory before building so failed builds remain
+    eligible for cleanup. Return the id of the builder that it is built on, None for an accepted image, and its tag."""
+    tag = check_build.project_tag(job, commit, check_build.builder_tag(toolchain), work)
+    check_build.record_image(work / check_build.IMAGES, tag)
+    return prepared.prepare(job, commit, work, toolchain, tag, token=token), tag
+
+
 @contextlib.contextmanager
 def taken_from_out(what):
     """Raise Failed for an OSError of the block, a read or a copy of a file of $OUT after the compiles: for example of a
@@ -249,30 +269,15 @@ def build_programs(job, tag, work, toolchain, home):
     return [program["file"] for program in job.programs], entries
 
 
-def build_all(job, commit, work, toolchain, home, suffix="", no_cache=False, record=False, token=None, layout=False,
-              base_layout=None):
-    """Build the images, FROM the toolchain image `toolchain`, compile every build and collect the fuzz targets into
-    work/out. `home` is the run's work directory: the project image's tag names it and is added to home/images before
-    the image is built, and every container carries its work_label(). With `record`, each build records its links for
-    the checks of the binaries; with `layout`, which implies `record`, the records also hold what
-    infra/base-builder/layout.py collect needs; with `base_layout`, a layout tree, each build is a development build
-    that keeps its addresses (check_build.compile_build). `token`, for a library in infra/private-libraries.tsv, is the
-    read-only token this build fetches it with; it reaches docker as a BuildKit secret and nothing else.
+def compile_all(job, tag, work, toolchain, home, record=False, layout=False, base_layout=None):
+    """Compile each selected build from `tag` in fresh containers and collect (targets, entries) into work/out.
 
     A project that lists programs (job.programs) has one build, which build_programs makes: it takes none of `record`,
-    `layout` and `base_layout`, and its targets are the programs.
-
-    Return (builder tag, project tag, targets, entries). Raise Failed if any step fails. An OSError of the steps that
-    read $OUT after the compiles, for example of a file that build.sh left unreadable, is Failed too.
-    """
-    ubsan = ubsan_settings(job, toolchain)
-    builder = check_build.build_builder(toolchain, suffix, no_cache)
-    tag = check_build.project_tag(job, commit, builder, home, suffix)
-    check_build.record_image(home / check_build.IMAGES, tag)
-    check_build.build_project(job, commit, builder, tag, work, no_cache, token)
+    `layout` and `base_layout`, and its targets are the programs. Raise Failed if any step fails. An OSError of the
+    steps that read $OUT after the compiles, for example of a file that build.sh left unreadable, is Failed too."""
     if job.programs is not None:
-        targets, entries = build_programs(job, tag, work, toolchain, home)
-        return builder, tag, targets, entries
+        return build_programs(job, tag, work, toolchain, home)
+    ubsan = ubsan_settings(job, toolchain)
     raw = {}
     for build in job.builds:
         raw[build] = work / "raw" / build
@@ -290,7 +295,7 @@ def build_all(job, commit, work, toolchain, home, suffix="", no_cache=False, rec
         entries, missing = manifest.collect(raw, targets, work / "out")
     if problems or missing:
         raise Failed("\n  ".join(["the fuzz targets are not right:", *problems, *missing]))
-    return builder, tag, targets, entries
+    return targets, entries
 
 
 def layout_module():
@@ -368,7 +373,9 @@ def main(argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("project", help="a name under projects/, or the path of a directory with a project.yaml")
     parser.add_argument("--build", action="append", choices=list(validate.BUILDS), help="only this build (repeatable)")
-    parser.add_argument("--twice", action="store_true", help="build everything a second time from scratch and compare")
+    parser.add_argument("--twice", action="store_true",
+                        help="Compile each selected build twice in fresh containers from one prepared project image "
+                             "and compare the published binaries, programs and link maps.")
     parser.add_argument("--lock", type=pathlib.Path, action="append",
                         help="compare with this lock (a manifest or a harness.yaml); repeatable")
     parser.add_argument("--toolchain", help="build FROM this toolchain image (default: the lock's, else the newest)")
@@ -481,8 +488,9 @@ def main(argv=None):
             commit = check_build.resolve(job.repo, job.ref, token)
             say(f"{job.ref or 'the default branch'} is {commit}")
         say(f"toolchain: {toolchain} ({why})")
-        builder, tag, targets, entries = build_all(
-            job, commit, work, toolchain, work, record=bool(options.checks), token=token, layout=with_layout,
+        builder_image, tag = prepare(job, commit, work, toolchain, token=token)
+        targets, entries = compile_all(
+            job, tag, work, toolchain, work, record=bool(options.checks), layout=with_layout,
             base_layout=options.base_layout)
     except Failed as failure:
         say(f"\nBUILD FAILED: {failure}")
@@ -494,8 +502,7 @@ def main(argv=None):
     link_maps = manifest.link_maps(work / "out", job.programs or [])
     data = manifest.manifest(
         project=job.name, repo=job.repo, ref=job.ref, commit=commit, oss_verify=check_build.oss_verify_state(job),
-        builder={"toolchain": toolchain, "image": check_build.image_id(builder),
-                 "project_image": check_build.image_id(tag)},
+        builder={"toolchain": toolchain, "image": builder_image, "project_image": check_build.image_id(tag)},
         sources=check_build.sources(tag, labels=check_build.work_label(work)), builds=job.builds, targets=targets,
         entries=entries, layouts=layouts, programs=programs, link_maps=link_maps,
     )
@@ -543,34 +550,27 @@ def main(argv=None):
 
     if options.twice:
         try:
-            step("--twice: everything again, from scratch")
-            # A fresh token: the first build's may have been minted an hour ago, and a token that expires mid-build
-            # fails as an authorisation error, which is the one failure this path must not invent.
-            # With --layout-out, the records and the base layout of the first build: with --base-layout the second
-            # build is an append build too, and the comparison tests that the append mode makes the same bytes. The
-            # layout tree written to --layout-out stays the first build's.
-            builder_again, tag_again, targets_again, again = build_all(
-                job, commit, work / "twice", toolchain, work, "-twice", no_cache=True,
-                token=check_build.mint_token(job.repo) if token else None, layout=with_layout,
-                base_layout=options.base_layout)
-            builder_ids = {"toolchain": toolchain, "image": check_build.image_id(builder_again),
-                           "project_image": check_build.image_id(tag_again)}
+            step("--twice: compile again in fresh containers from the same project image")
+            targets_again, again = compile_all(
+                job, tag, work / "twice", toolchain, work, layout=with_layout, base_layout=options.base_layout)
         except Failed as failure:
-            say(f"\nTHE SECOND BUILD FAILED: {failure}")
+            say(f"\nTHE SECOND COMPILATION FAILED: {failure}")
             return 1
         # The rebuild block is written only now, after the comparison, and also when the builds differ.
-        data["rebuild"], differences, matched = manifest.rebuild(
+        data["rebuild"], differences, _ = manifest.rebuild(
             entries, again, targets_again, host=socket.gethostname(),
             at=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            builder=builder_ids, builds=job.builds, programs=programs,
+            builder=data["builder"], builds=job.builds, programs=programs,
             link_maps=(link_maps, manifest.link_maps(work / "twice" / "out", job.programs or [])))
         manifest.write_manifest(work / "manifest.yaml", data)
         say(f"manifest: {work / 'manifest.yaml'}, with the rebuild block (result: {data['rebuild']['result']})")
         if differences:
-            say("\nNOT REPRODUCIBLE: the second build differs:\n  " + "\n  ".join(differences))
+            say("\nDIFFERENT: the second fresh compilation from the same project image differs:\n  "
+                + "\n  ".join(differences))
             code = DIFFERENT
         else:
-            say(f"\nreproducible: all {matched} binaries are byte for byte the same in the second build")
+            say("\nTwo fresh compilations from one prepared project image produced identical published binaries, "
+                "programs and link maps.")
         if job.programs is not None:
             # The log holds the SHA-256 of each program of the second build; the first build's are listed above.
             for target in targets_again:

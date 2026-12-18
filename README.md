@@ -41,7 +41,7 @@ You need a Linux x86-64 machine with Docker and its buildx plugin, git, and [uv]
 2. Make `projects/<name>/` from [templates/](templates/): `project.yaml` ([docs/project-yaml.md](docs/project-yaml.md)), a `Dockerfile` and a `build.sh` ([docs/build-contract.md](docs/build-contract.md)).
 3. Optional: write a `patch_style.md`. Tell us which findings, reports and patches you want, and how they must look.
 4. Run `uv run oss-verify validate projects/<name>`. Correct each problem that it shows.
-5. Run `uv run oss-verify check --no-shell --twice <name>`. Make sure that it builds each fuzz target, and that the second build has the same bytes. Without `--no-shell`, `oss-verify check` opens a shell in the build image when it finishes.
+5. Run `uv run oss-verify check --no-shell --twice <name>`. Make sure that it builds each fuzz target twice in fresh containers from one prepared project image, with identical published binaries. This compares compilation, not image preparation or its downloads. Without `--no-shell`, `oss-verify check` opens a shell in the build image when it finishes.
 6. Open a pull request. Complete its checklist.
 
 ## When the checks pass

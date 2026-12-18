@@ -18,7 +18,6 @@ So the job suite of tests.yaml leaves it out (its DOCKER_TESTS), and its job doc
 tests/test_core_dump_filter.py, which suite runs, checks the coredump_filter of each run without them.
 """
 import os
-import pathlib
 import shutil
 import subprocess
 
@@ -27,10 +26,10 @@ import pytest
 from oss_verify import check_binaries
 from oss_verify import check_build
 from oss_verify import check_checks
+from oss_verify import prepared
 from oss_verify import validate
-from test_builder import RUN, docker_ready
+from test_builder import RUN, docker_ready, inventory_job
 
-FIXTURE = pathlib.Path(__file__).resolve().parent / "fixtures" / "example"
 TAG = f"oss-verify-test/example-seed-runs:{RUN}"
 QEMU = shutil.which("qemu-riscv64-static")
 BUILD = "asan-ubsan"
@@ -68,11 +67,11 @@ class TestSeedRuns:
         cls = request.cls
         cls.work = tmp_path_factory.mktemp("ov-test-seed-runs")
         # A finalizer runs when this fixture fails too, so a compile failure removes this process's image as well.
-        request.addfinalizer(lambda: subprocess.run(["docker", "image", "rm", TAG], capture_output=True))
+        request.addfinalizer(lambda: subprocess.run(["docker", "image", "rm", TAG, f"{TAG}-builder"],
+                                                    capture_output=True))
         cls.labels = check_build.work_label(cls.work)
-        job = check_build.Job(name="example", directory=FIXTURE, repo="https://example.invalid/example", ref="",
-                              dockerfile="", builds=[BUILD], fuzz_targets=None)
-        check_build.build_project(job, "0" * 40, check_build.build_builder(), TAG, cls.work)
+        job, commit = inventory_job("example", check_build.newest_toolchain(), builds=[BUILD])
+        prepared.prepare(job, commit, cls.work, check_build.newest_toolchain(), TAG)
         cls.raw = cls.work / "raw" / BUILD
         # As oss-verify check --checks compiles: with records, so that compile also makes the quiet twin. The records
         # change no byte of the binary (tests/test_binary_checks_docker.py, test_records_change_no_byte).

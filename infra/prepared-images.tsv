@@ -1,0 +1,18 @@
+# The public preparations that .github/workflows/prepared-images.yaml prepares on main for CI's consumers
+# (src/oss_verify/prepared.py): the projects of the Docker tests that build the same image in every run. Each row's
+# repository, commit and toolchain are those of the test's own Job, so the consumer's identity is this row's; a row
+# that differs from its test is a preparation that no run reuses. A test whose inputs change in the run (an edited copy
+# of a fixture) prepares its image itself. infra/private-libraries.tsv's libraries are never listed: a public image
+# holds its source.
+#
+# toolchain: a row of infra/toolchains.tsv, or a language, for the newest row that builds it.
+#
+# name	directory	repository	commit	toolchain
+example	tests/fixtures/example	https://example.invalid/example	0000000000000000000000000000000000000000	c
+target-settings	tests/fixtures/target-settings	https://example.invalid/target-settings	0000000000000000000000000000000000000000	c
+python-example	tests/fixtures/python-example	https://example.invalid/python-example	0000000000000000000000000000000000000000	python
+rust-example	tests/fixtures/rust-example	https://example.invalid/rust-example	0000000000000000000000000000000000000000	rust
+go-example	tests/fixtures/go-example	https://example.invalid/go-example	0000000000000000000000000000000000000000	go
+cjson	tests/fixtures/cjson	https://github.com/DaveGamble/cJSON	acc76239bee01d8e9c858ae2cab296704e52d916	oss-fuzz-theorems-2026.10
+example	tests/fixtures/example	https://example.invalid/example	0000000000000000000000000000000000000000	oss-fuzz-theorems-2026.10
+rust-example	tests/fixtures/rust-example	https://example.invalid/rust-example	0000000000000000000000000000000000000000	oss-fuzz-theorems-2026.10-rust

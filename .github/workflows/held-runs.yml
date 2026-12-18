@@ -49,7 +49,8 @@ name: Held runs
 # whatever event starts this file. A head that an hour rule leaves waits for the first event after that hour.
 #
 # A held run counts as screened when a workflow_dispatch run of review.yml for its pull request (title Pull request
-# <n>, the only kind of run that approves) was created after it, and that run counts. A workflow_run run of Review
+# <n>, followed by ` · <request_id>` when `legion gh` started it; the only kind of run that approves) was created
+# after it, and that run counts. A workflow_run run of Review
 # (title Review of run <id>) screens too, but it approves nothing, so it does not count. A run counts only when it
 # ended in success and its job screen ended in success. Then its screen gave a verdict from the model, passed or
 # held, and when that verdict passed, its approval step approved the held runs. A run that failed does not count.
@@ -359,11 +360,11 @@ jobs:
             # The runs by hand of review.yml for this pull request, created at or after the bound of the head (the
             # earlier of since and three hours before now): the runs that a read from that bound gives. A run of
             # another title is not one of them: a workflow_run run (Review of run <id>) approves nothing and replays
-            # nothing.
+            # nothing. A run that `legion gh` started ends its title with " · <request_id>", 16 lowercase hex digits.
             by_hand review.yml || { fail "$at" "GitHub gave no runs by hand of review.yml."; return; }
             bound=$(( since < now - 10800 ? since : now - 10800 ))
             while IFS=$'\x1f' read -r id created title status conclusion started attempt; do
-              [[ ${id:-} =~ ^[0-9]+$ && $title == "Pull request $number" && $created =~ ^[0-9]+$
+              [[ ${id:-} =~ ^[0-9]+$ && $title =~ ^"Pull request $number"(" · "[0-9a-f]{16})?$ && $created =~ ^[0-9]+$
                  && $started =~ ^[0-9]+$ ]] || continue
               (( created >= bound )) || continue
               ids+=("$id") statuses+=("$status") conclusions+=("$conclusion") times+=("$created") starts+=("$started")

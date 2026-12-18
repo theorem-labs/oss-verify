@@ -39,10 +39,9 @@ COMMIT = "0" * 40
 
 
 def remove_images(work):
-    """Remove the project images of the oss-verify check run with the work directory `work`, which it lists in
-    work/images (check_build.record_image). The builder image stays, as the other Docker tests leave it: its tag hashes
-    infra/base-builder and the toolchain, and the next run reuses it. Every container of the run is a docker run
-    --rm, so none is left."""
+    """Remove the tags that the oss-verify check run with the work directory `work` lists in work/images
+    (check_build.record_image): its project images and its own builder tag. The builder image stays, as the other Docker
+    tests leave it, for the next run to reuse. Every container of the run is a docker run --rm, so none is left."""
     tags = check_build.recorded_images(work / check_build.IMAGES)
     if tags:
         subprocess.run(["docker", "image", "rm", *tags], capture_output=True)
