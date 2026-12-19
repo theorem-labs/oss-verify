@@ -1,10 +1,11 @@
-# omx-dsp: the DSP library of FreeMixer, linked statically by the engine and the omx plugins. The fuzz targets drive what
+# omx-dsp: the DSP library of OpenMixer, linked statically by the engine and the omx plugins. The fuzz targets drive what
 # reaches it from outside: a host's port words and a block's samples through every instance face, the scalar laws, the
 # EQ, the sample-rate converter and the delay lines, and a stream of MIDI messages through the note map.
-# Pinned to the merge of FreeMixer/omx-dsp#263 on main, the fuzz/ written to the OSS Verify contract.
-repo: https://github.com/FreeMixer/omx-dsp#a0ee1dfeefff63c25bf37e95d31683ec12c0f690
+# Pinned to a697713c7566, the commit of Open-Mixer/omx-dsp's release tag v0.34.12, the version our production repository
+# serves.
+repo: https://github.com/Open-Mixer/omx-dsp#a697713c756677f69a7767b992fe47e712356f95
 primary_contact: linuxnow@gmail.com
-homepage: https://github.com/FreeMixer/omx-dsp
+homepage: https://github.com/Open-Mixer/omx-dsp
 language: c
 sanitizers: [address, undefined]
 fuzz_targets:
