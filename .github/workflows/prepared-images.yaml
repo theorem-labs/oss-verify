@@ -16,6 +16,7 @@ name: "Prepared images"
 on:
   push:
     branches: [main]
+  pull_request:
 
 permissions: {}
 cache-mode: none
