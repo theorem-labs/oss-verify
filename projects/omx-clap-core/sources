@@ -1,0 +1,6 @@
+# omx-clap-core's preset reader (src/preset_file.c) includes omx-contract's JSON writer, include/omxcontract/omx_json_write.h,
+# and its header src/preset_file.h includes plugin-hostd-protocol's include/plugin-hostd/protocol.h: each at the
+# commit of the release tag our production repository serves, omx-contract v0.25.0 and plugin-hostd-protocol
+# v0.22.2, their headers only used.
+git	omx-contract	https://github.com/Open-Mixer/omx-contract	44c9c93fa7a350e48c9092164df7b0d2825749e0
+git	plugin-hostd-protocol	https://github.com/Open-Mixer/plugin-hostd-protocol	64c3837814e264ff012edc17b7869e2f91598b62
