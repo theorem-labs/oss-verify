@@ -315,13 +315,14 @@ name: "Review"
 # A pull request from a fork gets the same identity tokens in the review and comment jobs: workflow_run runs this file
 # from main, never the fork's copy, so the fork's code never holds them.
 #
-# The review reaches Claude through Theorem's model gateway (INFRA-481), a proxy of Anthropic's API on Theorem's
-# tailnet alone, at the URL in the repository variable MODEL_GATEWAY_URL (ANTHROPIC_BASE_URL below). The step
-# "Check the model gateway's URL" stops the job before the sign-in unless that value is exactly https://<host>: with
-# no base URL, Claude Code would send the gateway's token to Anthropic's own API. The review job signs in with no
-# stored key: Google's workload identity provider (Theorem's infrastructure code) trades the job's GitHub identity
-# token for a Google identity token of the service account oss-verify-ci, audience model-gateway-gce, which the gateway
-# serves as its team oss-verify-ci with model calls only, and which the Review step gives Claude Code as its API key.
+# The review reaches Claude through Theorem's model gateway (INFRA-481), a proxy of Anthropic's API that this job
+# reaches over Theorem's tailnet alone, at the URL in the repository variable MODEL_GATEWAY_URL (ANTHROPIC_BASE_URL
+# below). The step "Check the model gateway's URL" stops the job before the sign-in unless that value is exactly
+# https://<host>: with no base URL, Claude Code would send the gateway's token to Anthropic's own API. The review job
+# signs in with no stored key: Google's workload identity provider (Theorem's infrastructure code) trades the job's
+# GitHub identity token for a Google identity token of the service account oss-verify-ci, audience model-gateway-gce,
+# which the gateway serves as its team oss-verify-ci with model calls only, and which the Review step gives Claude
+# Code as its API key.
 # Google's identity token lives one hour, longer than the Review step's 45 minutes, and the sign-in runs just before it;
 # "Review again" signs in again before it runs.
 # The provider admits this file, on refs/heads/main, from its own events. The review, screen, hold, comment and
@@ -340,17 +341,18 @@ name: "Review"
 # keeps a public endpoint with a bearer token until INFRA-832 deletes it; this job uses neither. The review job joins
 # the tailnet as an ephemeral node with the tag tag:ossv-review, and holds no token for the collector: Tailscale
 # makes the node from this job's GitHub identity token, and WireGuard authenticates and encrypts each connection.
-# The tag, the grant that gives the tag the collector's Tailscale Service svc:spend on tcp:80 and nothing else beyond
-# the two read-only pages every node of the tailnet may read (Dispatch and the results dashboard, on tcp:443), and the
-# policy test that fails if the tag reaches anything else, are declared by INFRA-832 S1a in agent-infra, merged on
-# 2026-10-30 as 99d1b5d. Its bootstrap apply ran on 2026-10-31 at agent-infra c96f3d672, and the address below is an
-# output of that apply. The federated identity that trades this file's token for the node is ossv-review-yml-github
-# (dispatch://INFRA-3746), and its client id below comes from the apply of root/ for that issue on 2026-11-17. The
-# export is tagged theorem.project=oss-verify, theorem.subproject=<name> (or _change, or _issue: a project name never
-# starts with `_`), theorem.lane=enroll-review-ci and theorem.credential=oss-verify-ci. The export is a measurement and
-# never decides whether a review runs: if the job cannot join the tailnet, or the collector does not answer at its
-# address, the run's page carries a warning saying that this review's usage is not exported, and the review runs
-# without it.
+# The tag and its grants are declared in agent-infra's root/tailnetpolicy.go. Of those grants, this job uses three:
+# the collector's Tailscale Service svc:spend on tcp:80 (INFRA-832 S1a, merged on 2026-10-30 as 99d1b5d; its bootstrap
+# apply ran on 2026-10-31 at agent-infra c96f3d672, and the address below is an output of that apply), the internal
+# load balancer where the model gateway answers, on tcp:443 (the step that joins the tailnet says how), and the
+# tailnet's DNS resolver on port 53, which every device of the tailnet may reach. The federated identity that trades
+# this file's token for the node is ossv-review-yml-github (dispatch://INFRA-3746), and its client id below comes from
+# the apply of root/ for that issue on 2026-11-17. The export is tagged theorem.project=oss-verify,
+# theorem.subproject=<name> (or _change, or _issue: a project name never starts with `_`),
+# theorem.lane=enroll-review-ci and theorem.credential=oss-verify-ci. The export is a measurement and never decides
+# whether a review runs: when the collector does not answer at its address, the run's page carries a warning saying
+# that this review's usage is not exported, and the review runs without it. A join that fails is another matter: the
+# review cannot reach the gateway without the node, so that step has no continue-on-error and fails the job.
 #
 # The review's session goes from one push to the next in the Actions cache, under the key
 # enroll-review/<pull request>/<project>/<run id>-<attempt>: ~/.claude/projects, where Claude Code keeps its sessions,
@@ -1477,9 +1479,9 @@ jobs:
       GCP_SERVICE_ACCOUNT: ossv-ci@theorem-agent-root.iam.gserviceaccount.com
       # The account the model gateway serves as its team oss-verify-ci (Theorem's infrastructure code).
       GATEWAY_SERVICE_ACCOUNT: oss-verify-ci@theorem-agent-root.iam.gserviceaccount.com
-      # Theorem's model gateway on the tailnet (the top of this file), from the repository variable. Claude Code reads
-      # it here, from the job's environment, and the action passes it on (its action.yml, ANTHROPIC_BASE_URL:
-      # env.ANTHROPIC_BASE_URL).
+      # Theorem's model gateway, reached over the tailnet (the top of this file), from the repository variable. Claude
+      # Code reads it here, from the job's environment, and the action passes it on (its action.yml,
+      # ANTHROPIC_BASE_URL: env.ANTHROPIC_BASE_URL).
       ANTHROPIC_BASE_URL: ${{ vars.MODEL_GATEWAY_URL }}
       # The gateway serves Claude Code's small helper model by its bare id alone, and refuses the dated id the tool
       # asks for by default. The action's step inherits this from the job's environment, as Claude Code does.
@@ -1576,27 +1578,32 @@ jobs:
           echo "$message" >> "$GITHUB_STEP_SUMMARY"
           exit 1
       # The node is ephemeral and preauthorized, and it carries tag:ossv-review. Without it the review cannot reach the
-      # model gateway, so a join that fails fails the review. INFRA-832 S1a in agent-infra,
-      # merged as 99d1b5d, declares that tag, the grant that gives it the cost collector's Tailscale Service
-      # svc:spend on tcp:80 and the model gateway's tcp:443 and tcp:4000 (INFRA-481), beyond those
-      # nothing else but the two read-only pages every node of the tailnet may read. The federated identity
-      # ossv-review-yml-github (dispatch://INFRA-3746) has claims that admit only this workflow of this repository, on
-      # refs/heads/main, in the environment enroll-review, on a GitHub-hosted runner. The apply of root/ for
-      # dispatch://INFRA-3746 on 2026-11-17 made the client id above. The job joins with its GitHub identity token, so
-      # no key is stored. One review
-      # job runs in a run attempt, so the run id and the attempt name the node. A Linux device reaches a Tailscale
-      # Service's address only with Tailscale 1.94 or later, or with --accept-routes
-      # (https://tailscale.com/kb/1552, "Access Tailscale Services from other devices"): this action meets both at
-      # the pinned commit. Its action.yml gives the version input the default 1.104.2, and its src/main.ts puts
-      # --accept-routes in every `tailscale up`. The test of this step pins the exact set of its settings, so no
-      # version input can be given at all. use-cache is off: the action would
-      # otherwise keep the tailscale binary in this repository's Actions cache and run it as root from there, and
-      # the review job's cache holds its review session alone (above). log-mode is quiet: at the pinned commit
-      # src/logging.ts silences the action's commands only when the run is not in debug, so a re-run with debug logging
-      # would print to this public log the `tailscale up` command with this job's GitHub identity token, which the
-      # action does not mask (src/main.ts), and the output of `tailscale status --json`, the tailnet's nodes. quiet
-      # keeps them silent whatever the debug setting, and a command that fails still writes its error output. The
-      # job's 105 minutes hold every step's cap: join 3, the Review step's two attempts of 45 each, and logout 2.
+      # model gateway, so a join that fails fails the review. The grants this job uses are at the top of this file.
+      # The model gateway answers at an internal load balancer in Google Cloud (dispatch://INFRA-3173): Theorem's
+      # subnet routers carry the load balancer's address onto the tailnet as a subnet route, the tailnet's DNS
+      # resolves the gateway's name to that address, and agent-infra's root/tailnetpolicy.go grants tag:ossv-review
+      # the address on tcp:443 alone. Dispatch's page and other Theorem services answer at the same load balancer, and
+      # a service there that admits some callers alone checks the caller itself (the gateway checks the Google
+      # identity token of the step "Sign in to the model gateway"). The federated identity ossv-review-yml-github
+      # (dispatch://INFRA-3746) has claims that admit only this workflow of this repository, on refs/heads/main, in
+      # the environment enroll-review, on a GitHub-hosted runner. The apply of root/ for dispatch://INFRA-3746 on
+      # 2026-11-17 made the client id above. The job joins with its GitHub identity token, so no key is stored. One
+      # review job runs in a run attempt, so the run id and the attempt name the node. The node takes the gateway's
+      # subnet route only with --accept-routes, and the tailnet's DNS unless it joins with --accept-dns=false; from
+      # Tailscale 1.94 on, a Linux device reaches a Tailscale Service's address, such as the collector's, without
+      # --accept-routes (https://tailscale.com/kb/1552, "Access Tailscale Services from other devices"). At the pinned
+      # commit, the action's action.yml gives the version input the default 1.104.2, and its src/main.ts puts
+      # --accept-routes in every `tailscale up` and gives no --accept-dns, so Tailscale's DNS stays on. The test of
+      # this step pins the exact set of its settings, so no version input and no args can be given at all. use-cache
+      # is off: the action would otherwise keep the tailscale binary in this repository's Actions cache and run it as
+      # root from there, and the review job's cache holds its review session alone (above). log-mode is quiet: at the
+      # pinned commit src/logging.ts silences the action's commands with any other log-mode only when the run is not
+      # in debug, so a re-run with debug logging would print to this public log the `tailscale up` command and the
+      # output of `tailscale status --json`, the tailnet's nodes. The command's GitHub identity token would show as
+      # *** there: the Actions toolkit masks the token as it fetches it (@actions/core's OidcClient.getIDToken calls
+      # setSecret). quiet keeps them silent whatever the debug setting, and a command that fails still writes its
+      # error output. The job's 105 minutes hold every step's cap: join 3, the Review step's two attempts of 45 each,
+      # and logout 2.
       - name: Join Theorem's tailnet, to reach the model gateway and export this review's usage
         id: tailnet
         timeout-minutes: 3
@@ -1699,7 +1706,7 @@ jobs:
       # the command (src/main.ts), so a join that failed can still make the node. When the join never installed
       # tailscale, the step has nothing to log out and passes. When the runner itself is lost, Tailscale deletes the
       # node 30 to 60 minutes after its last activity. The step comes after both attempts of the review, and takes
-      # continue-on-error, as the join does: this is the measurement's own cleanup, and a failed logout must not skip
+      # continue-on-error, as the export does: this is the node's own cleanup, and a failed logout must not skip
       # the steps below it, which keep the draft, the verdicts and a held finding. The action's post step logs out
       # again at the end of the job.
       - name: Leave the tailnet
