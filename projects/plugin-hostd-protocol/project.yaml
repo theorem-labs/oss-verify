@@ -1,0 +1,17 @@
+# plugin-hostd-protocol: the command protocol library that plugin-hostd and OpenMixer's mod-host speak to their
+# controller, from mod-host's protocol layer: the command parser, the dispatcher that maps each verb onto a host backend,
+# and the scenario reader. The fuzz targets read each reply from a buffer (fuzz/socket_fuzz.c in place of src/socket.c)
+# and compare values, each check in a check_<property> function with its mutant and input records.
+# Pinned to 415927cca962, the commit of Open-Mixer/plugin-hostd-protocol's release tag v0.22.5, the version our
+# production repository serves.
+repo: https://github.com/Open-Mixer/plugin-hostd-protocol#415927cca9624c10cec5fdc37abba4972c76df52
+primary_contact: linuxnow@gmail.com
+homepage: https://github.com/Open-Mixer/plugin-hostd-protocol
+language: c
+sanitizers: [address, undefined]
+mutants: fuzz/sabotage
+fuzz_targets:
+  - fuzz_protocol
+  - fuzz_dispatch
+  - fuzz_scenario
+  - fuzz_session
