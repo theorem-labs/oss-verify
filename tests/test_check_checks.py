@@ -3240,9 +3240,9 @@ class ReviewJob(unittest.TestCase):
         # The outputs are the review's alone: no step writes a count of the attempts.
         self.assertEqual(set(output), {"comment", "verdicts", "reasons", "change"})
 
-    # The cost collector's URL: bootstrap/'s stack output spendCollectorTailnetUrl in agent-infra, read with `pulumi
-    # stack output --stack prod` after the apply of 2026-10-31 that made the Service svc:spend (INFRA-832 S1a): http://
-    # and the Service's IPv4 address.
+    # The cost collector's URL: agent-infra's root/ stack output spendCollectorTailnetUrl (`pulumi stack output
+    # spendCollectorTailnetUrl --stack prod` in root/), http:// and the IPv4 address Tailscale gave the Service
+    # svc:spend when it created the Service.
     COLLECTOR_URL = "http://100.116.58.240"
 
     JOIN = "Join Theorem's tailnet, to reach the model gateway and export this review's usage"
