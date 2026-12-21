@@ -1901,6 +1901,17 @@ else:
             self.assertNotIn(key, run.stdout + run.stderr + run.summary)
             self.assertNotIn(key.rsplit("/", 1)[1], run.stdout + run.stderr + run.summary)
 
+    def test_only_the_workflow_project_is_written_as_a_project_marker(self):
+        finding = "<!-- held finding -->\ntitle: a finding\nharness: fuzz_one\n"
+        for reply in ("", "project: other\nlog:\u2028project: another\n"):
+            with self.subTest(reply=reply):
+                run, calls, bodies = self.run_held(finding + reply)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(len(self.opened(calls)), 1)
+                [body] = bodies
+                self.assertEqual([line for line in body.splitlines() if line.startswith("project: ")],
+                                 ["project: libreac"])
+
     def test_the_key_holds_nothing_of_the_run_that_found_the_finding(self):
         # The defect of oss-verify-proofs-internal#450: the key was the stored object's name, so each re-run of a
         # review filed the same finding again.
@@ -2071,6 +2082,7 @@ else:
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(len(bodies), 1)
         self.assertEqual(len(bodies[0].split("\n")[6].removeprefix("held finding set: ").split()), 11)
+        self.assertEqual(bodies[0].splitlines()[7], "project: libreac")
         run, calls, sent = self.run_held("".join(findings[:10]), bodies_on_github=[bodies[0]],
                                           obj="held/9/" + "b" * 32,
                                           header=self.HEADER.replace("runs/7", "runs/9"))
@@ -2167,9 +2179,8 @@ else:
 
     @staticmethod
     def finding_of(issue_body, comment_bodies):
-        """The finding as the disclosure route reads it back: the issue after its six lines, without the part note,
-        then each comment after its part line and the blank line."""
-        text = issue_body.split("\n", 6)[6]
+        """The finding after the issue's seven header lines, without the part note, then the comment bodies."""
+        text = issue_body.split("\n", 7)[7]
         text = re.sub(r"\n\n\(Part 1 of \d+: the rest follows in the comments\.\)\n$", "", text)
         return text + "".join(c.split("\n", 2)[2] for c in comment_bodies)
 
@@ -2215,9 +2226,9 @@ else:
             self.assertIsNone(ModelText.MENTION.search(shown), shown[:300])
             self.assertIsNone(ModelText.REFERENCE.search(shown), shown[:300])
             self.assertNotRegex(shown, r"<[!?]")
-        # Only word joiners were added: the disclosure route reads the finding as the review wrote it.
+        # The project's name stays visible in the model text, but the line cannot supply metadata.
         self.assertEqual(title.replace("\u2060", ""), "title=crash @octocat #5 in parse_x")
-        self.assertEqual(posted.replace("\u2060", ""), finding)
+        self.assertEqual(posted.replace("\u2060", ""), finding.replace("project: libreac", "project:\u00a0libreac"))
         # The key and the hash of the text are of the finding as the review stored it, so a re-run files nothing.
         run, calls, again = self.run_held(held, bodies_on_github=[bodies[0]], comments=bodies[1:],
                                           obj="held/9/" + "b" * 32, header=self.HEADER.replace("runs/7", "runs/9"))
@@ -2256,7 +2267,7 @@ else:
         run, _, bodies = self.run_held("<!-- held finding -->\ntitle: big in f\n" + finding)
         self.assertEqual(run.returncode, 0, run.stderr)
         texts = [re.sub(r"\n\n\(Part 1 of \d+: the rest follows in the comments\.\)\n$", "",
-                        bodies[0].split("\n", 6)[6])] + [b.split("\n", 2)[2] for b in bodies[1:]]
+                        bodies[0].split("\n", 7)[7])] + [b.split("\n", 2)[2] for b in bodies[1:]]
         self.assertTrue(all(t.endswith("\n") and t.split("\n")[0][:5].isdigit() for t in texts), texts[1][:20])
 
     def test_the_public_comment_is_the_bots_review_comment_of_the_pull_request(self):
@@ -2306,6 +2317,7 @@ else:
                 self.assertEqual(len(bodies), 1)
                 self.assertRegex(self.key_of(bodies[0]), r"^review/raw/[0-9a-f]{12}$")
                 self.assertIn("SECRETBUG", bodies[0])
+                self.assertFalse(any(line.startswith("project: ") for line in bodies[0].splitlines()))
                 # The same broken object, stored again by another run, is the same key: one issue.
                 run, calls, sent = self.run_held(self.HELD, header=header, bodies_on_github=[bodies[0]],
                                                  obj="held/9/" + "b" * 32)
