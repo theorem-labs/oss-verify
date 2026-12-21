@@ -10,7 +10,7 @@ Its input hash is the SHA-256 of that JSON, and its tag in the package PACKAGE i
 The builder workflow (.github/workflows/prepared-images.yaml) prepares the inventory on main with no credential, and
 hands each image that the verify step did not accept, labelled with its input hash, to the publisher
 (.github/workflows/prepared-images-publish.yaml), which pushes it under its tag and attests its digest. Nothing here
-checks where an image comes from: the owned step .github/scripts/prepared-images-verify reads the list that `tags`
+checks where an image comes from: .github/scripts/prepared-images-verify reads the list that `tags`
 writes, checks the publisher's attestation and the label of each tag's digest, and writes the accepted file. A run
 pulls an image only by the digest of an accepted entry whose tag and input hash are those it computed itself, and
 builds here each other image that it needs, which is no builder when the project image is accepted: a prepared image

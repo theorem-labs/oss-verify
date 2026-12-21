@@ -65,8 +65,7 @@ jobs:
       - name: Install gh
         run: .github/scripts/install-gh
 
-      # python3 -I: the verify step reads no PYTHONPATH, so no module of src/, which has no code owner, shadows one that
-      # it imports.
+      # python3 -I: the verify step reads no PYTHONPATH, so no module of src/ shadows one that it imports.
       - name: Accept the prepared images that main's publisher attested
         run: |
           python3 -P -m oss_verify.prepared tags --out "$RUNNER_TEMP/prepared-tags.json"
