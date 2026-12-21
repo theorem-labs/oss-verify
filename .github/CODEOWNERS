@@ -1,33 +1,10 @@
-# The last pattern that matches a file decides its owners. The ruleset of main requires a code owner's approval of
-# each change to an owned file.
-# Files with no owner on purpose: the files that no pattern matches (most files of src/, tests/, docs/ and
-# projects/), and the files of the two lines with no owner, which only owned workflows read, in jobs that hold only
-# read permissions.
+# The ruleset of main requires a code owner's approval and sets no other number of approvals. A pull request that
+# changes a file that a line below matches needs the approval of a member of either team. A pull request that changes
+# none of them needs no code owner's approval. The required checks are separate: review needs a person's approval of
+# the exact head when its review reserves a choice for a person, and terms-accepted needs a record of the terms for a
+# branch that adopts a seeded project (docs/project-yaml.md).
 **/AGENTS.md @theorem-labs/engineering @theorem-labs/research
 **/CLAUDE.md @theorem-labs/engineering @theorem-labs/research
 **/SKILL.md @theorem-labs/engineering @theorem-labs/research
 skills/ @theorem-labs/engineering @theorem-labs/research
-/.github/ @theorem-labs/engineering @theorem-labs/research
-/.github/actionlint.yaml
-/.github/scripts/frame-pointers/
-/infra/ @theorem-labs/engineering @theorem-labs/research
-/seeds/ @theorem-labs/engineering @theorem-labs/research
-/docs/seeded-projects.tsv @theorem-labs/engineering @theorem-labs/research
-.claude/ @theorem-labs/engineering @theorem-labs/research
-CLAUDE*.md @theorem-labs/engineering @theorem-labs/research
-AGENTS*.md @theorem-labs/engineering @theorem-labs/research
-/.mcp.json @theorem-labs/engineering @theorem-labs/research
-/*.py @theorem-labs/engineering @theorem-labs/research
-/pytest.ini @theorem-labs/engineering @theorem-labs/research
-/.pytest.ini @theorem-labs/engineering @theorem-labs/research
-/pyproject.toml @theorem-labs/engineering @theorem-labs/research
-/uv.lock @theorem-labs/engineering @theorem-labs/research
-/.python-version @theorem-labs/engineering @theorem-labs/research
-/setup.cfg @theorem-labs/engineering @theorem-labs/research
-/tox.ini @theorem-labs/engineering @theorem-labs/research
-/review.md @theorem-labs/engineering @theorem-labs/research
-/app/sentences.yaml @theorem-labs/engineering @theorem-labs/research
-/review-change.md @theorem-labs/engineering @theorem-labs/research
-/review-issue.md @theorem-labs/engineering @theorem-labs/research
-/.claude/skills/write-to-maintainer/ @theorem-labs/engineering @theorem-labs/research
 /.github/CODEOWNERS @theorem-labs/engineering @theorem-labs/research

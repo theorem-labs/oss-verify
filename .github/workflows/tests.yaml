@@ -7,30 +7,29 @@ name: "Tests"
 # GitHub holds the run until it is approved: review.yml approves it after its automated screen passes the pull request
 # (.github/workflows/held-runs.yml starts that screen).
 # A pull request from a fork that changes a file under projects/ is an enrollment: for it the jobs suite and docker
-# read, as data, only the paths that GitHub's merge changes (suite also reads its workflow files and .github/CODEOWNERS
-# with the base branch's workflow-credentials, below), run no code of the fork, and pass with "not run" in their
-# summary. enrollment (validate.yaml) refuses such a fork if it changes anything but one projects/<name>/, or if that
-# project is seeded, and project-builds (build.yaml) builds that project. A pull request from a fork that changes no
-# file under projects/ (a change to src/, say) is tested as a branch of this repository is, and review.yml gives it a
-# change review.
+# read, as data, only the paths that GitHub's merge changes (suite also reads its workflow files with the base branch's
+# workflow-credentials, below; a base whose script predates INFRA-4439 also reads the merge's .github/CODEOWNERS and
+# fails each workflow file that CODEOWNERS does not give to both teams), run no code of the fork, and pass with "not
+# run" in their summary when that check passes. enrollment (validate.yaml) refuses such a fork if it changes anything
+# but one projects/<name>/, or if that project is seeded, and project-builds (build.yaml) builds that project. A pull
+# request from a fork that changes no file under projects/ (a change to src/, say) is tested as a branch of this
+# repository is, and review.yml gives it a change review.
 #
 # Each run tests the whole tree of its commit (for a pull request, GitHub's merge of it into the base branch), whatever
 # paths the change touches: no step chooses tests by the changed paths. The jobs:
 #   suite   On a pull request: it checks that the pull request targets the default branch, and that the checkout is
 #           GitHub's merge into it (below). On a pull request from a fork: whether the merge changes a file under
 #           projects/ (git diff against the merge's first parent, renames as both names). If it does, the step says "Not
-#           run" in the summary, and each step after it but the next one is skipped, so the job passes having run no
-#           code of the fork. These first steps run only git, gh and jq, and read the event and the merge's paths as
-#           data. The next step runs on every event, the fork's enrollment too: .github/scripts/workflow-credentials,
-#           which reads .github/CODEOWNERS and the workflow files as data, and runs no code of them. It fails when:
+#           run" in the summary, and each step after it but the next one is skipped, so the job runs no code of the
+#           fork and passes only if the next step passes. These first steps run only git, gh and jq, and read the event
+#           and the merge's paths as data. The next step runs on every event, the fork's enrollment too:
+#           .github/scripts/workflow-credentials, which reads the workflow files as data, and runs no code of them. This
+#           script fails in the cases below; a base whose older script runs for a fork also fails when the merge's
+#           .github/CODEOWNERS does not give each workflow file to both teams. It fails when:
 #             - it finds no workflow file to read;
-#             - .github/CODEOWNERS or a workflow file cannot be read, a workflow file is no YAML mapping, or is YAML
-#               that GitHub and the script could read differently (an explicit tag, the merge key <<, a key that is no
-#               plain scalar, a key repeated in any case);
-#             - .github/CODEOWNERS does not give a workflow file to both @theorem-labs/engineering and
-#               @theorem-labs/research (a required check is matched by its name, so a job of any workflow could
-#               report one), naming what its jobs hold (a secret, an environment, id-token, a write permission or
-#               write access to main's Actions cache);
+#             - a workflow file cannot be read, is no YAML mapping, or is YAML that GitHub and the script could read
+#               differently (an explicit tag, the merge key <<, a key that is no plain scalar, a key repeated in any
+#               case);
 #             - a workflow starts on pull_request_target, or one that starts on pull_request breaks its rule (r): it
 #               reads a secret, a job has an environment, passes secrets, or calls a workflow of no file here, the
 #               workflow's permissions are missing, the workflow's or a job's permissions are write-all or another
@@ -61,11 +60,11 @@ name: "Tests"
 #               ended success by posting the check run review again with the approvals read then, so a pull request
 #               that loses it would keep a check run that a person's approval passed after that approval was taken
 #               back (dispatch://INFRA-5359/ask/605104e3-b85c-4c22-9a54-b254ba0e3c10).
-#           The script, steering.py, which it imports, .github/CODEOWNERS and this file have owners, so only a person
-#           can change the rule. A fork's run takes the script and steering.py from the merge's first parent, a commit
-#           of the base branch (the step that checks out the merge checks it is one), and runs it with python3 -I,
-#           which reads no PYTHONPATH (the job's names the merge's src/), so no module of the fork shadows one it
-#           imports and no step runs a fork's code; while that commit has no script, a fork's run skips the check.
+#           A fork's run takes the script and steering.py, which an older copy of the script imports, from the
+#           merge's first parent, a commit of the base branch (the step that checks out the merge checks it is one),
+#           and runs it with python3 -I, which reads no PYTHONPATH (the job's names the merge's src/), so no module of
+#           the fork shadows one it imports and no step runs a fork's code; while that commit has no script, a fork's
+#           run skips the check.
 #           Then the tests in tests/ but the Docker tests (DOCKER_TESTS, below), with the gh of .github/scripts/install-gh
 #           for the tests of .github/scripts/prepared-images-verify, oss-verify validate on every project, actionlint
 #           and shellcheck over the workflows, and the package's wheel, built, installed and run.
@@ -233,15 +232,15 @@ jobs:
           fi
 
       # .github/scripts/workflow-credentials (the top of this file), on every event, with no token: it reads files
-      # only. PyYAML comes from the runner image, else from apt. python3 -I reads no PYTHONPATH and no user site, so
-      # only the script's own directory and the interpreter's packages are on sys.path.
-      - name: Each workflow has a code owner, and no pull_request job holds a credential
+      # only. PyYAML comes from the runner image, else from apt. python3 -I reads no PYTHONPATH and no user site.
+      - name: No pull_request job holds a credential
         run: |
           dpkg -s python3-yaml > /dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml; }
           if [ "$FORK" != true ]; then
             exec python3 -I .github/scripts/workflow-credentials
           fi
-          # A fork's run: the base branch's script, on the merge's files.
+          # A fork's run: the base branch's script, and steering.py, which a base's older script imports, on the merge's
+          # files.
           if ! git cat-file -e HEAD^1:.github/scripts/workflow-credentials 2> /dev/null; then
             echo "The base branch's commit $(git rev-parse HEAD^1) has no .github/scripts/workflow-credentials: no check."
             exit 0
@@ -267,9 +266,8 @@ jobs:
       # The binary checks' rules (oss_verify.binary_isa, oss_verify.syscall_shapes) are tested against the files of the
       # public process model at the commit they were written against, fetched anonymously. Each python3 -c and -m here
       # runs with -P, or with PYTHONSAFEPATH=1, which does the same (the tests in tests/): either keeps the top of the
-      # checkout off sys.path, so that no file or directory there shadows a module (.github/CODEOWNERS owns the top's .py
-      # files and pyproject.toml). pytest runs with -c pyproject.toml, so that it reads no other configuration file, such
-      # as one that a change adds under tests/, which has no owner.
+      # checkout off sys.path, so that no file or directory there shadows a module. pytest runs with -c pyproject.toml,
+      # so that it reads no other configuration file, such as one that a change adds under tests/.
       - name: The process model the binary checks were written against
         if: steps.fork.outputs.enrollment != 'true'
         run: |
@@ -551,7 +549,7 @@ jobs:
 
       # The tags of infra/prepared-images.tsv on ghcr.io, and of them the digests that main's publisher attested, in
       # $RUNNER_TEMP/prepared-accepted.json, read with no credential. python3 -I: the verify step reads no PYTHONPATH,
-      # so no module of src/, which has no code owner, shadows one that it imports.
+      # so no module of src/ shadows one that it imports.
       - name: Accept the prepared images that main's publisher attested
         if: steps.fork.outputs.enrollment != 'true'
         run: |

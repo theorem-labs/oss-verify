@@ -20,8 +20,8 @@ name: "CodeQL analysis"
 #         through the sysroot's proc-macro server (github/codeql rust/extractor/src/config.rs at
 #         e54be546741e764e42f1fe396b0a4816e28c327f, lines 164 and 235: load_out_dirs_from_check: true). In a push job,
 #         which holds security-events: write and can save to main's Actions cache, a Cargo package with a build.rs in
-#         a directory with no code owner (tests/, docs/) would run. So infra/base-builder/rust/oft-rust-rt/, the
-#         runtime that the Rust builds link (owned), goes unscanned; the frame-pointer probe crate under
+#         tests/ or docs/ would run. So infra/base-builder/rust/oft-rust-rt/, the runtime that the Rust builds link,
+#         goes unscanned; the frame-pointer probe crate under
 #         .github/scripts/frame-pointers/rust/ would be left out anyway. .github/scripts/workflow-credentials fails a
 #         job with a credential that analyses Rust, a compiled language in another build mode than none, or a language
 #         it does not know.
@@ -39,9 +39,6 @@ name: "CodeQL analysis"
 # on main and on pull requests. codeql-action keys its cache of main's database by that key, so a pull request's
 # analysis of Python or C/C++ can extract only the files the pull request changes, on top of main's database, when the
 # action finds that database in the cache and turns incremental analysis on.
-#
-# A workflow whose job holds a write permission is a file that runs with a credential, so .github/CODEOWNERS owns this
-# file, each caller and the configuration.
 #
 # These workflows need CodeQL's default setup off. While it is on, code scanning refuses their results ("CodeQL
 # analyses from advanced configurations cannot be processed when the default setup is enabled"), and the step Analyze
@@ -75,8 +72,8 @@ jobs:
       # CodeQL's Python extractor probes its interpreter with python -S -c "import gzip" in the checkout
       # (github/codeql python/extractor/buildtools/index.py at e54be546741e764e42f1fe396b0a4816e28c327f, site_flag), and
       # python -c puts the working directory first on sys.path: an entry at the top of the checkout named for gzip, or
-      # for a module that gzip imports, would run there, and the top of the checkout needs no code owner. PYTHONSAFEPATH
-      # would keep the directory off sys.path, but the extractor's autobuild.sh then cannot import its own tracer. So
+      # for a module that gzip imports, would run there. PYTHONSAFEPATH would keep the directory off sys.path, but the
+      # extractor's autobuild.sh then cannot import its own tracer. So
       # this step fails when any entry at the top is named for a module of the standard library (gzip, gzip.py,
       # gzip.<suffix>, a directory gzip), more names than python would import in fact. It runs python3 -I, which puts
       # no directory of the checkout on sys.path, for every language. .github/scripts/workflow-credentials fails a job
