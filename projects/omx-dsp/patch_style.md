@@ -3,9 +3,9 @@
 omx-dsp is the DSP library of OpenMixer: the primitives, the effect kernels and the instance faces that the mixing
 engine and the omx plugins link statically. It holds no parser of files or presets. What reaches it from outside is a
 host's control port words (any float or int, NaN and the infinities included), a block's samples, a rate, and a stream
-of MIDI messages (`omx_note_map.h`). The six fuzz targets drive those: the instance faces (`include/omxdsp/fx/`), the
+of MIDI messages (`note_map.h`). The six fuzz targets drive those: the instance faces (`include/omx-dsp/fx/`), the
 scalar laws every port goes through, the EQ's design and run path, the sample-rate converter, the two delay lines and
-the note map. Most of the library is inline in `include/omxdsp/`.
+the note map. Most of the library is inline in `include/omx-dsp/`.
 
 ## How findings and patches land
 

@@ -1,5 +1,5 @@
 # omx-dsp's one dependency, the headers of omx-contract (the limits and the formats the library's definitions name), at
-# the commit of its release tag v0.25.0, the version our production repository serves. Headers only: nothing of it is
+# the commit of its release tag v0.29.4, the version our production repository serves. Headers only: nothing of it is
 # compiled here.
 # kind	path	arguments: see lay-out-sources
-git	omx-contract	https://github.com/Open-Mixer/omx-contract	44c9c93fa7a350e48c9092164df7b0d2825749e0
+git	omx-contract	https://github.com/Open-Mixer/omx-contract	f5e84e0c774d8f57893b98dc5ff9c301fa5dc943
