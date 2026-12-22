@@ -1,5 +1,5 @@
 # reac-pw's two dependencies, headers only, at the versions reac-pw is packaged against: libreac
-# 1.11.0 (its include/, which also holds libreac-transport's headers) and SPA of PipeWire 1.6.10
+# 1.12.3 (its include/, which also holds libreac-transport's headers) and SPA of PipeWire 1.6.10
 # (spa/include, header-only). The fuzz targets link neither library.
 # kind	path	arguments: see lay-out-sources
 git	libreac	https://github.com/FreeREAC/libreac	d439f35eebcf2094a7936f4812fe7fc2636aa329
