@@ -9,7 +9,7 @@ adapter. Three readers parse bytes that people and other programs write: the pre
 ## How findings and patches land
 
 Nothing from the pipeline enters omx-clap-core as it is. A maintainer reads each finding, reproduces it against the
-omx-clap-core harness and build, and writes the fix in Open-Mixer/omx-clap-core as an ordinary change. A patch you send
+omx-clap-core harness and build, and writes the fix in Open-Mixer/omx-clap as an ordinary change. A patch you send
 is a description of a fix, and we re-author it before it lands.
 
 Every commit in omx-clap-core is signed. No attribution line, trailer, or generated-by marker enters the history. When

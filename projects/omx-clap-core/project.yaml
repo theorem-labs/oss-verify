@@ -1,10 +1,10 @@
 # omx-clap-core: the CLAP and LV2 plugin host core of OpenMixer. The fuzz targets drive the readers of bytes from disk
 # that the host parses itself: the preset file (JSON), the base64 state body it carries, and the manifest.ttl of each LV2
-# bundle. Pinned to 4c4c12bf38ce, the commit of Open-Mixer/omx-clap-core's release tag v0.38.2, the version our
-# production repository serves.
-repo: https://github.com/Open-Mixer/omx-clap-core#4c4c12bf38ce05ffba52c46c1ca110c790b34f04
+# bundle. Pinned to 4c4c12bf38ce, the commit of release tag v0.38.2 of Open-Mixer/omx-clap, which was named
+# omx-clap-core until its rename.
+repo: https://github.com/Open-Mixer/omx-clap#4c4c12bf38ce05ffba52c46c1ca110c790b34f04
 primary_contact: linuxnow@gmail.com
-homepage: https://github.com/Open-Mixer/omx-clap-core
+homepage: https://github.com/Open-Mixer/omx-clap
 language: c
 sanitizers: [address, undefined]
 mutants: fuzz/sabotage
