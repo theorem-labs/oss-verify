@@ -16,8 +16,8 @@ name: "Review approvals"
 # workflow file comes from the merge commit, so a pull request that changes it controls this run. That gives it no
 # credential and no verdict: review.yml's route reads this run's file, event, conclusion and the account that started
 # it, then the pull request from the API, and its comment job decides from main's scripts alone. A pull request that
-# stops this run would keep its own check run review as it was, so the owned check that the required check tests runs
-# refuses one that takes this file away or changes its shape (rule (n) of .github/scripts/workflow-credentials). A run
+# stops this run would keep its own check run review as it was. Rule (n) of .github/scripts/workflow-credentials, run by
+# the required check tests, refuses a missing file or a change to its shape. A run
 # of a pull request's own copy changes nothing that any other pull request reads.
 on:
   pull_request_review:

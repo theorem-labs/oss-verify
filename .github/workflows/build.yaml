@@ -76,12 +76,10 @@ name: "Build"
 #
 # The trigger is pull_request: each run takes this file from the merge commit of the pull request and its base branch,
 # which the pull request can change. The job required also runs .github/scripts/collect of that merge commit. A pull
-# request that changes them controls its own run, its checks and its artifacts. That is safe for this repository
-# because:
-#   - Each workflow and script is a steering file (.github/scripts/steering.py), and enroll-dispatch.yml sends no pull
-#     request that changes a steering file for its theorem statements until a person approves its head.
-#   - .github/CODEOWNERS owns this file and the scripts it runs: enroll-dispatch.yml acts on this check and on the
-#     sizes in its artifact for an enrollment, whose run is main's copy, so a change to them needs a code owner.
+# request that changes them controls its own run, its checks and its artifacts. Other controls are:
+#   - Each workflow and script is a steering file (.github/scripts/steering.py). enroll-dispatch.yml sends no
+#     enrollment that changes a steering file for its theorem statements until a person approves its head. This gate
+#     decides dispatch, not whether GitHub merges the pull request.
 #   - A fork's run gets a read-only token and no secret. No job of this file holds a secret, an identity token, an
 #     environment or a write permission.
 #   - With the repository's default setting, GitHub holds each run of a first-time contributor's pull request until
@@ -299,7 +297,7 @@ jobs:
 
       # The tags of infra/prepared-images.tsv on ghcr.io, and of them the digests that main's publisher attested, in
       # $RUNNER_TEMP/prepared-accepted.json, read with no credential. python3 -I: the verify step reads no PYTHONPATH,
-      # so no module of src/, which has no code owner, shadows one that it imports.
+      # so no module of src/ shadows one that it imports.
       - name: Accept the prepared images that main's publisher attested
         if: steps.project.outputs.name != ''
         run: |

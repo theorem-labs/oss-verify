@@ -3,12 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Sends each finding of one stored object to the disclosure route: one new issue for each finding, labelled
-# held-finding, in the private repository HELD_FINDINGS_REPO. Each issue's body holds two lines of this script's own,
-# the fifth and the sixth, and an issue that holds several findings a seventh:
+# held-finding, in the private repository HELD_FINDINGS_REPO. After the first four lines, it writes:
 #
 #   held finding key: review/<project>/<harness>/<upstream commit, first 12 digits>/<identity>
 #   held finding text: <the finding's text, sha256, first 12 digits>
 #   held finding set: <the key of each finding in it>
+#   project: <the project from the workflow's stored header, after the optional set; absent for raw objects>
 #
 # The key says what the finding is, never which run found it. <identity> is the first 12 digits of the sha256 of the
 # project (the one the workflow wrote, not the model), the harness, the upstream repository, the upstream commit, the
@@ -63,7 +63,8 @@
 # oss-verify App in a repository of this organisation. So each goes through .github/scripts/review-neutralize before it
 # is posted: a word joiner, which shows as nothing, after every @, between # or GH- and a digit, before the number of an
 # issue URL and after a < that opens an HTML comment, so that no member or team is mentioned, no issue is linked and no
-# part of the text is hidden. The key and the hash of the text are of the finding as the review stored it.
+# part of the text is hidden. In the issue text, a no-break space replaces the ordinary space after `project:`, so
+# only the workflow supplies the project marker. The key and the hash use the finding as the review stored it.
 #
 # .github/scripts/review-hold runs it, in review.yml's hold job, with a token of the oss-verify App for
 # HELD_FINDINGS_REPO only, with issues: write only. The review job, which runs the model, never holds the App's key: it
@@ -154,10 +155,9 @@ print("review/{}/{}/{}/{}".format(project or "not-known", harness, commit[:12] o
 EOF
 }
 
-# Every finding already filed: each issue of the label, open or closed, with its number, its state, its key, the hash
-# of the text it was filed with and the keys of the findings in it, from the fifth, sixth and seventh lines of its
-# body, the lines this script writes there. An issue that carries no key of this form is read for its own identity
-# below, so that nothing filed before this key existed is filed again. The step fails if GitHub does not answer:
+# Read each open or closed issue of the label: number, state, key (line five), text hash (line six) and optional
+# set (line seven when present). An issue without a key of this form is read for its own identity below, so nothing
+# filed before this key existed is filed again. The step fails if GitHub does not answer:
 # without this list the script cannot tell a finding it has already filed from a new one, and a run that guessed
 # would file every one again. A body that a person edited in a browser can hold CRLF line ends, so a carriage return
 # at the end of a line is dropped: a key that is there must never read as a key that is not.
@@ -216,7 +216,7 @@ lookup() {
 # character, never inside one, since GitHub would store a cut character as U+FFFD. Part 1 is the issue, after this
 # script's lines; each other part is a comment that starts `held finding part: <key> k/n`. A new text goes as comments
 # that start `held finding update: <key> <text hash> k/n`, then the run that found it and a blank line. Run again, it
-# posts only the parts that are not there yet, so the finding is whole, byte for byte, once any run finishes it.
+# posts only the missing parts. The split stays the same even when the issue's first part escapes a project line.
 send() {
   local key="$1" line="held finding key: $1" members=${4:-} texthash number state bodyhash how
   local chunks total k posted marker first posts=0
@@ -242,6 +242,11 @@ while start < len(data):
     parts.append(data[start:end])
     start = end
 for k, part in enumerate(parts or [b""]):
+    if k == 0:
+        # Only the workflow writes a project marker. Keep model text readable without letting it supply one.
+        # Split before the substitution so a retry can still finish an issue that has parts with the old boundaries.
+        part = "".join(line.replace("project: ", "project:\u00a0", 1) if line.startswith("project: ") else line
+                       for line in part.decode("utf-8").splitlines(keepends=True)).encode("utf-8")
     with open(f"{out}{k:03d}", "wb") as f:
         f.write(part)
 EOF
@@ -257,6 +262,7 @@ EOF
       echo "$line"
       echo "held finding text: $texthash"
       if [ -n "$members" ]; then echo "held finding set: $members"; fi
+      if [ -n "$NAME" ]; then echo "project: $NAME"; fi
       cat "${chunks[0]}"
       if [ "$total" -gt 1 ]; then printf '\n\n(Part 1 of %s: the rest follows in the comments.)\n' "$total"; fi
     } > "$parts/part"

@@ -344,7 +344,7 @@ name: "Review"
 # the two read-only pages every node of the tailnet may read (Dispatch and the results dashboard, on tcp:443), and the
 # policy test that fails if the tag reaches anything else, are declared by INFRA-832 S1a in agent-infra, merged on
 # 2026-10-30 as 99d1b5d. Its bootstrap apply ran on 2026-10-31 at agent-infra c96f3d672, and the address below is an
-# output of that apply. The federated identity that trades this file's token for the node is ossv-review-yml-github
+# output of root/ now. The federated identity that trades this file's token for the node is ossv-review-yml-github
 # (dispatch://INFRA-3746), and its client id below comes from the apply of root/ for that issue on 2026-11-17. The
 # export is tagged theorem.project=oss-verify, theorem.subproject=<name> (or _change, or _issue: a project name never
 # starts with `_`), theorem.lane=enroll-review-ci and theorem.credential=oss-verify-ci. The export is a measurement and
@@ -1495,8 +1495,8 @@ jobs:
       # records takes this one URL, and it holds the address, not the Service's MagicDNS name, because
       # linux28-agents-1 joins the tailnet with --accept-dns=false and resolves no MagicDNS name; tailscaled
       # routes a Tailscale Service by the destination address. The address is the one Tailscale gave the Service
-      # svc:spend when that same apply made it: bootstrap/'s stack output spendCollectorTailnetUrl
-      # (theorem-labs/agent-infra#1059), copied from `pulumi stack output spendCollectorTailnetUrl --stack prod`.
+      # svc:spend when it created the Service. agent-infra's root/ holds svc:spend and reports that address as its
+      # stack output spendCollectorTailnetUrl (`pulumi stack output spendCollectorTailnetUrl --stack prod` in root/).
       SPEND_COLLECTOR_URL: "http://100.116.58.240"
     outputs:
       # The result step writes it for an enrollment or a change, never for an issue: an issue's draft, which no one has
@@ -2528,8 +2528,8 @@ jobs:
     # Writes the triage comment of a pull request that touches projects/, after a Triage run that ended success, or on
     # a run by hand that a person starts (route's output triage). It reads the pull request through the GitHub API, as
     # data, with a read-only token. Its checkout is main, never the pull request, so no code from the pull request
-    # runs. Nor does code from src/, which has no code owner: the triage job posts this job's output, so triage.py
-    # takes the rules of oss-verify validate from .github/scripts/validate_rules/ (tests/test_token_jobs.py). It must
+    # runs. Nor does code from src/: the triage job posts this job's output, so triage.py takes the rules of
+    # oss-verify validate from .github/scripts/validate_rules/ (tests/test_token_jobs.py). It must
     # never be given id-token: write, nor an environment.
     needs: route
     if: needs.route.outputs.triage == 'true'

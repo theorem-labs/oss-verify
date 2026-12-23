@@ -20,9 +20,7 @@ The move:
        .github/scripts/take-build-results gives its fixed line, the gather job reads the text and the diff from the
        API, and the comment job posts to that pull request at that head.
   (u)  The list of .github/scripts/steering.py is the patterns that .github/CODEOWNERS owned at commit 62081ee, all of
-       /.github/ and /src/ among them, and each file that CODEOWNERS owns today is a steering file but the files of
-       NOT_STEERING: take-project and triage.py read docs/seeded-projects.tsv from the base branch, and only tests read
-       app/sentences.yaml, as data, and no workflow runs it.
+       /.github/ and /src/ among them, and remains fixed independently of CODEOWNERS.
   (w)  Enroll dispatch sends no enrollment that changes a steering file, and puts no label on it, until a person
        approved its head: for an open pull request and for a merge.
   (x)  No workflow with workflow_dispatch builds the code of a pull request (oss-verify check, docker).
@@ -572,12 +570,11 @@ class PullRequestWorkflows(unittest.TestCase):
 
     @staticmethod
     def copy_workflows(root):
-        """Copy .github/workflows into the tree `root`, with the scripts of the rule (r): workflow-credentials, and
-        steering.py, which it imports."""
+        """Copy .github/workflows and workflow-credentials into the tree `root` for rule (r)."""
         shutil.copytree(ROOT / ".github" / "workflows", root / ".github" / "workflows")
         (root / ".github" / "scripts").mkdir()
-        for name in ("workflow-credentials", "steering.py"):
-            shutil.copy(ROOT / ".github" / "scripts" / name, root / ".github" / "scripts" / name)
+        shutil.copy(ROOT / ".github" / "scripts" / "workflow-credentials",
+                    root / ".github" / "scripts" / "workflow-credentials")
 
     def pull_request_holds(self, root, name):
         """pull_request_holds of the tree `root`'s .github/scripts/workflow-credentials, the rule (r) that tests.yaml's
@@ -4748,26 +4745,14 @@ class WorkflowRunNames(Stand):
 
 
 class SteeringFiles(unittest.TestCase):
-    """(u): the list of steering files."""
+    """(u): the fixed list of steering files."""
 
-    # The steering list: the patterns that .github/CODEOWNERS owned at commit 62081ee (#194), in their order. CODEOWNERS
-    # now owns only the files under /.github/ that run with a credential, and this list stays as broad as it was: an
-    # enrollment that changes any file under /.github/ waits for a person before Enroll dispatch sends it.
+    # The patterns that .github/CODEOWNERS owned at commit 62081ee, in their order.
     STEERING_62081EE = (
         "/.github/", "/src/", "/infra/", "/seeds/", ".claude/", "CLAUDE*.md", "AGENTS*.md", "/.mcp.json", "/*.py",
         "/pytest.ini", "/.pytest.ini", "/pyproject.toml", "/uv.lock", "/.python-version", "/setup.cfg", "/tox.ini",
         "/review.md", "/review-change.md", "/review-issue.md", "/.claude/skills/write-to-maintainer/",
         "/.github/CODEOWNERS")
-    TEAMS = {"@theorem-labs/engineering", "@theorem-labs/research"}
-    # The four patterns at the top of CODEOWNERS give agent instructions and skills at any depth the same owners, and
-    # add no steering file: AGENTS*.md and CLAUDE*.md already match each AGENTS.md and CLAUDE.md, and a skill that
-    # Claude Code loads in the review job is under .claude/.
-    INSTRUCTIONS = ("**/AGENTS.md", "**/CLAUDE.md", "**/SKILL.md", "skills/")
-    # Owned, but no steering file, each with why: a change to it changes no code that a workflow runs, and nothing that
-    # Claude Code loads in the review job.
-    NOT_STEERING = {"/docs/seeded-projects.tsv": "take-project and triage.py read it from the base branch, never from "
-                                                 "the pull request",
-                    "/app/sentences.yaml": "only tests read it, as data, and no workflow runs it"}
 
     @staticmethod
     def steering():
@@ -4777,50 +4762,26 @@ class SteeringFiles(unittest.TestCase):
         spec.loader.exec_module(steering)
         return steering
 
-    def owned_but_not_steering(self, codeowners, steering):
-        """Each pattern of the CODEOWNERS text that either team owns, but the four at its top, whose files are not all
-        steering files. A pattern stands for its files by a path it matches: its * as x, and a file x under a
-        directory."""
-        found = []
-        for line in codeowners.splitlines():
-            fields = line.split()
-            if not fields or fields[0].startswith("#") or not self.TEAMS & set(fields[1:]) \
-                    or fields[0] in self.INSTRUCTIONS or fields[0] in self.NOT_STEERING:
-                continue
-            pattern = fields[0]
-            path = pattern.lstrip("/").replace("*", "x") + ("x" if pattern.endswith("/") else "")
-            self.assertTrue(steering.matches(pattern, path), (pattern, path))
-            if not steering.is_steering(path):
-                found.append(pattern)
-        return found
-
-    def test_u_each_owned_file_is_a_steering_file(self):
-        path = ROOT / ".github" / "scripts" / "steering.py"
-        self.assertTrue(path.is_file(), ".github/scripts/steering.py is absent")
-        steering = self.steering()
+    def check_list(self, steering):
         self.assertEqual(list(steering.STEERING), list(self.STEERING_62081EE))
         for name in (".github/workflows/build.yaml", ".github/workflows/review.yml", ".github/scripts/binary-sizes",
-                     "projects/x/AGENTS.md", "projects/x/.claude/settings.json", "docs/CLAUDE.md"):
+                     "projects/x/AGENTS.md", "projects/x/.claude/settings.json", "docs/CLAUDE.md",
+                     "src/oss_verify/validate.py", "src/oss_verify/syscall_shapes.py", "src/yaml.py"):
             self.assertTrue(steering.is_steering(name), name)
         for name in ("projects/x/build.sh", "docs/build-contract.md", "tests/test_x.py"):
             self.assertFalse(steering.is_steering(name), name)
-        codeowners = (ROOT / ".github" / "CODEOWNERS").read_text()
-        self.assertEqual(self.owned_but_not_steering(codeowners, steering), [])
-        # The check reads the owned lines: /.github/ is one of them.
-        self.assertIn("/.github/ @theorem-labs/engineering @theorem-labs/research", codeowners)
-        # src/ has no owner, on purpose, and every file under it is still a steering file.
-        self.assertIn("/src/", steering.STEERING)
-        patterns = [line.split()[0] for line in codeowners.splitlines() if line.strip() and not line.startswith("#")]
-        self.assertFalse([pattern for pattern in patterns if pattern.startswith("/src")], patterns)
-        for name in ("src/oss_verify/validate.py", "src/oss_verify/syscall_shapes.py", "src/yaml.py"):
-            self.assertTrue(steering.is_steering(name), name)
 
-    def test_u_control_an_owned_file_that_is_not_steering(self):
+    def test_u_the_steering_list_stays_fixed(self):
+        path = ROOT / ".github" / "scripts" / "steering.py"
+        self.assertTrue(path.is_file(), ".github/scripts/steering.py is absent")
+        self.check_list(self.steering())
+
+    def test_u_control_a_steering_pattern_dropped_from_the_list(self):
         steering = self.steering()
-        codeowners = (ROOT / ".github" / "CODEOWNERS").read_text()
-        self.assertEqual(self.owned_but_not_steering(codeowners, steering), [])
-        changed = codeowners + "/docs/ @theorem-labs/engineering @theorem-labs/research\n"
-        self.assertEqual(self.owned_but_not_steering(changed, steering), ["/docs/"])
+        self.assertIn("/.github/", steering.STEERING)
+        with mock.patch.object(steering, "STEERING", tuple(p for p in steering.STEERING if p != "/.github/")):
+            with self.assertRaises(AssertionError):
+                self.check_list(steering)
 
 
 class SteeringGate(Stand):
