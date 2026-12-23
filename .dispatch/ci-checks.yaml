@@ -1,0 +1,12 @@
+# Copyright 2026 Theorem Labs, PBC
+# SPDX-License-Identifier: Apache-2.0
+# The App whose check run proves each name that a Dispatch check names, where it is not GitHub
+# Actions: the oss-verify App posts these checks, and main's ruleset requires all but Enrollment review
+# from it.
+apps:
+  tests: 5447700
+  project-builds: 5447700
+  enrollment: 5447700
+  terms-accepted: 5447700
+  review: 5447700
+  Enrollment review: 5447700
