@@ -1349,12 +1349,75 @@ class TestWhatTheGuardWillNotRead:
     def test_a_fetch_behind_a_command_that_runs_a_command_is_not_read(self, command):
         assert "cannot read" in self.refuses(f"FROM x\nRUN {self.MOUNT} {command}\n")
 
-    def test_the_exec_form_is_read_as_the_program_it_names(self):
-        # RUN ["fetch-commit", "/src/y"] is a fetch; a mounted fetch beside it does not excuse it.
-        assert check_build.runs_fetch_commit('RUN ["fetch-commit", "/src/y"]')
-        assert not check_build.runs_fetch_commit('RUN ["echo", "fetch-commit"]')
-        text = f'FROM x\nRUN {self.MOUNT} fetch-commit /src/x\nRUN ["fetch-commit", "/src/y"]\n'
+    @pytest.mark.parametrize("exec_run", [
+        pytest.param('RUN ["fetch-commit", "/src/y"]', id="spaced-json"),
+        pytest.param('RUN ["fetch-commit","/src/y"]', id="compact-json"),
+        pytest.param('RUN [ "fetch-commit", "/src/y" ]', id="space-after-bracket"),
+        pytest.param('RUN ["/usr/local/bin/fetch-commit","/src/y"]', id="qualified-compact-json"),
+    ])
+    def test_the_exec_form_is_read_as_the_program_it_names(self, exec_run):
+        # Exec-form fetch-commit is a fetch whatever its JSON whitespace; a mounted fetch beside it does not excuse it.
+        assert check_build.runs_fetch_commit(exec_run) is True
+        text = f"FROM x\nRUN {self.MOUNT} fetch-commit /src/x\n{exec_run}\n"
         assert "does not mount it" in self.refuses(text)
+
+    @pytest.mark.parametrize("text", [
+        pytest.param(f'FROM x\nRUN {MOUNT} ["fetch-commit","/src/x"]\n', id="mount-compact-json"),
+        pytest.param(f'FROM x\nRUN --network=default {MOUNT} [ "fetch-commit", "/src/x" ]\n',
+                     id="option-mount-spaced-bracket"),
+        pytest.param(f'FROM x\nRUN {MOUNT} \\\n    [ \\\n        "fetch-commit", \\\n        "/src/x" \\\n    ]\n',
+                     id="continued-multiline-exec-form"),
+    ])
+    def test_a_mounted_exec_form_fetch_is_accepted_for_a_private_library(self, text):
+        check_build.check_secret_mount("Dockerfile", text, TOKEN, self.PRIVATE)
+        with pytest.raises(Failed) as refused:
+            check_build.check_secret_mount("Dockerfile", text, None, "https://x/y/z")
+        assert "take the mount off" in str(refused.value)
+
+    @pytest.mark.parametrize("exec_run", [
+        pytest.param('RUN ["sh", "-c", "fetch-commit /src/x"]', id="sh-spaced"),
+        pytest.param('RUN ["sh","-c","fetch-commit /src/x"]', id="sh-compact"),
+        pytest.param('RUN [ "sh", "-c", "fetch-commit /src/x" ]', id="sh-space-after-bracket"),
+        pytest.param('RUN ["/bin/sh", "-c", "fetch-commit /src/x"]', id="bin-sh"),
+        pytest.param('RUN ["bash", "-c", "fetch-commit /src/x"]', id="bash"),
+        pytest.param('RUN ["env", "fetch-commit", "/src/x"]', id="env"),
+        pytest.param('RUN ["/usr/bin/env", "GIT_TRACE=1", "fetch-commit", "/src/x"]', id="usr-bin-env"),
+    ])
+    def test_a_shell_wrapped_exec_form_with_fetch_commit_is_not_read(self, exec_run):
+        assert check_build.runs_fetch_commit(exec_run) is None
+        mounted = exec_run.replace("RUN ", f"RUN {self.MOUNT} ", 1)
+        assert "cannot read" in self.refuses(f"FROM x\n{mounted}\n")
+        mixed = f"FROM x\nRUN {self.MOUNT} fetch-commit /src/a\n{exec_run}\n"
+        assert "cannot read" in self.refuses(mixed)
+
+    @pytest.mark.parametrize("exec_run", [
+        pytest.param('RUN ["echo", "fetch-commit"]', id="echo-spaced"),
+        pytest.param('RUN ["echo","fetch-commit"]', id="echo-compact"),
+        pytest.param('RUN [ "echo", "fetch-commit" ]', id="echo-space-after-bracket"),
+        pytest.param('RUN ["sh", "-c", "echo ok"]', id="sh-without-fetch-commit"),
+        pytest.param('RUN [ "sh", "-c", "echo ok" ]', id="sh-space-without-fetch-commit"),
+        pytest.param('RUN ["/usr/bin/env", "echo", "ok"]', id="env-without-fetch-commit"),
+        pytest.param('RUN []', id="empty-json-array"),
+        pytest.param('RUN [""]', id="empty-string-element"),
+        pytest.param('RUN echo ["fetch-commit"]', id="shell-echo-then-brackets"),
+    ])
+    def test_a_non_fetch_exec_form_returns_false(self, exec_run):
+        assert check_build.runs_fetch_commit(exec_run) is False
+        text = f"FROM x\nRUN {self.MOUNT} fetch-commit /src/x\n{exec_run}\n"
+        check_build.check_secret_mount("Dockerfile", text, TOKEN, self.PRIVATE)
+
+    @pytest.mark.parametrize("instruction, want", [
+        pytest.param('RUN ["fetch-commit", "/src/x"', False, id="missing-closing-bracket"),
+        pytest.param('RUN [ "fetch-commit", "/src/x"', False, id="space-after-bracket-missing-close"),
+        pytest.param('RUN ["fetch-commit", "/src/x",]', False, id="trailing-comma"),
+        pytest.param("RUN ['fetch-commit', '/src/x']", False, id="single-quotes"),
+        pytest.param('RUN ["fetch-commit"] && echo ok', False, id="trailing-shell-after-json"),
+        pytest.param('RUN [123, "fetch-commit"]', False, id="non-string-element"),
+        pytest.param('RUN [ -f /tmp/ok ] && echo ok', False, id="shell-test-bracket"),
+        pytest.param('RUN ["fetch-commit", "/src/x]', None, id="unmatched-quote-with-fetch-commit"),
+    ])
+    def test_invalid_json_exec_form_falls_back_cleanly(self, instruction, want):
+        assert check_build.runs_fetch_commit(instruction) is want
 
     def test_a_double_angle_in_a_comment_is_not_a_heredoc(self):
         text = f"# << not a heredoc\n# RUN {self.MOUNT} fetch-commit /src/x\nFROM x\nRUN fetch-commit /src/y\n"
