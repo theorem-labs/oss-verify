@@ -168,8 +168,9 @@ name: "Review"
 #            it as the artifact only once the public leak check finished and passed every file of it.
 #   hold     sends each real bug in a project's own code that a review held back from its comment (review.md, rule 6)
 #            to the disclosure route as a private issue (.github/scripts/review-hold): the review job stores it in a
-#            private bucket that only this job can read, and this job sends every finding stored there, a cancelled
-#            run's too. A finding never reaches a log, an output or an artifact. Its title and text go through
+#            private bucket that no public reader reaches, and this job sends every finding stored there (held/), a
+#            cancelled run's too; the comment job reads only the review's record (review/) and session (session/) there.
+#            A finding never reaches a log, an output or an artifact. Its title and text go through
 #            .github/scripts/review-neutralize before they are posted, as the comment's do (below).
 #   comment  writes, as the oss-verify App, what the run decided. For an enrollment pull request, on every run whose
 #            gather job took the project, or that route held at the daily cap, its step "Post the comment and record
@@ -298,11 +299,13 @@ name: "Review"
 # outside the checkout): no shell, no network and no tool that writes, so the text of the pull request, which it reads
 # as data (review.md, rule 1), cannot make it run anything or reach the job's tokens. The action keeps the GitHub
 # identity token's request variables out of Claude Code's environment, and with allowed_non_write_users it keeps the
-# GitHub token out of the checkout's git config. Never re-run the review job with debug logging (ACTIONS_STEP_DEBUG):
-# the action then prints the whole conversation, a held finding too, to the public log. The comment job and the triage
-# job alone write to this repository: they post as the oss-verify GitHub App (oss-verify[bot]), with an installation
-# token that can write pull requests in this repository only. The comment job's token can also write its checks and
-# issues (the check run, the label and the hold comment). For the approval of held runs and the replay of a merge alone,
+# GitHub token out of the checkout's git config. A run with debug logging (a re-run with it, or ACTIONS_STEP_DEBUG)
+# reviews nothing: the action would print the whole conversation, a held finding too, and the runner every step
+# output, the review's structured output too, to the public log, so the review job's first step stops it. The comment
+# job and the triage job alone write to this repository: they post as the oss-verify GitHub App (oss-verify[bot]),
+# with an installation token that can write pull requests in this repository only. The comment job's token can also
+# write its checks and issues (the check run, the label and the hold comment). For the approval of held runs and the
+# replay of a merge alone,
 # the comment job makes a second token, which can write the runs of this repository and nothing else. Each job makes its
 # tokens from the App's client id below and its private key, which it reads at run time from Secret Manager
 # (oss-verify-github-app-key), and runs no code of the pull request or the project. Both jobs also read, from Secret
@@ -319,8 +322,9 @@ name: "Review"
 # three applies of dispatch://INFRA-3746 (bootstrap/, anthropic-org/ and root/ in agent-infra) ran on 2026-11-17.
 # So each job that signs in (screen, review, hold, comment and triage) can sign in once this file is on main. A
 # token carries no job name, so what keeps each Google account to the job that needs it is the job's GitHub Environment,
-# which the token carries a claim for: `ossv-ci`, which the review job uses only to store a held finding or an issue's
-# draft, can be acted as only from the environment `enroll-review`, which the review job declares; `ossv-app-comment`,
+# which the token carries a claim for: `ossv-ci`, which the review job uses only to store a held finding, an issue's
+# draft, the review's record and its session in the private bucket, can be acted as only from the environment
+# `enroll-review`, which the review job declares; `ossv-app-comment`,
 # the account these jobs read the App's key as, only from `comment`, which the hold, comment and triage jobs
 # declare; the screen's account, only from `review-screen`, which the screen job declares. A job that declares no
 # environment, gather and triage-gather among them, reaches no account.
@@ -1529,6 +1533,14 @@ jobs:
       # Its kind, which the session job reads to select the cache key; it does not read the event.
       kind: ${{ needs.gather.outputs.kind || needs.route.outputs.kind }}
     steps:
+      # With debug logging on, GitHub's runner prints every step output in the public log (FileCommandManager, "Set
+      # output"), the action's structured output too, which holds the review's text before the public leak check
+      # reads it, and the action prints the conversation. runner.debug is 1 exactly then. So no model runs.
+      - name: No review with debug logging
+        if: runner.debug == '1'
+        run: |
+          echo "::error::This run has debug logging on, which prints the review's text to this public log. Re-run it without debug logging."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)
         with: {persist-credentials: false, fetch-depth: 0}
       # The cap on the model runs of the issue path: this repository is public, so anyone with a GitHub account can open
@@ -1835,7 +1847,8 @@ jobs:
         if: env.KIND == 'issue'
         env: {GCP_ACCESS_TOKEN: "${{ steps.gcp-held.outputs.access_token }}", RUN_ID: "${{ github.run_id }}", RUN_ATTEMPT: "${{ github.run_attempt }}", RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"}
         run: .github/scripts/store-issue-draft "$RUNNER_TEMP/issue-draft.md"
-      # Into the private bucket only the hold job reads (the top of this file); never a log, an output or an artifact.
+      # Into the private bucket under held/, which only the hold job reads (the top of this file); never a log, an output
+      # or an artifact.
       - name: Store the held finding for the hold job
         id: held
         if: ${{ steps.result.outputs.held == 'yes' }}
@@ -2597,6 +2610,22 @@ jobs:
               || [[ $out == *"(HTTP 404)"* ]] || { echo "::error::the hold comment $id could not be deleted: $out"; exit 1; }
           done <<< "$held"
 
+      # A sign-in of its own for the session's read: the job's first token lives 300 s, and this step can come later
+      # than that. Unlike the job's first sign-in, its failure fails nothing but the keeping of the session: the next
+      # step then reads nothing and fails alone.
+      - name: Sign in to Google Cloud to read the review's session
+        id: gcp-session
+        if: needs.review.outputs.session_object != ''
+        continue-on-error: true
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0 (sha-pinned)
+        with:
+          workload_identity_provider: ${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_lifetime: 300s
+          create_credentials_file: false
+          export_environment_variables: false
+
       # The review's session, from the private bucket (the review job's step "Store the review's session for the
       # comment job"), through the public leak check: every file of it, since it holds the review's text and what the
       # review read. Only a check that finished and passed lets the step after it keep the session as the artifact the
@@ -2607,7 +2636,7 @@ jobs:
         if: needs.review.outputs.session_object != ''
         continue-on-error: true
         env:
-          GCP_ACCESS_TOKEN: ${{ steps.gcp.outputs.access_token }}
+          GCP_ACCESS_TOKEN: ${{ steps.gcp-session.outputs.access_token }}
           OBJECT: ${{ needs.review.outputs.session_object }}
           LEAK_CHECK_TOKEN: ${{ steps.leak-check.outputs.token }}
           MUST_FINISH: "1"
