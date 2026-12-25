@@ -231,7 +231,7 @@ def as_text(v):
 
 STATUS_FUNCTIONS = re.compile(r"\b(cancelled|always|success|failure)\(\)")
 # Each workflow's jobs, by the workflow's name, each after every job it needs. The last is the workflow's collector.
-ORDERS = {"Review": ["route", "gather", "screen", "review", "session", "hold", "comment", "triage-gather", "triage",
+ORDERS = {"Review": ["route", "gather", "screen", "review", "hold", "comment", "session", "triage-gather", "triage",
                      "collect"],
           "Build": ["route", "project-builds", "record", "results", "required"]}
 # review.yml route's outputs for each kind of item: pull request 7 at its head (an enrollment with the Build run whose
@@ -2103,8 +2103,11 @@ class OutsidersResume(GatherJob):
             self.assertTrue(evaluate(restore["if"], {"steps.project.outputs.kind": "enrollment", "env.TRUST": trust}))
         got, _ = run_graph(dict(ITEMS["enrollment"], sha=self.HEAD, trust="screen"),
                            outputs={"screen": {"verdict": "clean", "checks": "claude"},
-                                    "review": {"comment": "x", "held_object": "", "session": "41", "kind": "enrollment"}})
-        self.assertEqual((got["screen"], got["review"], got["session"]), ("success", "success", "success"))
+                                    "review": {"comment": "yes", "held_object": "", "record": "review/1/" + "a" * 32,
+                                               "session_object": "session/1/" + "a" * 32, "kind": "enrollment"},
+                                    "comment": {"session": "41"}})
+        self.assertEqual((got["screen"], got["review"], got["comment"], got["session"]),
+                         ("success", "success", "success", "success"))
 
 
 class TriageFacts(GatherJob):

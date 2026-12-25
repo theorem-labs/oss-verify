@@ -1025,8 +1025,13 @@ class PostingStep(Runner):
                  "CHECKS": "### new report\n" if kind == "enrollment" else "", "SCREENED": "",
                  "TRUST": "writer", "FREE": "", "GATHER_RESULT": "success", "SCREEN_RESULT": "skipped",
                  "SCREEN_VERDICT": "", "REVIEW_RESULT": "success", "HELD": "false", "HOLD_RESULT": "success",
-                 "CRITICALITY_SCORE": "", "OSS_FUZZ": "", "SIZES": ""}
+                 "CRITICALITY_SCORE": "", "OSS_FUZZ": "", "SIZES": "", "LEAK_CHECK_TOKEN": ""}
         given.update(env)
+        # The review's texts reach the step through the record the step "Read the review" leaves, not its env.
+        texts = {key: given.pop(key) for key in ("REVIEW", "VERDICTS", "REASONS", "CHANGE")}
+        (self.temp / "review.json").write_text(json.dumps(
+            {"comment": texts["REVIEW"], "verdicts": texts["VERDICTS"], "reasons": texts["REASONS"],
+             "change": texts["CHANGE"]}))
         needs = {"needs.route.outputs.kind": kind, "needs.route.outputs.trust": given["TRUST"],
                  "needs.route.outputs.held": "false", "needs.gather.outputs.name": name,
                  "needs.review.result": given["REVIEW_RESULT"], "needs.screen.result": given["SCREEN_RESULT"],
@@ -1324,10 +1329,15 @@ class PostingStep(Runner):
                     f'  *"--method POST"*) cat > {directory}/post.json ;;\n'
                     f'  *"--method PATCH"*) cat > {directory}/patch.json ;; esac\n')
                 (directory / "bin" / "gh").chmod(0o755)
+                # No leak check is installed under RUNNER_TEMP here: the step warns and posts
+                # (tests/test_public_text_check.py runs it with one).
+                (directory / "temp").mkdir()
                 environment = {**os.environ, "PATH": f"{directory / 'bin'}:{os.environ['PATH']}", "GH_TOKEN": "x",
-                               "REPO": "o/r", "PR": "8", "COMMENT": "<!-- oss-verify-triage -->\n### Triage\n"}
+                               "REPO": "o/r", "PR": "8", "COMMENT": "<!-- oss-verify-triage -->\n### Triage\n",
+                               "LEAK_CHECK_TOKEN": "", "RUNNER_TEMP": str(directory / "temp"),
+                               "GITHUB_STEP_SUMMARY": os.devnull}
                 run = subprocess.run(["bash", "-e", "-c", matches[0]["run"]], env=environment, capture_output=True,
-                                     text=True)
+                                     text=True, cwd=ROOT)
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertEqual(sorted(p.name for p in directory.glob("*.json")), [sent], existing)
                 self.assertEqual(json.loads((directory / sent).read_text())["body"],
@@ -2956,8 +2966,9 @@ class ReviewJob(unittest.TestCase):
         """The result step, on an execution file whose result carries `output` as its structured output, for a review
         of `kind` (the issue `issue` for an issue); with `retried`, the Review step's attempt gave `output` and failed,
         and "Review again" gave `retried`. The step's RESULT and SESSION are its env's expressions, on the outputs of
-        the attempts that ran. It returns the step's outputs as the runner reads them (the comment and the verdicts are
-        its outputs `comment` and `verdicts`), and keeps the step summary in self.summary, an issue's draft file in
+        the attempts that ran. It returns the step's outputs as the runner reads them, with the review's texts from its
+        record in place of its outputs comment and record, which say only yes (the comment and the verdicts, reasons and
+        change, as the comment job reads them), and keeps the step summary in self.summary, an issue's draft file in
         self.issue_draft, and the directory it ran in in self.ran_in."""
         directory = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, directory)
@@ -2984,6 +2995,12 @@ class ReviewJob(unittest.TestCase):
         self.summary = read(root / "summary")
         self.issue_draft = read(root / "temp" / "issue-draft.md")
         outputs = self.outputs(read(root / "output"))
+        record = read(root / "temp" / "review-record.json")
+        if record is not None:
+            self.assertEqual((outputs.get("comment"), outputs.pop("record", None)), ("yes", "yes"), outputs)
+            kept = json.loads(record)
+            outputs.update({key: kept[key] for key in ("comment", "verdicts", "reasons", "change")
+                            if kept[key] != "" or key in ("comment", "change")})
         return (run, outputs.get("comment"), outputs.get("verdicts"),
                 read(root / "temp" / "held-finding.md"), outputs, read(root / "home" / ".claude" / "ossv-last-review"))
 
@@ -3478,11 +3495,9 @@ class SessionCache(unittest.TestCase):
         review, session, gather = self.jobs["review"], self.jobs["session"], self.jobs["gather"]
         steps = {s.get("name"): s for s in review["steps"] + gather["steps"]}
         enrollment_restore = steps["Restore the last review's session and the head it reviewed"]["with"]
-        keep = steps["Keep this review's session for the next push's review"]
-        # The review job keeps, and the session job saves, the paths the gather job restores: the same paths, so the
-        # same cache version.
+        keep = steps["Store the review's session for the comment job"]
+        # The session job saves the paths the gather job restores: the same paths, so the same cache version.
         _, save = session["steps"]
-        self.assertEqual(keep["with"]["path"], enrollment_restore["path"])
         self.assertEqual(save["with"]["path"], enrollment_restore["path"])
         # Only the session of an enrollment or a change whose review held no finding back is kept: the session holds
         # what the review read, and any run of a pull request can read main's cache.
@@ -3503,37 +3518,47 @@ class SessionCache(unittest.TestCase):
                 self.assertEqual(saved, interpolated(key, {"needs.route.outputs.pr": "7",
                                                            "steps.project.outputs.name": "libreac"}))
 
-    def test_the_session_job_saves_the_artifact_the_review_job_kept_at_the_paths_it_kept(self):
-        """The review job's upload, its output session and the session job's download: the session job saves the one
-        artifact that the review job uploaded, with each file where the save step reads it."""
-        keep = step("review", "Keep this review's session for the next push's review")
-        take = step("session", "Take the session the review job kept")
+    def test_the_session_job_saves_the_artifact_the_comment_job_kept_at_the_paths_it_kept(self):
+        """The comment job's upload, its output session and the session job's download: the session job saves the one
+        artifact that the comment job uploaded, once the public leak check passed it, with each file where the save step
+        reads it."""
+        keep = step("comment", "Keep the review's session for the next push's review")
+        take = step("session", "Take the session the comment job kept")
         save = step("session", "Keep it for the next push's review")
         # upload-artifact leaves out each file and directory whose name starts with a dot unless include-hidden-files
         # is true: the artifact keeps the whole session, whatever names Claude Code gives its files.
         self.assertIs(keep["with"].get("include-hidden-files"), True)
-        # The upload's artifact id, through the review job's output session, is the one artifact the download takes.
-        output = interpolated(self.jobs["review"]["outputs"]["session"],
+        # The upload's artifact id, through the comment job's output session, is the one artifact the download takes.
+        output = interpolated(self.jobs["comment"]["outputs"]["session"],
                               {f"steps.{keep['id']}.outputs.artifact-id": "4242"})
-        self.assertEqual(interpolated(take["with"]["artifact-ids"], {"needs.review.outputs.session": output}), "4242")
+        self.assertEqual(interpolated(take["with"]["artifact-ids"], {"needs.comment.outputs.session": output}), "4242")
         # upload-artifact roots an artifact of several paths at their least common ancestor, and the download puts
-        # that root at its path: each path the review job kept is where the save step reads it.
-        kept = [pathlib.PurePosixPath(path) for path in keep["with"]["path"].split("\n")]
+        # that root at its path: each path the comment job kept is where the save step reads it.
+        kept = [pathlib.PurePosixPath(interpolated(path, {"runner.temp": "/home/runner/work/_temp"}))
+                for path in keep["with"]["path"].split("\n")]
         root = pathlib.PurePosixPath(os.path.commonpath(kept))
         landed = [str(pathlib.PurePosixPath(take["with"]["path"]) / path.relative_to(root)) for path in kept]
         self.assertEqual(landed, save["with"]["path"].split("\n"))
 
-    def test_the_session_job_saves_a_kept_session_whatever_the_review_jobs_result(self):
-        """The session job runs when the review job kept a session (its output session), whether the review job then
+    def comment_kept(self, kind, artifact, comment="success", **results):
+        """The jobs of a writer's `kind` whose review stored its record and session, and whose comment job ended
+        `comment` with its output session `artifact`; `results` gives other jobs' results."""
+        gathered = {"digest": "d" * 64, "screen": "false", "name": "libreac" if kind == "enrollment" else "",
+                    "kind": kind}
+        review = {"comment": "yes", "held_object": "", "record": "review/77/" + "a" * 32,
+                  "session_object": "session/77/" + "a" * 32, "kind": kind}
+        return run_graph(dict(ITEMS[kind], trust="writer"), results={"comment": comment, **results},
+                         outputs={"gather": gathered, "review": review, "comment": {"session": artifact}})
+
+    def test_the_session_job_saves_a_kept_session_whatever_the_comment_jobs_result(self):
+        """The session job runs when the comment job kept a session (its output session), whether the comment job then
         succeeded or failed, and not when it kept none: a step that fails after the upload loses no session."""
         for kind in ("enrollment", "change"):
             for result in ("success", "failure"):
                 for session, runs in (("4242", True), ("", False)):
-                    with self.subTest(kind=kind, review=result, session=session):
-                        review = {"comment": "Thanks.", "held_object": "", "session": session, "kind": kind}
-                        got, _ = run_graph(dict(ITEMS[kind], trust="writer"), results={"review": result},
-                                           outputs={"review": review})
-                        self.assertEqual(got["review"], result)
+                    with self.subTest(kind=kind, comment=result, session=session):
+                        got, _ = self.comment_kept(kind, session, result)
+                        self.assertEqual(got["comment"], result)
                         self.assertEqual(got["session"] != "skipped", runs, got)
 
     # The inputs of the pinned actions/cache/save and actions/cache/restore (v6.1.0) that have a default, and that
@@ -3567,15 +3592,13 @@ class SessionCache(unittest.TestCase):
                 self.assertEqual(restored["path"], saved["path"])
 
     def test_the_collector_collects_the_session_job(self):
-        """When the review job kept a session, the check review jobs asks for the session job: it fails when that job
+        """When the comment job kept a session, the check review jobs asks for the session job: it fails when that job
         failed, and passes when it passed."""
         # GitHub gives a job the results of the jobs it needs alone.
         self.assertIn("session", self.jobs["collect"]["needs"])
-        review = {"comment": "Thanks.", "held_object": "", "session": "4242", "kind": "enrollment"}
         for result, status in (("failure", 1), ("success", 0)):
             with self.subTest(session=result):
-                got, ctx = run_graph(dict(ITEMS["enrollment"], trust="writer"), results={"session": result},
-                                     outputs={"review": review})
+                got, ctx = self.comment_kept("enrollment", "4242", session=result)
                 self.assertEqual(got["session"], result)
                 code, out = required(ctx)
                 self.assertEqual(code, status, out)
