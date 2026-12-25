@@ -369,8 +369,11 @@ name: "Review"
 # without it.
 #
 # The review's session goes from one push to the next in the Actions cache, under the key
-# enroll-review/<pull request>/<project>/<run id>-<attempt>: ~/.claude/projects, where Claude Code keeps its sessions,
-# and ~/.claude/ossv-last-review, one line `session=<id> head=<commit>`. The gather job restores the newest entry of
+# checked/enroll-review/<pull request>/<project>/<run id>-<attempt> (a change's: checked/review-<pull request>-<run
+# id>-<attempt>): ~/.claude/projects, where Claude Code keeps its sessions, and ~/.claude/ossv-last-review, one line
+# `session=<id> head=<commit>`. The prefix checked/ holds only sessions the public leak check passed whole (the session
+# job); the gather job never restores an entry of the prefixes before it, which the workflow saved unchecked, since it
+# puts what it restores in the public artifact review-data. The gather job restores the newest entry of
 # the pull request and project; when the head descends from the commit that session reviewed, and no commit since that
 # commit brings in a commit of the base branch (after a merge of the base, the review is fresh), review-gather writes
 # the diff since then and the review resumes that session (claude --resume <id>, which keeps its id) to review only
@@ -1003,7 +1006,7 @@ jobs:
       HEAD_SHA: ${{ needs.route.outputs.sha }}
       # A change review's session, by pull request; the last `-` keeps one pull request's key from being the start of
       # another's (pull request 1 and pull request 10), which restore-keys would match.
-      CHANGE_KEY: review-${{ needs.route.outputs.pr }}-
+      CHANGE_KEY: checked/review-${{ needs.route.outputs.pr }}-
     outputs:
       digest: ${{ steps.keep.outputs.digest }}
       # true when the screen reads the item first: route's trust is screen, or the review would read text of an
@@ -1105,7 +1108,7 @@ jobs:
       - name: Restore the last review's session and the head it reviewed
         if: steps.project.outputs.kind == 'enrollment'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (sha-pinned)
-        env: {SESSION_KEY: "enroll-review/${{ needs.route.outputs.pr }}/${{ steps.project.outputs.name }}/"}
+        env: {SESSION_KEY: "checked/enroll-review/${{ needs.route.outputs.pr }}/${{ steps.project.outputs.name }}/"}
         with: {path: "~/.claude/projects\n~/.claude/ossv-last-review", key: "${{ env.SESSION_KEY }}${{ github.run_id }}-${{ github.run_attempt }}", restore-keys: "${{ env.SESSION_KEY }}"}
       # A change review that resumes its last session (a later push with no commit of the base since the head that
       # session reviewed) does so for context only: review-gather takes the head that session reviewed
@@ -2678,7 +2681,7 @@ jobs:
       # Kind comes from the review job's output. The review job does not write the cache, so this job selects its key
       # without reading any event data.
       KIND: ${{ needs.review.outputs.kind }}
-      SESSION_KEY: ${{ needs.review.outputs.kind == 'change' && format('review-{0}-', needs.route.outputs.pr) || format('enroll-review/{0}/{1}/', needs.route.outputs.pr, needs.gather.outputs.name) }}
+      SESSION_KEY: ${{ needs.review.outputs.kind == 'change' && format('checked/review-{0}-', needs.route.outputs.pr) || format('checked/enroll-review/{0}/{1}/', needs.route.outputs.pr, needs.gather.outputs.name) }}
     steps:
       - name: Take the session the comment job kept
         continue-on-error: true
