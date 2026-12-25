@@ -302,7 +302,11 @@ name: "Review"
 # issues (the check run, the label and the hold comment). For the approval of held runs and the replay of a merge alone,
 # the comment job makes a second token, which can write the runs of this repository and nothing else. Each job makes its
 # tokens from the App's client id below and its private key, which it reads at run time from Secret Manager
-# (oss-verify-github-app-key), and runs no code of the pull request or the project.
+# (oss-verify-github-app-key), and runs no code of the pull request or the project. Both jobs also read, from Secret
+# Manager, github-read-ossv-leak-check: a GitHub token with contents: read on theorem-labs/agent-infra and
+# theorem-labs/oss-verify-proofs-internal. With it they fetch Theorem's public leak check from agent-infra at the
+# pinned commit, check each file's sha256, and run it, with the held fuzz-target list, over each text before they
+# post it (.github/scripts/public-text-check).
 #
 # This repository stores no long-lived credential for any of that. dispatch://INFRA-3746 (a part of
 # dispatch://INFRA-3369) makes Theorem's identities admit this file, on refs/heads/main and only from its own events
@@ -2062,8 +2066,8 @@ jobs:
       # review-check reads for a reserved choice and for a hold (approval.py's person_approval).
       contents: read
       # Only for the GitHub identity token that Google's federation trades for an access token of
-      # ossv-app-comment@theorem-agent-root, which reads the App's key. It writes with the oss-verify App's token, not
-      # this job's, and runs no code of the pull request.
+      # ossv-app-comment@theorem-agent-root, which reads the App's key and the leak check's read token. It writes with
+      # the oss-verify App's token, not this job's, and runs no code of the pull request.
       id-token: write
     env:
       # The review job's provider, and the account only a job in this environment can act as
