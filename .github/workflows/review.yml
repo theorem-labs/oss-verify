@@ -146,9 +146,9 @@ name: "Review"
 #            for and why, and reviews only the diff since the commit it reviewed then, with one exception: check D3 of
 #            review.md answers each failing result of the Build run's report of the new head. For a change it checks
 #            what review-change.md says, on the pull request's diff and files read as data; on a later push it
-#            resumes the last change review's session for context (key review-<number>), with the head that review
-#            reviewed taken from its review comment only, under the same condition, and judges checks 4 and 5 on the
-#            whole diff again. For
+#            resumes the last change review's session for context (key checked/review-<number>-), with the head that
+#            review reviewed taken from its review comment only, under the same condition, and judges checks 4 and 5
+#            on the whole diff again. For
 #            an issue it drafts the reply as review-issue.md says, from the issue's title, body and comments, read as
 #            data, with no session kept. No job posts the draft, and it is never the public artifact or job summary:
 #            it and what a person decides on it go to the private held-findings bucket
@@ -403,7 +403,7 @@ name: "Review"
 # never a failure, and the next review is then fresh too. A review that holds back a finding (review.md, rule 6) keeps
 # no session, because the session would hold the finding: the next push resumes the last session kept before it, or
 # starts fresh.
-# A change review keeps its session the same way under review-<number>-<run id>-<attempt>, for context only:
+# A change review keeps its session the same way under checked/review-<number>-<run id>-<attempt>, for context only:
 # review-gather takes the commit its last review reviewed from the review comment of that review, never from
 # ossv-last-review, and the review judges checks 4 and 5 on the whole diff again (.github/scripts/review-gather). Of
 # the cached file it takes the session's id, and resumes that session only when the head the file names is the commit
