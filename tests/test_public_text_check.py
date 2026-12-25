@@ -269,6 +269,20 @@ def test_the_pins_name_one_signed_tag_and_four_files():
                                                 "public_leak_check.py"]
 
 
+# The line Theorem's check-public-text prints, from leak-check-v81 on, when it read no held fuzz target list and holds
+# no cached copy (public_leak_check.py, mode_text): the stand-in checker prints the same line. leak-check-v79 printed
+# nothing then, and passed a held name in silence.
+HELD_UNREAD = "LEAK CHECK: no held fuzz target was read: the list could not be read ("
+
+
+def test_the_pin_is_a_tag_that_says_when_it_read_no_held_list():
+    text = SCRIPT.read_text()
+    assert int(re.search(r"(?m)^TAG=leak-check-v([0-9]+)$", text)[1]) >= 81
+    # The script turns that line into the warning (it greps for its words), and the stand-in prints it.
+    [words] = re.findall(r"grep -q '([^']+)'", text)
+    assert words in HELD_UNREAD and HELD_UNREAD in STAND_IN_CHECKER
+
+
 # curl, as the install reaches it: Secret Manager's answer for the read token, and each file of agent-infra's contents
 # from $STAND_IN_FILES/<name>. Each call's arguments go to $CALLS.
 STAND_IN_CURL = r"""#!/usr/bin/env bash
@@ -542,7 +556,8 @@ def test_the_review_job_stores_its_session_in_the_private_bucket(tmp_path):
         assert sorted(m.name for m in kept.getmembers() if m.isfile()) == ["ossv-last-review", "projects/p/s.jsonl"]
 
 
-@pytest.mark.parametrize("case", ["clean", "a credential", "a check that cannot finish", "not a session"])
+@pytest.mark.parametrize("case", ["clean", "a credential", "a check that cannot finish", "no held list read",
+                                  "not a session"])
 def test_the_comment_job_keeps_the_session_only_when_the_check_passed_every_file(gh, tmp_path, case):
     bucket = bucket_bin(tmp_path)
     text = json.dumps({"text": MARKER + (f" {fake_token()}" if case == "a credential" else "")}) + "\n"
@@ -553,6 +568,8 @@ def test_the_comment_job_keeps_the_session_only_when_the_check_passed_every_file
             session.addfile(info, io.BytesIO(data.encode()))
     if case == "a check that cannot finish":
         gh.extra = {"CHECKER_EXIT": "2"}
+    if case == "no held list read":
+        gh.extra = {"CHECKER_HELD_UNREAD": "1"}
     check = step("comment", SESSION_CHECK)
     obj = "held/77/" + "a" * 32 if case == "not a session" else "session/77/" + "a" * 32
     env = gh.env(GCP_ACCESS_TOKEN="gcp", OBJECT=obj, LEAK_CHECK_TOKEN=READ_TOKEN,
