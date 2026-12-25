@@ -20,7 +20,7 @@ import subprocess
 
 import pytest
 
-from test_outside_screen import REVIEW_JOBS, step
+from test_outside_screen import REVIEW_JOBS, as_text, evaluate, step
 from test_review_check import HEAD, POST_STEP, REPO, RUN_URL, StandIn, passing, run_step
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -90,16 +90,28 @@ def gh(tmp_path):
     return Posting(tmp_path)
 
 
-def post_review(gh, kind="change", name="", **env):
-    """The comment job's step POST_STEP for pull request 8 at HEAD, a writer's, whose review passed."""
+def write_record(gh, **texts):
+    """The review's record as the comment job's step "Read the review" leaves it: its comment, verdicts, reasons and
+    change, each the text the step "Post the comment and record the verdict" gives its scripts."""
+    record = {"comment": "One change is needed.\n", "verdicts": "", "reasons": "{}", "change": passing(), **texts}
+    (gh.root / "temp" / "review.json").write_text(json.dumps(record))
+
+
+def post_review(gh, kind="change", name="", read=False, **env):
+    """The comment job's step POST_STEP for pull request 8 at HEAD, a writer's, whose review passed. REVIEW, VERDICTS,
+    REASONS and CHANGE in `env` go into the review's record, as the step reads them; with `read`, the record that the
+    step "Read the review" left stays as it is."""
     gh.serve(f"repos/{REPO}/pulls/8", {"number": 8, "user": {"login": "sjawhar-agent[bot]", "type": "Bot"},
                                         "head": {"sha": HEAD}})
     gh.serve(f"repos/{REPO}/issues/8/comments", [])
     gh.serve(f"repos/{REPO}/check-runs", {"id": 1})
     gh.serve(f"repos/{REPO}/issues/comments/1", {"html_url": f"https://github.com/{REPO}/pull/8#issuecomment-1"})
-    given = {"PR": "8", "HEAD_SHA": HEAD, "RUN_URL": RUN_URL, "REVIEW": "One change is needed.\n", "VERDICTS": "",
-             "REASONS": "{}", "CHANGE": passing(), "OUTSIDE": "0" if kind == "enrollment" else "", "NAME": name,
-             "CHECKS": "", "SCREENED": "", "TRUST": "writer", "FREE": "", "GATHER_RESULT": "success",
+    pairs = (("comment", "REVIEW"), ("verdicts", "VERDICTS"), ("reasons", "REASONS"), ("change", "CHANGE"))
+    texts = {key: env.pop(variable) for key, variable in pairs if variable in env}
+    if not read:
+        write_record(gh, **texts)
+    given = {"PR": "8", "HEAD_SHA": HEAD, "RUN_URL": RUN_URL, "OUTSIDE": "0" if kind == "enrollment" else "",
+             "NAME": name, "CHECKS": "", "SCREENED": "", "TRUST": "writer", "FREE": "", "GATHER_RESULT": "success",
              "SCREEN_RESULT": "skipped", "SCREEN_VERDICT": "", "REVIEW_RESULT": "success", "HELD": "false",
              "HOLD_RESULT": "skipped", "CRITICALITY_SCORE": "", "OSS_FUZZ": "", "SIZES": "",
              "LEAK_CHECK_TOKEN": READ_TOKEN, **env}
@@ -355,3 +367,123 @@ def test_the_install_keeps_every_token_out_of_arguments(tmp_path):
     for secret in (env["GCP_ACCESS_TOKEN"], READ_TOKEN):
         assert secret not in text
     assert (tmp_path / "temp" / "leak-check" / "public_leak_check.py").exists()
+
+
+# The review's text reaches the comment job through the private bucket, never through what the public log shows: GitHub's
+# runner prints a step's env, its with: and its script before the step runs, whatever the leak check then decides.
+# A step's env or script that interpolates one of these outputs whole; a comparison such as collect's
+# `needs.review.outputs.comment != ''` gives only true or false.
+REVIEW_TEXT = re.compile(r"\$\{\{\s*needs\.review\.outputs\.(?:comment|verdicts|reasons|change)\s*\}\}")
+RESULT_STEP = "Keep the draft, and the held finding apart from it"
+STORE_STEP = "Store the review for the comment job"
+READ_STEP = "Read the review"
+
+
+def test_no_step_takes_the_reviews_text_into_what_the_log_shows():
+    found = [f"{name}: {s.get('name') or s.get('uses')}" for name, job in REVIEW_JOBS.items()
+             for s in job.get("steps") or []
+             if REVIEW_TEXT.search(json.dumps([job.get("env"), s.get("env"), s.get("with"), s.get("run")]))]
+    assert found == []
+
+
+def keep_result(root, output, kind="change"):
+    """The review job's result step on a review of `kind` whose structured output is `output`: what it wrote to
+    GITHUB_OUTPUT, and its record of the review."""
+    result = step("review", RESULT_STEP)
+    for name in ("temp", "home"):
+        (root / name).mkdir(parents=True, exist_ok=True)
+    execution = root / "execution.json"
+    execution.write_text(json.dumps([{"type": "result", "subtype": "success", "structured_output": output}]))
+    ctx = {"steps.review.outputs.execution_file": str(execution), "steps.review.outputs.session_id": "s"}
+    written = root / "output"
+    written.write_text("")
+    run = subprocess.run(["bash", "-e", "-c", result["run"]], cwd=root, capture_output=True, text=True, timeout=60,
+                         env={**os.environ, "HOME": str(root / "home"), "RUNNER_TEMP": str(root / "temp"),
+                              "GITHUB_OUTPUT": str(written), "RESULT": as_text(evaluate(result["env"]["RESULT"], ctx)),
+                              "SESSION": as_text(evaluate(result["env"]["SESSION"], ctx)), "HEAD_SHA": HEAD,
+                              "KIND": kind, "ISSUE": "", "GITHUB_STEP_SUMMARY": os.devnull})
+    assert run.returncode == 0, run.stdout + run.stderr
+    return written.read_text(), root / "temp" / "review-record.json"
+
+
+MARKER = "This sentence is the review's own text."
+
+
+@pytest.mark.parametrize("kind", ["change", "enrollment"])
+def test_the_review_jobs_outputs_hold_no_text_of_the_review(tmp_path, kind):
+    choice = {"check": "5", "choice": MARKER, "reserved": False, "basis": MARKER}
+    output = {"comment": f"{MARKER}\n", "verdicts": {"A1": "fail"}, "reasons": {"A1": MARKER},
+              "change": {"verdicts": {str(n): "pass" for n in range(1, 6)}, "choices": [choice]}}
+    if kind == "change":
+        output = {"comment": f"{MARKER}\n", "verdicts": {str(n): "pass" for n in range(1, 6)}, "choices": [choice]}
+    written, record = keep_result(tmp_path, output, kind)
+    assert MARKER not in written
+    assert re.search(r"(?m)^comment=yes$", written) and re.search(r"(?m)^record=yes$", written), written
+    kept = json.loads(record.read_text())
+    assert sorted(kept) == ["change", "comment", "reasons", "verdicts"]
+    assert kept["comment"] == f"{MARKER}\n" and MARKER in kept["change"]
+    assert (MARKER in kept["reasons"]) == (kind == "enrollment")
+
+
+# curl as the store and the read reach the bucket: an upload keeps its body, and a read of the object gives it back.
+STAND_IN_BUCKET = r"""#!/usr/bin/env bash
+out= data= url=
+while [ $# -gt 0 ]; do
+  case $1 in -o) out=$2; shift 2 ;; --data-binary) data=${2#@}; shift 2 ;; -H|--max-time|-X) shift 2 ;;
+    -*) shift ;; *) url=$1; shift ;; esac
+done
+printf '%s\n' "$url" >> "$BUCKET/urls"
+case $url in
+  https://storage.googleapis.com/upload/storage/v1/b/theorem-agent-infra-oss-verify-held-findings/o\?*)
+    cp "$data" "$BUCKET/object"; echo '{"generation":"1761500000000000"}' ;;
+  https://storage.googleapis.com/storage/v1/b/theorem-agent-infra-oss-verify-held-findings/o/*\?alt=media)
+    [ -f "$BUCKET/object" ] || exit 22
+    if [ -n "$out" ]; then cp "$BUCKET/object" "$out"; else cat "$BUCKET/object"; fi ;;
+  *) exit 7 ;;
+esac
+"""
+
+
+def test_the_review_goes_to_the_comment_job_through_the_private_bucket(gh, tmp_path):
+    bucket = tmp_path / "bucket"
+    (bucket / "bin").mkdir(parents=True)
+    (bucket / "bin" / "curl").write_text(STAND_IN_BUCKET)
+    (bucket / "bin" / "curl").chmod(0o755)
+    path = f"{bucket / 'bin'}{os.pathsep}{os.environ['PATH']}"
+    output = {"comment": f"{MARKER}\n", "verdicts": {str(n): "pass" for n in range(1, 6)}, "choices": []}
+    _, record = keep_result(tmp_path / "review-job", output)
+    # The review job stores its record, and outputs only the object's name.
+    store = step("review", STORE_STEP)
+    assert set(store["env"]) == {"GCP_ACCESS_TOKEN", "RUN_ID", "RUN_URL"}
+    stored = tmp_path / "stored"
+    run = subprocess.run(["bash", "-e", "-c", store["run"]], cwd=ROOT, capture_output=True, text=True, timeout=60,
+                         env={**os.environ, "PATH": path, "BUCKET": str(bucket), "GCP_ACCESS_TOKEN": "gcp",
+                              "RUN_ID": "77", "RUN_URL": RUN_URL, "PR": "8", "HEAD_SHA": HEAD, "NAME": "",
+                              "RUNNER_TEMP": str(tmp_path / "review-job" / "temp"), "GITHUB_OUTPUT": str(stored)})
+    assert run.returncode == 0, run.stdout + run.stderr
+    [name] = re.findall(r"(?m)^object=(review/77/[0-9a-f]{32})$", stored.read_text())
+    assert MARKER not in stored.read_text() + run.stdout + run.stderr
+    # The comment job reads it into its runner's temporary directory.
+    read = step("comment", READ_STEP)
+    assert read["env"] == {"GCP_ACCESS_TOKEN": "${{ steps.gcp.outputs.access_token }}",
+                           "OBJECT": "${{ needs.review.outputs.record }}"}
+    run = subprocess.run(["bash", "-e", "-c", read["run"]], cwd=ROOT, capture_output=True, text=True, timeout=60,
+                         env={**os.environ, "PATH": path, "BUCKET": str(bucket), "GCP_ACCESS_TOKEN": "gcp",
+                              "OBJECT": name, "RUNNER_TEMP": str(gh.root / "temp")})
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert MARKER not in run.stdout + run.stderr
+    assert json.loads((gh.root / "temp" / "review.json").read_text()) == json.loads(record.read_text())
+    # The step that posts takes the comment from it.
+    code, out = post_review(gh, read=True)
+    assert code == 0, out
+    [comment] = [body["body"] for method, endpoint, body in gh.writes() if endpoint.endswith("/comments")]
+    assert MARKER in comment
+
+
+def test_the_read_takes_only_a_review_object_of_this_bucket(gh, tmp_path):
+    read = step("comment", READ_STEP)
+    for name in ("held/77/" + "a" * 32, "review/77/../held/x", "review/77/" + "a" * 32 + "\nx"):
+        run = subprocess.run(["bash", "-e", "-c", read["run"]], cwd=ROOT, capture_output=True, text=True, timeout=60,
+                             env={**os.environ, "GCP_ACCESS_TOKEN": "gcp", "OBJECT": name,
+                                  "RUNNER_TEMP": str(gh.root / "temp")})
+        assert run.returncode != 0 and not (gh.root / "temp" / "review.json").exists(), name

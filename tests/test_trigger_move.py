@@ -4317,10 +4317,13 @@ class FirstRunArtifact(Stand):
                         "needs.gather.outputs.name": "x", "needs.gather.outputs.outside": "0",
                         "needs.screen.result": "success",
                         "needs.screen.outputs.verdict": "clean", "needs.screen.outputs.checks": "claude",
-                        "needs.review.result": "success", "needs.review.outputs.comment": "Thanks.\n",
-                        "needs.review.outputs.verdicts": json.dumps({check: "pass" for check in ids}),
-                        "needs.review.outputs.reasons": "{}", "needs.review.outputs.held_object": "",
+                        "needs.review.result": "success", "needs.review.outputs.comment": "yes",
+                        "needs.review.outputs.held_object": "",
                         "needs.hold.result": "success", "steps.app.outputs.token": APP_TOKEN})
+            # The review's record, as the step "Read the review" leaves it in the runner's temporary directory.
+            (self.temp / "review.json").write_text(json.dumps(
+                {"comment": "Thanks.\n", "verdicts": json.dumps({check: "pass" for check in ids}), "reasons": "{}",
+                 "change": ""}))
             since = len(self.calls())
             rc, log, _ = self.run_step(review, "comment", self.POST, ctx, tree, given={
                 "SCREENED": "claude", "HELD": "false", "RECORD": "true", "APPROVE": "false", "HOLDING": "false"})
@@ -6284,7 +6287,9 @@ class ReviewThatPasses(Stand):
         rc, log, kept = self.run_step(review, "review", "Keep the draft, and the held finding apart from it", ctx,
                                       self.temp, evaluate=evaluate)
         self.assertEqual(rc, 0, log)
-        self.assertEqual((kept["comment"], json.loads(kept["verdicts"]), json.loads(kept["reasons"])),
+        record = json.loads((self.temp / "review-record.json").read_text())
+        self.assertEqual((kept["comment"], kept["record"]), ("yes", "yes"), log)
+        self.assertEqual((record["comment"], json.loads(record["verdicts"]), json.loads(record["reasons"])),
                          (self.COMMENT, {check: "pass" for check in ids}, {}), log)
 
 

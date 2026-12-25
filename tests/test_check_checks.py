@@ -1027,6 +1027,11 @@ class PostingStep(Runner):
                  "SCREEN_VERDICT": "", "REVIEW_RESULT": "success", "HELD": "false", "HOLD_RESULT": "success",
                  "CRITICALITY_SCORE": "", "OSS_FUZZ": "", "SIZES": "", "LEAK_CHECK_TOKEN": ""}
         given.update(env)
+        # The review's texts reach the step through the record the step "Read the review" leaves, not its env.
+        texts = {key: given.pop(key) for key in ("REVIEW", "VERDICTS", "REASONS", "CHANGE")}
+        (self.temp / "review.json").write_text(json.dumps(
+            {"comment": texts["REVIEW"], "verdicts": texts["VERDICTS"], "reasons": texts["REASONS"],
+             "change": texts["CHANGE"]}))
         needs = {"needs.route.outputs.kind": kind, "needs.route.outputs.trust": given["TRUST"],
                  "needs.route.outputs.held": "false", "needs.gather.outputs.name": name,
                  "needs.review.result": given["REVIEW_RESULT"], "needs.screen.result": given["SCREEN_RESULT"],
@@ -2961,8 +2966,9 @@ class ReviewJob(unittest.TestCase):
         """The result step, on an execution file whose result carries `output` as its structured output, for a review
         of `kind` (the issue `issue` for an issue); with `retried`, the Review step's attempt gave `output` and failed,
         and "Review again" gave `retried`. The step's RESULT and SESSION are its env's expressions, on the outputs of
-        the attempts that ran. It returns the step's outputs as the runner reads them (the comment and the verdicts are
-        its outputs `comment` and `verdicts`), and keeps the step summary in self.summary, an issue's draft file in
+        the attempts that ran. It returns the step's outputs as the runner reads them, with the review's texts from its
+        record in place of its outputs comment and record, which say only yes (the comment and the verdicts, reasons and
+        change, as the comment job reads them), and keeps the step summary in self.summary, an issue's draft file in
         self.issue_draft, and the directory it ran in in self.ran_in."""
         directory = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, directory)
@@ -2989,6 +2995,12 @@ class ReviewJob(unittest.TestCase):
         self.summary = read(root / "summary")
         self.issue_draft = read(root / "temp" / "issue-draft.md")
         outputs = self.outputs(read(root / "output"))
+        record = read(root / "temp" / "review-record.json")
+        if record is not None:
+            self.assertEqual((outputs.get("comment"), outputs.get("record")), ("yes", "yes"), outputs)
+            kept = json.loads(record)
+            outputs.update({key: kept[key] for key in ("comment", "verdicts", "reasons", "change")
+                            if kept[key] != "" or key in ("comment", "change")})
         return (run, outputs.get("comment"), outputs.get("verdicts"),
                 read(root / "temp" / "held-finding.md"), outputs, read(root / "home" / ".claude" / "ossv-last-review"))
 
