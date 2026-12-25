@@ -9,6 +9,7 @@ a fake GitHub token made at run time, so no file holds one), exit 0 passes any o
 could not finish."""
 import base64
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -17,6 +18,7 @@ import re
 import shutil
 import string
 import subprocess
+import tarfile
 
 import pytest
 
@@ -252,7 +254,8 @@ def test_each_job_installs_the_check_before_it_posts_and_gives_its_token():
 def script(tmp_path, *args, **env):
     run = subprocess.run([str(SCRIPT), *args], capture_output=True, text=True, timeout=120, cwd=tmp_path,
                          env={**os.environ, "RUNNER_TEMP": str(tmp_path / "temp"),
-                              "GITHUB_OUTPUT": str(tmp_path / "output"), "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+                              "GITHUB_OUTPUT": str(tmp_path / "output"),
+                              "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
                               **env})
     return run.returncode, run.stdout + run.stderr
 
@@ -369,8 +372,9 @@ def test_the_install_keeps_every_token_out_of_arguments(tmp_path):
     assert (tmp_path / "temp" / "leak-check" / "public_leak_check.py").exists()
 
 
-# The review's text reaches the comment job through the private bucket, never through what the public log shows: GitHub's
-# runner prints a step's env, its with: and its script before the step runs, whatever the leak check then decides.
+# The review's text reaches the comment job through the private bucket, never through what the public log shows:
+# GitHub's runner prints a step's env, its with: and its script before the step runs, whatever the leak check then
+# decides.
 # A step's env or script that interpolates one of these outputs whole; a comparison such as collect's
 # `needs.review.outputs.comment != ''` gives only true or false.
 REVIEW_TEXT = re.compile(r"\$\{\{\s*needs\.review\.outputs\.(?:comment|verdicts|reasons|change)\s*\}\}")
@@ -487,3 +491,86 @@ def test_the_read_takes_only_a_review_object_of_this_bucket(gh, tmp_path):
                              env={**os.environ, "GCP_ACCESS_TOKEN": "gcp", "OBJECT": name,
                                   "RUNNER_TEMP": str(gh.root / "temp")})
         assert run.returncode != 0 and not (gh.root / "temp" / "review.json").exists(), name
+
+
+# The review's session (Claude Code's transcript) holds the review's text too. It goes from the review job to the
+# private bucket, and reaches the public artifact that the session job saves in the cache only from the comment job,
+# once the public leak check finished and passed every file of it.
+SESSION_STORE = "Store the review's session for the comment job"
+SESSION_CHECK = "Read the review's session and check it"
+SESSION_KEEP = "Keep the review's session for the next push's review"
+
+
+def test_the_session_reaches_a_public_artifact_only_after_the_check_passed_it():
+    uploads = [(name, s.get("name")) for name, job in REVIEW_JOBS.items() for s in job.get("steps") or []
+               if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+               and ".claude" in str((s.get("with") or {}).get("path", "")) + str(s.get("name"))
+               or s.get("name") == SESSION_KEEP]
+    assert uploads == [("comment", SESSION_KEEP)]
+    assert step("comment", SESSION_KEEP)["if"] == "steps.session-check.outcome == 'success'"
+    check = step("comment", SESSION_CHECK)
+    assert check.get("continue-on-error") is True and check["env"].get("MUST_FINISH") == "1"
+    assert REVIEW_JOBS["session"]["steps"][0]["with"]["artifact-ids"] == "${{ needs.comment.outputs.session }}"
+
+
+def bucket_bin(tmp_path):
+    bucket = tmp_path / "bucket"
+    (bucket / "bin").mkdir(parents=True)
+    (bucket / "bin" / "curl").write_text(STAND_IN_BUCKET)
+    (bucket / "bin" / "curl").chmod(0o755)
+    return bucket
+
+
+def test_the_review_job_stores_its_session_in_the_private_bucket(tmp_path):
+    bucket = bucket_bin(tmp_path)
+    claude = tmp_path / "home" / ".claude"
+    (claude / "projects" / "p").mkdir(parents=True)
+    (claude / "projects" / "p" / "s.jsonl").write_text(json.dumps({"text": MARKER}) + "\n")
+    (claude / "ossv-last-review").write_text(f"session=s head={HEAD}\n")
+    (tmp_path / "temp").mkdir()
+    store = step("review", SESSION_STORE)
+    assert set(store["env"]) == {"GCP_ACCESS_TOKEN", "RUN_ID"}
+    written = tmp_path / "output"
+    run = subprocess.run(["bash", "-e", "-c", store["run"]], cwd=ROOT, capture_output=True, text=True, timeout=60,
+                         env={**os.environ, "PATH": f"{bucket / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                              "BUCKET": str(bucket), "HOME": str(tmp_path / "home"), "GCP_ACCESS_TOKEN": "gcp",
+                              "RUN_ID": "77", "RUNNER_TEMP": str(tmp_path / "temp"), "GITHUB_OUTPUT": str(written)})
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert re.fullmatch(r"object=session/77/[0-9a-f]{32}\n", written.read_text()), written.read_text()
+    assert MARKER not in written.read_text() + run.stdout + run.stderr
+    with tarfile.open(bucket / "object") as kept:
+        assert sorted(m.name for m in kept.getmembers() if m.isfile()) == ["ossv-last-review", "projects/p/s.jsonl"]
+
+
+@pytest.mark.parametrize("case", ["clean", "a credential", "a check that cannot finish", "not a session"])
+def test_the_comment_job_keeps_the_session_only_when_the_check_passed_every_file(gh, tmp_path, case):
+    bucket = bucket_bin(tmp_path)
+    text = json.dumps({"text": MARKER + (f" {fake_token()}" if case == "a credential" else "")}) + "\n"
+    with tarfile.open(bucket / "object", "w:gz") as session:
+        for name, data in (("projects/p/s.jsonl", text), ("ossv-last-review", f"session=s head={HEAD}\n")):
+            info = tarfile.TarInfo(name)
+            info.size = len(data.encode())
+            session.addfile(info, io.BytesIO(data.encode()))
+    if case == "a check that cannot finish":
+        gh.extra = {"CHECKER_EXIT": "2"}
+    check = step("comment", SESSION_CHECK)
+    obj = "held/77/" + "a" * 32 if case == "not a session" else "session/77/" + "a" * 32
+    env = gh.env(GCP_ACCESS_TOKEN="gcp", OBJECT=obj, LEAK_CHECK_TOKEN=READ_TOKEN,
+                 MUST_FINISH=check["env"]["MUST_FINISH"], BUCKET=str(bucket))
+    env["PATH"] = f"{bucket / 'bin'}{os.pathsep}{env['PATH']}"
+    run = subprocess.run(["bash", "-e", "-c", check["run"]], cwd=ROOT, capture_output=True, text=True, timeout=120,
+                         env=env)
+    passed = run.returncode == 0
+    assert passed == (case == "clean"), run.stdout + run.stderr
+    keep = step("comment", SESSION_KEEP)
+    assert bool(evaluate(keep["if"], {"steps.session-check.outcome": "success" if passed else "failure"})) == passed
+    if case != "not a session":
+        assert gh.checks(), "the check did not run over the session"
+        assert MARKER in gh.seen.read_text()
+    assert MARKER not in run.stdout + run.stderr
+
+
+def test_must_finish_makes_a_check_that_could_not_finish_fail(tmp_path):
+    (tmp_path / "text").write_text("x\n")
+    code, out = script(tmp_path, "check", "the session", str(tmp_path / "text"), MUST_FINISH="1")
+    assert code == 2 and "::warning::LEAK CHECK DID NOT FINISH: the check is not installed in this job." in out, out
