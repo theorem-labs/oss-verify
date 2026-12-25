@@ -286,7 +286,8 @@ def post(gh, change="", kind="change", head=HEAD, pr_head=None, name="", **env):
              "REASONS": "{}", "CHANGE": change, "OUTSIDE": "0" if kind == "enrollment" else "", "NAME": name,
              "CHECKS": "", "SCREENED": "", "TRUST": "writer", "FREE": "", "GATHER_RESULT": "success",
              "SCREEN_RESULT": "skipped", "SCREEN_VERDICT": "", "REVIEW_RESULT": "success", "HELD": "false",
-             "HOLD_RESULT": "skipped", "CRITICALITY_SCORE": "", "OSS_FUZZ": "", "SIZES": "", **env}
+             "HOLD_RESULT": "skipped", "CRITICALITY_SCORE": "", "OSS_FUZZ": "", "SIZES": "", "LEAK_CHECK_TOKEN": "",
+             **env}
     needs = {"needs.route.outputs.kind": kind, "needs.route.outputs.trust": given["TRUST"],
              "needs.route.outputs.held": "false", "needs.gather.outputs.name": name,
              "needs.review.result": given["REVIEW_RESULT"], "needs.screen.result": given["SCREEN_RESULT"],

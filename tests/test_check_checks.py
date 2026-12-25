@@ -1025,7 +1025,7 @@ class PostingStep(Runner):
                  "CHECKS": "### new report\n" if kind == "enrollment" else "", "SCREENED": "",
                  "TRUST": "writer", "FREE": "", "GATHER_RESULT": "success", "SCREEN_RESULT": "skipped",
                  "SCREEN_VERDICT": "", "REVIEW_RESULT": "success", "HELD": "false", "HOLD_RESULT": "success",
-                 "CRITICALITY_SCORE": "", "OSS_FUZZ": "", "SIZES": ""}
+                 "CRITICALITY_SCORE": "", "OSS_FUZZ": "", "SIZES": "", "LEAK_CHECK_TOKEN": ""}
         given.update(env)
         needs = {"needs.route.outputs.kind": kind, "needs.route.outputs.trust": given["TRUST"],
                  "needs.route.outputs.held": "false", "needs.gather.outputs.name": name,
@@ -1324,10 +1324,15 @@ class PostingStep(Runner):
                     f'  *"--method POST"*) cat > {directory}/post.json ;;\n'
                     f'  *"--method PATCH"*) cat > {directory}/patch.json ;; esac\n')
                 (directory / "bin" / "gh").chmod(0o755)
+                # No leak check is installed under RUNNER_TEMP here: the step warns and posts
+                # (tests/test_public_text_check.py runs it with one).
+                (directory / "temp").mkdir()
                 environment = {**os.environ, "PATH": f"{directory / 'bin'}:{os.environ['PATH']}", "GH_TOKEN": "x",
-                               "REPO": "o/r", "PR": "8", "COMMENT": "<!-- oss-verify-triage -->\n### Triage\n"}
+                               "REPO": "o/r", "PR": "8", "COMMENT": "<!-- oss-verify-triage -->\n### Triage\n",
+                               "LEAK_CHECK_TOKEN": "", "RUNNER_TEMP": str(directory / "temp"),
+                               "GITHUB_STEP_SUMMARY": os.devnull}
                 run = subprocess.run(["bash", "-e", "-c", matches[0]["run"]], env=environment, capture_output=True,
-                                     text=True)
+                                     text=True, cwd=ROOT)
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertEqual(sorted(p.name for p in directory.glob("*.json")), [sent], existing)
                 self.assertEqual(json.loads((directory / sent).read_text())["body"],

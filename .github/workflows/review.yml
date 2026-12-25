@@ -189,6 +189,10 @@ name: "Review"
 #            the triage comment starts with its own marker; an enrollment's comment then gives the fixed first
 #            sentence of the check run's conclusion, and a change's the title of its check run review
 #            (.github/scripts/review-body).
+#            Before it posts any of them, the step runs Theorem's public leak check over the comment and every string
+#            of each check run (.github/scripts/public-text-check, dispatch://INFRA-9191): a credential, a customer's
+#            name or private code posts none of them and fails the step; a check that cannot finish posts them with a
+#            warning in the log and the step summary.
 #            For every pull request it reviews or holds, the same step, or the hold's step, also posts the check run
 #            review on the head the run reviewed (.github/scripts/review-check), which R14 of
 #            dispatch://INFRA-5359/spec has main's ruleset require from this App, once agent-infra's github/ program
@@ -241,8 +245,9 @@ name: "Review"
 #            validate and the checklist. The full table, for Theorem's reviewers, is this job's summary: it adds the
 #            project's standing, stars and forks, outside participants, criticality score, OSS-Fuzz, .oss-verify/ in
 #            its repository and its status in the proofs index. Both inform the review and decide nothing.
-#   triage   does nothing but post the text triage-gather produced, or update the one already there, as the oss-verify
-#            App, with an installation token that can write pull requests in this repository only.
+#   triage   posts the text triage-gather produced, or updates the one already there, as the oss-verify App, with an
+#            installation token that can write pull requests in this repository only, once the public leak check
+#            passes it, as the comment job's posts.
 #   collect  always runs, last, and reports the check review jobs (below).
 #
 # collect, the check review jobs, runs .github/scripts/collect on every run, after all the other jobs whatever their
@@ -2139,6 +2144,17 @@ jobs:
           permission-pull-requests: write
           permission-issues: write
 
+      # Theorem's public leak check, which the step "Post the comment and record the verdict" runs over the exact text of
+      # the review's comment and check runs before it posts them (.github/scripts/public-text-check): a finding posts
+      # none of them and fails the step, and a check that cannot finish posts with a warning. This step never fails;
+      # what it could not do, the check says. A refresh posts the App's own record, which holds no text of the review.
+      - name: Install the public leak check
+        id: leak-check
+        if: env.APPROVE != 'true' && (env.RECORD == 'true' || (env.KIND == 'change' && env.HOLDING != 'true'))
+        env:
+          GCP_ACCESS_TOKEN: ${{ steps.gcp.outputs.access_token }}
+        run: .github/scripts/public-text-check install
+
       # A token of its own, with actions: write alone, made only when the screen passed a held head (APPROVE) or for
       # the replay of a merge (REPLAY). The App's configuration has actions: write (gh api apps/oss-verify), but
       # whether its installation accepted it is not known before the first approval or replay. A refusal fails this
@@ -2349,6 +2365,8 @@ jobs:
           REPO: ${{ github.repository }}
           PR: ${{ needs.route.outputs.pr }}
           HEAD_SHA: ${{ needs.route.outputs.sha }}
+          # The public leak check's read of the held fuzz targets (the step "Install the public leak check").
+          LEAK_CHECK_TOKEN: ${{ steps.leak-check.outputs.token }}
           # The check run's details_url: this run.
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           # The review's comment, and an enrollment's verdicts and their reasons (the review job's outputs).
@@ -2432,16 +2450,29 @@ jobs:
           # The check run review, before anything is posted: review-check reads CHANGE, OUTSIDE and NAME, and the
           # pull request's reviews for a choice reserved for a person and, with HOLD, for the hold.
           check=$(HOLD=$hold JOB=$job .github/scripts/review-check)
+          # Each text this step posts goes through the public leak check before anything is posted: the strings of each
+          # check run as GitHub shows them, and the comment. A finding posts none of them and fails the step. The
+          # links that go into the check run review's summary below are this run's address and the comment's.
+          jq -r '.. | strings' <<< "$check" > "$RUNNER_TEMP/check.txt"
+          texts=("$RUNNER_TEMP/check.txt")
+          if [ "$RECORD" = true ]; then
+            jq -r '.. | strings' <<< "$verdict" > "$RUNNER_TEMP/verdict.txt"
+            texts+=("$RUNNER_TEMP/verdict.txt")
+          fi
+          if [ -z "$hold" ] && [ "$current" = "$HEAD_SHA" ]; then
+            rules=review-change.md
+            [ "$RECORD" != true ] || rules=review.md
+            CONCLUSION=$conclusion RULES=$rules TITLE=$(jq -r .output.title <<< "$check") .github/scripts/review-body \
+              > "$RUNNER_TEMP/comment.md"
+            texts+=("$RUNNER_TEMP/comment.md")
+          fi
+          .github/scripts/public-text-check check "the review's comment and check runs" "${texts[@]}"
           url=""
           if [ -n "$hold" ]; then
             echo "No comment: the review gave no verdicts ($hold${job:+, the $job job}), and an earlier comment stays."
           elif [ "$current" != "$HEAD_SHA" ]; then
             echo "The pull request's head is now $current, not $HEAD_SHA: the run of $current posts the comment."
           else
-            rules=review-change.md
-            [ "$RECORD" != true ] || rules=review.md
-            CONCLUSION=$conclusion RULES=$rules TITLE=$(jq -r .output.title <<< "$check") .github/scripts/review-body \
-              > "$RUNNER_TEMP/comment.md"
             # Ours is the oss-verify App's comment that starts with the marker.
             existing=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
               --jq '.[] | select(.user.login == "oss-verify[bot]" and (.body | startswith("<!-- oss-verify-review -->"))) | .id')
@@ -2567,13 +2598,14 @@ jobs:
     # that token from the App's client id and its private key, which it reads at run time from Secret Manager
     # (oss-verify-github-app-key in theorem-agent-infra), signing in with this job's GitHub identity token by Google
     # workload identity federation (Theorem's infrastructure code). This repository stores no copy of the key. It
-    # does nothing but post that text, and runs no code of the pull request.
+    # does nothing but post that text, after Theorem's public leak check passes it (.github/scripts/public-text-check,
+    # main's), and runs no code of the pull request.
     needs: [route, triage-gather]
     if: >-
       needs.triage-gather.outputs.comment != ''
       && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 5
     # The GitHub Environment is what gets this job the App's key and keeps it from every other job: its identity
     # token carries an `environment` claim, and only a token with that claim may act as ossv-app-comment, the
     # dedicated reader of the key for these jobs (Theorem's infrastructure code). Its one protection rule is
@@ -2590,9 +2622,11 @@ jobs:
       group: review-triage-${{ needs.route.outputs.pr }}
       cancel-in-progress: true
     permissions:
+      # Only for the checkout of .github/scripts, main's (public-text-check).
+      contents: read
       # Only for the GitHub identity token that Google's federation trades for an access token of
-      # ossv-app-comment@theorem-agent-root, which reads the App's key. This job posts text and runs no code of the
-      # pull request.
+      # ossv-app-comment@theorem-agent-root, which reads the App's key and the leak check's read token. This job posts
+      # text and runs no code of the pull request.
       id-token: write
     env:
       # Theorem's Google project, as Theorem's infrastructure code declares them. Public identifiers, not
@@ -2601,6 +2635,11 @@ jobs:
       GCP_WORKLOAD_IDENTITY_PROVIDER: projects/844532188053/locations/global/workloadIdentityPools/github/providers/github-ossv
       GCP_SERVICE_ACCOUNT: ossv-app-comment@theorem-agent-root.iam.gserviceaccount.com
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
       - name: Sign in to Google Cloud
         id: gcp
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0 (sha-pinned)
@@ -2640,13 +2679,24 @@ jobs:
           private-key: ${{ steps.key.outputs.key }}
           permission-pull-requests: write
 
+      # As in the comment job: it never fails, and what it could not do, the check says.
+      - name: Install the public leak check
+        id: leak-check
+        env:
+          GCP_ACCESS_TOKEN: ${{ steps.gcp.outputs.access_token }}
+        run: .github/scripts/public-text-check install
+
       - name: Post the comment, or update the one already there
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           REPO: ${{ github.repository }}
           PR: ${{ needs.route.outputs.pr }}
           COMMENT: ${{ needs.triage-gather.outputs.comment }}
+          LEAK_CHECK_TOKEN: ${{ steps.leak-check.outputs.token }}
         run: |
+          # The exact comment goes through the public leak check first: a finding posts nothing and fails the step.
+          printf '%s' "$COMMENT" > "$RUNNER_TEMP/triage.md"
+          .github/scripts/public-text-check check "the triage comment" "$RUNNER_TEMP/triage.md"
           # Ours is the oss-verify App's comment that starts with the marker.
           existing=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
             --jq '.[] | select(.user.login == "oss-verify[bot]" and (.body | startswith("<!-- oss-verify-triage -->"))) | .id')

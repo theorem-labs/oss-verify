@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# Copyright 2026 Theorem Labs, PBC
+# SPDX-License-Identifier: Apache-2.0
+#
+# The public leak check before review.yml posts a text to this public repository (dispatch://INFRA-9191): Theorem's
+# check-public-text, from theorem-labs/agent-infra at the signed tag TAG below, over the exact text of each post.
+#
+#   GCP_ACCESS_TOKEN=<ossv-app-comment's access token> .github/scripts/public-text-check install
+#   LEAK_CHECK_TOKEN=<install's output token> .github/scripts/public-text-check check <what> <file>...
+#
+# install reads the GitHub token in Secret Manager github-read-ossv-leak-check (contents: read on agent-infra, for the
+# checker, and on oss-verify-proofs-internal, for the list of held fuzz targets), fetches the checker's files at TAG's
+# commit into $RUNNER_TEMP/leak-check, and keeps them only when each has the sha256 that TAG's signed message lists. It
+# masks the token and gives it as its output token. It exits 0 whatever happens: what it could not do goes to
+# $RUNNER_TEMP/leak-check/why, and every check of the job then says it.
+#
+# check runs check-public-text over the files, which hold exactly the text the step posts next, with the token in
+# GH_TOKEN for the held list and PUBLIC_LEAK_CHECK_KINDS_ONLY=1: in this public log the checker names the kind of each
+# match, never the text. Its exit tells the step's bash -e what to do:
+#   3  Do not post: the check found a credential, a customer's name or private code. It says so as an error.
+#   0  Post. The check passed, or it could not finish: then it prints the warning
+#      "LEAK CHECK DID NOT FINISH: <why>. This gh call went out unchecked." and writes it to the step summary, the
+#      record a runner keeps. A check that cannot finish never stops a post; only a finding does.
+set -uo pipefail
+
+TAG=leak-check-v79
+COMMIT=f4f7faec2b891b3da66b9d9b13757c6c93d5033b
+# Each file the check runs, and its sha256 from TAG's message ("Installed files").
+FILES=(
+  "ed07e24f80a925a245abaf28fefe500858d86e856d570353ffd97584a04483fd public-leak-check.sh"
+  "f037d8238490353aac7dd10301404ec16d4fb6d0378fad77a514bfd05aab9155 public_leak_check.py"
+  "43c8e9640c1cfdeec73c2709e0617c59f0ff17ab9ea7f12373455e1bf33117ee gitleaks.toml"
+  "a1eca0c84f9a93d50219f99491327e0368746e62cfa579e4a22f31b79ed7a604 must-pass-lines.txt"
+)
+SECRET=projects/theorem-agent-infra/secrets/github-read-ossv-leak-check/versions/latest:access
+# The seconds one check may take, gitleaks' first fetch included.
+LIMIT=90
+
+usage() {
+  echo "usage: public-text-check install | public-text-check check <what> <file>..." >&2
+  exit 2
+}
+
+dir="${RUNNER_TEMP:-}/leak-check"
+
+install() {
+  if [ -z "${RUNNER_TEMP:-}" ] || ! mkdir -p -- "$dir"; then
+    echo "The public leak check is not installed: it has no directory. Each post of this job goes out unchecked."
+    exit 0
+  fi
+  gave_up() {
+    printf '%s\n' "$1" > "$dir/why"
+    echo "The public leak check is not installed: $1. Each post of this job goes out unchecked, with a warning."
+    exit 0
+  }
+  [ -n "${GCP_ACCESS_TOKEN:-}" ] || gave_up "this job got no Google access token"
+  # The tokens reach curl as header files, never as arguments.
+  payload=$(curl -q -sSf --max-time 20 -H @<(builtin printf 'Authorization: Bearer %s\n' "$GCP_ACCESS_TOKEN") \
+    "https://secretmanager.googleapis.com/v1/$SECRET" | jq -er '.payload.data | select(type == "string" and length > 0)') \
+    || gave_up "the read token github-read-ossv-leak-check could not be read"
+  token=$(builtin printf '%s' "$payload" | base64 -d | tr -d '\n') || gave_up "the read token is not base64"
+  [[ $token =~ ^[A-Za-z0-9_]+$ ]] || gave_up "the read token is not one GitHub token"
+  builtin printf '::add-mask::%s\n' "$token"
+  for row in "${FILES[@]}"; do
+    sum=${row%% *} file=${row#* }
+    curl -q -sSf --max-time 20 -H @<(builtin printf 'Authorization: Bearer %s\n' "$token") \
+      -H 'Accept: application/vnd.github.raw' -o "$dir/$file" \
+      "https://api.github.com/repos/theorem-labs/agent-infra/contents/leak-check/$file?ref=$COMMIT" \
+      || gave_up "$file of $TAG could not be fetched"
+    [ "$(sha256sum < "$dir/$file")" = "$sum  -" ] || gave_up "$file of $TAG is not the file the tag's message lists"
+  done
+  delimiter="token-$(openssl rand -hex 16)" || gave_up "openssl could not make a delimiter"
+  { echo "token<<$delimiter"; builtin printf '%s\n' "$token"; echo "$delimiter"; } >> "${GITHUB_OUTPUT:-/dev/null}"
+  echo "Installed the public leak check $TAG ($COMMIT)."
+}
+
+check() {
+  [ $# -ge 2 ] || usage
+  what=$1
+  shift
+  unchecked() {
+    local line="LEAK CHECK DID NOT FINISH: $1. This gh call went out unchecked."
+    echo "::warning::$line"
+    [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "$line ($what)" >> "$GITHUB_STEP_SUMMARY"
+    exit 0
+  }
+  [ -n "${RUNNER_TEMP:-}" ] || unchecked "the check is not installed in this job"
+  [ ! -f "$dir/why" ] || unchecked "$(head -n 1 "$dir/why")"
+  [ -f "$dir/public-leak-check.sh" ] || unchecked "the check is not installed in this job"
+  out=$(mktemp)
+  GH_TOKEN=${LEAK_CHECK_TOKEN:-} PUBLIC_LEAK_CHECK_KINDS_ONLY=1 \
+    timeout "$LIMIT" bash "$dir/public-leak-check.sh" check-public-text -- "$@" > "$out" 2>&1
+  status=$?
+  # Only a finished check's words: in kinds-only mode they name no text. Another exit can carry an error's own words.
+  case $status in 0|3) cat "$out" ;; esac
+  case $status in
+    0)
+      ! grep -q 'no held fuzz target was read' "$out" || unchecked "no held fuzz target was read"
+      echo "The public leak check passed $what." ;;
+    3)
+      echo "::error::The public leak check found a credential, a customer's name or private code in $what, so it was not posted."
+      [ -z "${GITHUB_STEP_SUMMARY:-}" ] \
+        || echo "The public leak check refused $what: nothing of it was posted." >> "$GITHUB_STEP_SUMMARY"
+      exit 3 ;;
+    124) unchecked "the check did not end in $LIMIT seconds" ;;
+    *) unchecked "the check ended with exit $status" ;;
+  esac
+}
+
+case ${1:-} in
+  install) [ $# -eq 1 ] || usage; install ;;
+  check) shift; check "$@" ;;
+  *) usage ;;
+esac
