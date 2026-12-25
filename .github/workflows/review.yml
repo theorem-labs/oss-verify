@@ -134,9 +134,10 @@ name: "Review"
 #            the build's results, with .claude/skills/review-enrollment/SKILL.md for where those are. It gives a
 #            structured output: the comment that asks the maintainer for each fix, any finding held back (review.md,
 #            rule 6), and a verdict for each check of review.md (pass, fail, person, or optional for a weak F5 or F8)
-#            with the reason of each one that is not pass. The comment, the verdicts and the reasons
-#            are the job's outputs, from which the comment job writes the review comment and the check run Enrollment
-#            review (below); no file and no artifact holds them. When the Review step fails or runs out of its 45
+#            with the reason of each one that is not pass. The comment, the verdicts and the reasons go into one
+#            record in the private bucket (the step "Store the review for the comment job"), from which the comment job
+#            writes the review comment and the check run Enrollment review (below); the job's outputs name the record
+#            and hold none of its text. When the Review step fails or runs out of its 45
 #            minutes, the step "Review again" runs once more with the same inputs; no step counts the attempts.
 #            On a later push it resumes the same Claude Code session as the last review, whoever wrote the pull
 #            request (the screen still reads the new text first), when no commit since the commit it reviewed then
@@ -1508,19 +1509,15 @@ jobs:
       # stack output spendCollectorTailnetUrl (`pulumi stack output spendCollectorTailnetUrl --stack prod` in root/).
       SPEND_COLLECTOR_URL: "http://100.116.58.240"
     outputs:
-      # The result step writes it for an enrollment or a change, never for an issue: an issue's draft, which no one has
-      # approved, is in no output (a re-run with debug logging prints outputs to the public log).
+      # yes when the result step wrote the review's record, for an enrollment or a change; never for an issue, whose
+      # draft, which no one has approved, is in no output (a re-run with debug logging prints outputs to the public log).
       comment: ${{ steps.result.outputs.comment }}
       held_object: ${{ steps.held.outputs.object }}
-      # An enrollment's verdicts and their reasons, each the structured output's object as one line of JSON, which the
-      # comment job parses: its step "Post the comment and record the verdict" writes the comment and the check run
-      # Enrollment review from them. No file and no artifact holds them.
-      verdicts: ${{ steps.result.outputs.verdicts }}
-      reasons: ${{ steps.result.outputs.reasons }}
-      # The verdicts and choices of review-change.md, as one line of JSON: of a change, and of the files of an
-      # enrollment outside its projects/<name>/ (the gather job's outside). The comment job posts the check run review
-      # from them (.github/scripts/review-check).
-      change: ${{ steps.result.outputs.change }}
+      # The name of the review's record in the private bucket: its comment, an enrollment's verdicts and their reasons,
+      # and the verdicts and choices of review-change.md (the step "Store the review for the comment job"). The comment
+      # job reads the record from there, so no output, step env or log holds the review's text before the public leak
+      # check reads it: GitHub's runner prints each step's env in the public log.
+      record: ${{ steps.record.outputs.object }}
       # The id of the artifact enroll-review-session, which the session job saves in the cache; empty when no session
       # is kept.
       session: ${{ steps.session.outputs.artifact-id }}
@@ -1734,30 +1731,31 @@ jobs:
               > "$RUNNER_TEMP/issue-draft.md"
             exit 0
           fi
-          # The job's outputs that the comment job reads, each in one environment variable of its step: Linux refuses
-          # to start a process with one over 128 KiB, so each is cut until it is at most 100,000 bytes. The comment
-          # first to the 50,000 characters review-body keeps of it, then to half of that, as often as it takes.
-          delimiter="comment_$(openssl rand -hex 16)"
+          # The review's record, which the comment job reads from the private bucket (the step "Store the review for the
+          # comment job"): each text is one environment variable of the comment job's step, and Linux refuses to start a
+          # process with one over 128 KiB, so each is cut until it is at most 100,000 bytes. The comment first to the
+          # 50,000 characters review-body keeps of it, then to half of that, as often as it takes.
           for limit in 50000 25000 12500 6250 3125 0; do
             jq -r --argjson n "$limit" '.comment[0:$n]' <<< "$out" > "$RUNNER_TEMP/comment.md"
             (( $(wc -c < "$RUNNER_TEMP/comment.md") > 100000 )) || break
           done
-          { echo "comment<<$delimiter"; cat "$RUNNER_TEMP/comment.md"; echo "$delimiter"; } >> "$GITHUB_OUTPUT"
+          jq -j --argjson n "$limit" '.comment[0:$n] | if type == "string" then . else tojson end' <<< "$out" \
+            > "$RUNNER_TEMP/record-comment"
+          verdicts="" reasons=""
           # Only an enrollment's schema has reasons and a held finding, and only an enrollment's verdicts are read: the
           # comment job records them in the check run Enrollment review. jq -c writes each on one line. Only a check id's
           # verdict and reason are kept, and only a verdict of a word (review-verdict reads no other; it counts any
           # other as person). Each reason is cut to the 1,500 characters the check run shows (review-verdict's
           # REASON_LIMIT), and all of them to half of that, as often as it takes.
           if [ "$KIND" = enrollment ]; then
-            echo "verdicts=$(jq -c '.verdicts | if type == "object" then with_entries(select((.key | test("\\A[A-G][0-9]?\\z"))
-              and (.value | type == "string" and length <= 8))) else {} end' <<< "$out")" >> "$GITHUB_OUTPUT"
+            verdicts=$(jq -c '.verdicts | if type == "object" then with_entries(select((.key | test("\\A[A-G][0-9]?\\z"))
+              and (.value | type == "string" and length <= 8))) else {} end' <<< "$out")
             for limit in 1500 750 375 187 93 46 0; do
               reasons=$(jq -c --argjson n "$limit" '.reasons | if type == "object" then
                 with_entries(select((.key | test("\\A[A-G][0-9]?\\z")) and (.value | type == "string"))
                   | .value |= .[0:$n]) else {} end' <<< "$out")
               (( $(printf '%s' "$reasons" | wc -c) > 100000 )) || break
             done
-            echo "reasons=$reasons" >> "$GITHUB_OUTPUT"
           fi
           # The verdicts and choices of review-change.md, for the check run review (.github/scripts/review-check): a
           # change's own, or an enrollment's `change`, of its files outside projects/<name>/; null when there are none.
@@ -1777,7 +1775,13 @@ jobs:
                 else null end' <<< "$out")
             (( $(printf '%s' "$change" | wc -c) > 100000 )) || break
           done
-          echo "change=$change" >> "$GITHUB_OUTPUT"
+          printf '%s' "$verdicts" > "$RUNNER_TEMP/record-verdicts"
+          printf '%s' "$reasons" > "$RUNNER_TEMP/record-reasons"
+          printf '%s' "$change" > "$RUNNER_TEMP/record-change"
+          jq -n --rawfile comment "$RUNNER_TEMP/record-comment" --rawfile verdicts "$RUNNER_TEMP/record-verdicts" \
+            --rawfile reasons "$RUNNER_TEMP/record-reasons" --rawfile change "$RUNNER_TEMP/record-change" \
+            '{comment: $comment, verdicts: $verdicts, reasons: $reasons, change: $change}' > "$RUNNER_TEMP/review-record.json"
+          { echo "comment=yes"; echo "record=yes"; } >> "$GITHUB_OUTPUT"
           { echo '<!-- held finding -->'; jq -r '.held // ""' <<< "$out"; } > "$RUNNER_TEMP/held-finding.md"
           if jq -e '(.held // "") | test("\\S")' <<< "$out" > /dev/null; then echo "held=yes" >> "$GITHUB_OUTPUT"
           else mkdir -p ~/.claude && printf 'session=%s head=%s\n' "$SESSION" "$HEAD_SHA" > ~/.claude/ossv-last-review; fi
@@ -1794,9 +1798,22 @@ jobs:
       # A sign-in of its own, after the model: its 300 s token is minted for the store step that follows, never older.
       - name: Sign in to Google Cloud to store the held finding, or an issue's draft
         id: gcp-held
-        if: ${{ steps.result.outputs.held == 'yes' || env.KIND == 'issue' }}
+        if: ${{ steps.result.outputs.record == 'yes' || steps.result.outputs.held == 'yes' || env.KIND == 'issue' }}
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0 (sha-pinned)
         with: {workload_identity_provider: "${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER }}", service_account: "${{ env.GCP_SERVICE_ACCOUNT }}", token_format: access_token, access_token_lifetime: 300s, create_credentials_file: false, export_environment_variables: false}
+      # The review's record (its comment, an enrollment's verdicts and reasons, and the verdicts and choices of
+      # review-change.md), into the private bucket under review/, which the hold job does not read. The comment job
+      # reads it back by the object's name, this job's output record: no output, step env or log holds its text.
+      - name: Store the review for the comment job
+        id: record
+        if: ${{ steps.result.outputs.record == 'yes' }}
+        env: {GCP_ACCESS_TOKEN: "${{ steps.gcp-held.outputs.access_token }}", RUN_ID: "${{ github.run_id }}", RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"}
+        run: |
+          set -euo pipefail
+          name="review/$RUN_ID/$(openssl rand -hex 16)"
+          header=$(printf 'oss-verify review v1\npr: %s\nhead: %s\nproject: %s\nrun: %s\n---' "$PR" "$HEAD_SHA" "$NAME" "$RUN_URL")
+          generation=$(.github/scripts/held-bucket-put "$name" "$header" "$RUNNER_TEMP/review-record.json")
+          echo "object=$name" >> "$GITHUB_OUTPUT" && echo "Stored the review as $name, generation $generation."
       # An issue's draft, into the private bucket under issue-drafts/, which the hold job does not read; the job
       # summary names the command a person at Theorem reads it with (.github/scripts/store-issue-draft).
       - name: Store the issue draft for a person
@@ -2066,8 +2083,9 @@ jobs:
       # review-check reads for a reserved choice and for a hold (approval.py's person_approval).
       contents: read
       # Only for the GitHub identity token that Google's federation trades for an access token of
-      # ossv-app-comment@theorem-agent-root, which reads the App's key and the leak check's read token. It writes with
-      # the oss-verify App's token, not this job's, and runs no code of the pull request.
+      # ossv-app-comment@theorem-agent-root, which reads the App's key, the leak check's read token and the review's
+      # record in the private bucket. It writes with the oss-verify App's token, not this job's, and runs no code of the
+      # pull request.
       id-token: write
     env:
       # The review job's provider, and the account only a job in this environment can act as
@@ -2158,6 +2176,28 @@ jobs:
         env:
           GCP_ACCESS_TOKEN: ${{ steps.gcp.outputs.access_token }}
         run: .github/scripts/public-text-check install
+
+      # The review's comment, verdicts, reasons and change, from the private bucket where the review job stored them
+      # (its step "Store the review for the comment job"), into this runner's temporary directory: never an output or a
+      # step's env, which the public log can show before the public leak check reads them.
+      - name: Read the review
+        id: review-read
+        if: env.APPROVE != 'true' && needs.review.outputs.record != ''
+        env:
+          GCP_ACCESS_TOKEN: ${{ steps.gcp.outputs.access_token }}
+          OBJECT: ${{ needs.review.outputs.record }}
+        run: |
+          set -euo pipefail
+          [[ $OBJECT =~ ^review/[0-9]+/[0-9a-f]{32}$ ]] || { echo "::error::$OBJECT is not a review this job reads."; exit 1; }
+          curl -q -sSf --max-time 60 -H @<(builtin printf 'Authorization: Bearer %s\n' "$GCP_ACCESS_TOKEN") \
+            -o "$RUNNER_TEMP/review.object" \
+            "https://storage.googleapis.com/storage/v1/b/theorem-agent-infra-oss-verify-held-findings/o/${OBJECT//\//%2F}?alt=media"
+          # The object is held-bucket-put's header, to its line ---, and then the record.
+          sed '1,/^---$/d' "$RUNNER_TEMP/review.object" \
+            | jq -ce 'select(type == "object" and ([.comment, .verdicts, .reasons, .change] | all(type == "string")))' \
+            > "$RUNNER_TEMP/review.part"
+          mv "$RUNNER_TEMP/review.part" "$RUNNER_TEMP/review.json"
+          echo "Read the review $OBJECT."
 
       # A token of its own, with actions: write alone, made only when the screen passed a held head (APPROVE) or for
       # the replay of a merge (REPLAY). The App's configuration has actions: write (gh api apps/oss-verify), but
@@ -2373,13 +2413,9 @@ jobs:
           LEAK_CHECK_TOKEN: ${{ steps.leak-check.outputs.token }}
           # The check run's details_url: this run.
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          # The review's comment, and an enrollment's verdicts and their reasons (the review job's outputs).
-          REVIEW: ${{ needs.review.outputs.comment }}
-          VERDICTS: ${{ needs.review.outputs.verdicts }}
-          REASONS: ${{ needs.review.outputs.reasons }}
-          # The verdicts and choices of review-change.md, of a change or of an enrollment's files outside its project,
-          # and how many such files the enrollment changes, for the check run review.
-          CHANGE: ${{ needs.review.outputs.change }}
+          # The review's comment, an enrollment's verdicts and their reasons, and the verdicts and choices of
+          # review-change.md come from the record that the step "Read the review" left (below), not from this env.
+          # How many files outside its project an enrollment changes, for the check run review.
           OUTSIDE: ${{ needs.gather.outputs.outside }}
           NAME: ${{ needs.gather.outputs.name }}
           CHECKS: ${{ needs.gather.outputs.checks }}
@@ -2402,6 +2438,17 @@ jobs:
           SIZES: ${{ needs.gather.outputs.sizes }}
         run: |
           set -euo pipefail
+          # The review's texts, which review-body, review-verdict and review-check read from their environment: from the
+          # record the step "Read the review" took from the private bucket, never from this step's env, which the public
+          # log shows. Each is empty when no review ran.
+          REVIEW="" VERDICTS="" REASONS="" CHANGE=""
+          if [ -f "$RUNNER_TEMP/review.json" ]; then
+            REVIEW=$(jq -j .comment "$RUNNER_TEMP/review.json"; printf x) && REVIEW=${REVIEW%x}
+            VERDICTS=$(jq -j .verdicts "$RUNNER_TEMP/review.json")
+            REASONS=$(jq -j .reasons "$RUNNER_TEMP/review.json")
+            CHANGE=$(jq -j .change "$RUNNER_TEMP/review.json")
+          fi
+          export REVIEW VERDICTS REASONS CHANGE
           # A pull request's comment only: a run for an issue has no pull request, and an issue's draft is never posted.
           [[ ${PR:-} =~ ^[0-9]+$ ]] || { echo "::error::This run has no pull request, so nothing is posted."; exit 1; }
           [[ ${HEAD_SHA:-} =~ ^[0-9a-f]{40}$ ]] || { echo "::error::This run names no head commit, so nothing is posted."; exit 1; }
