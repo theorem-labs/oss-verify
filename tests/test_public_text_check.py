@@ -22,7 +22,7 @@ import tarfile
 
 import pytest
 
-from test_outside_screen import REVIEW_JOBS, as_text, evaluate, step
+from test_outside_screen import REVIEW_JOBS, as_text, evaluate, interpolated, step
 from test_review_check import HEAD, POST_STEP, REPO, RUN_URL, StandIn, passing, run_step
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -591,3 +591,42 @@ def test_the_review_job_runs_no_model_with_debug_logging():
     # With debug logging off, it does not run, and the job goes on.
     assert not evaluate(first["if"], {"runner.debug": ""})
     assert evaluate(first["if"], {"runner.debug": "1"})
+
+
+# The cache of main holds sessions that the workflow before the public leak check saved unchecked, under the keys
+# enroll-review/<pull request>/<project>/<run>-<attempt> and review-<pull request>-<run>-<attempt>. The gather job
+# puts what it restores in the artifact review-data, which anyone signed in can download, before any check: so it
+# restores only what the session job saved after the check passed the session, under a prefix of its own.
+LEGACY = {"enrollment": "enroll-review/7/libreac/100-1", "change": "review-7-100-1"}
+
+
+def restored_entry(kind, entries):
+    """The entry the gather job restores for pull request 7 (an enrollment of libreac, or a change) in run 400, as
+    actions/cache matches: its key exactly, else the newest entry whose key starts with its restore-keys."""
+    gather = REVIEW_JOBS["gather"]
+    name = ("Restore the last review's session and the head it reviewed" if kind == "enrollment"
+            else "Restore the last change review's session")
+    restore = step("gather", name)
+    ctx = {"needs.route.outputs.pr": "7", "steps.project.outputs.name": "libreac", "github.run_id": "400",
+           "github.run_attempt": "1"}
+    ctx["env.CHANGE_KEY"] = interpolated(gather["env"]["CHANGE_KEY"], ctx)
+    if "SESSION_KEY" in (restore.get("env") or {}):
+        ctx["env.SESSION_KEY"] = interpolated(restore["env"]["SESSION_KEY"], ctx)
+    key, prefix = (interpolated(restore["with"][k], ctx) for k in ("key", "restore-keys"))
+    if key in entries:
+        return key
+    matches = [entry for entry in entries if entry.startswith(prefix)]
+    return max(matches, key=entries.index) if matches else None
+
+
+@pytest.mark.parametrize("kind", ["enrollment", "change"])
+def test_the_gather_job_restores_only_a_session_saved_after_the_check(kind):
+    session = REVIEW_JOBS["session"]
+    saved = evaluate(session["env"]["SESSION_KEY"], {"needs.review.outputs.kind": kind, "needs.route.outputs.pr": "7",
+                                                     "needs.gather.outputs.name": "libreac"}) + "300-1"
+    assert restored_entry(kind, [LEGACY[kind], saved]) == saved
+    assert restored_entry(kind, [saved, LEGACY[kind]]) == saved
+    assert restored_entry(kind, [LEGACY[kind]]) is None
+    # Another pull request's checked session is not this one's (pull request 70 against 7).
+    other = saved.replace("/7/", "/70/").replace("-7-", "-70-")
+    assert other != saved and restored_entry(kind, [other]) is None
