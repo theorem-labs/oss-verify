@@ -574,3 +574,20 @@ def test_must_finish_makes_a_check_that_could_not_finish_fail(tmp_path):
     (tmp_path / "text").write_text("x\n")
     code, out = script(tmp_path, "check", "the session", str(tmp_path / "text"), MUST_FINISH="1")
     assert code == 2 and "::warning::LEAK CHECK DID NOT FINISH: the check is not installed in this job." in out, out
+
+
+# With step debug logging on (a re-run with debug logging, or ACTIONS_STEP_DEBUG), GitHub's runner prints every step
+# output in the public log, the review action's structured output too, which holds the review's text before the public
+# leak check reads it. So the review job's first step stops the job then, before any model runs.
+DEBUG_STEP = "No review with debug logging"
+
+
+def test_the_review_job_runs_no_model_with_debug_logging():
+    first = REVIEW_JOBS["review"]["steps"][0]
+    assert (first.get("name"), first.get("if")) == (DEBUG_STEP, "runner.debug == '1'")
+    run = subprocess.run(["bash", "-e", "-c", first["run"]], capture_output=True, text=True, timeout=60,
+                         env={**os.environ, "GITHUB_STEP_SUMMARY": os.devnull})
+    assert run.returncode != 0 and run.stdout.startswith("::error::"), run.stdout + run.stderr
+    # With debug logging off, it does not run, and the job goes on.
+    assert not evaluate(first["if"], {"runner.debug": ""})
+    assert evaluate(first["if"], {"runner.debug": "1"})
