@@ -21,6 +21,8 @@
 #   0  Post. The check passed, or it could not finish: then it prints the warning
 #      "LEAK CHECK DID NOT FINISH: <why>. This gh call went out unchecked." and writes it to the step summary, the
 #      record a runner keeps. A check that cannot finish never stops a post; only a finding does.
+#   With MUST_FINISH=1, for what is only kept and not posted (the review's session): a check that could not finish
+#   prints "LEAK CHECK DID NOT FINISH: <why>. Nothing of <what> is kept." and exits 2, so nothing is kept unchecked.
 set -uo pipefail
 
 TAG=leak-check-v79
@@ -80,8 +82,10 @@ check() {
   shift
   unchecked() {
     local line="LEAK CHECK DID NOT FINISH: $1. This gh call went out unchecked."
+    [ "${MUST_FINISH:-}" != 1 ] || line="LEAK CHECK DID NOT FINISH: $1. Nothing of $what is kept."
     echo "::warning::$line"
     [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "$line ($what)" >> "$GITHUB_STEP_SUMMARY"
+    [ "${MUST_FINISH:-}" != 1 ] || exit 2
     exit 0
   }
   [ -n "${RUNNER_TEMP:-}" ] || unchecked "the check is not installed in this job"
