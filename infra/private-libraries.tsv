@@ -12,12 +12,14 @@
 #
 # oss-verify check equally refuses a project that is NOT listed here whose Dockerfile asks for that mount.
 #
-# The token comes from the command in OSS_VERIFY_GIT_TOKEN_COMMAND, else infra/github-read-token. It is never a
-# stored credential, is never written into the image, a layer, the facts or the log, and no build has one unless its
-# repository is a row here. docs/build-contract.md, "A private library", describes the whole path.
+# The token comes from the command in OSS_VERIFY_GIT_TOKEN_COMMAND. With none, infra/github-read-token mints nothing
+# and the build fails. The token is never a stored credential, is never written into the image, a layer, the facts or
+# the log, and no build has one unless its repository is a row here. docs/build-contract.md, "A private library",
+# describes the whole path.
 #
 # The enrollment build in .github/workflows/build.yaml has no token command and must never be given one: it builds
-# code from anyone. A library listed here is built on our own machines.
+# code from anyone. Theorem builds a library listed here in the job build (private) of enroll-build.yml in
+# theorem-labs/oss-verify-proofs-internal, which sets the command.
 #
 # repository	why it is private
 https://github.com/theorem-labs/cjson-ossv267	ours and not public

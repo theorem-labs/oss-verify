@@ -43,8 +43,8 @@ It runs these steps:
 
     1. Check projects/<name>/ against the enrollment rules (oss-verify validate).
     2. For a library in infra/private-libraries.tsv, and for no other, mint a read-only token for that one
-       repository and this one build (infra/github-read-token, or OSS_VERIFY_GIT_TOKEN_COMMAND). Every other
-       library is read with no credential at all, as it always has been.
+       repository and this one build (the command in OSS_VERIFY_GIT_TOKEN_COMMAND; with none, infra/github-read-token
+       stops the build). Every other library is read with no credential at all, as it always has been.
     3. Resolve repo#ref to a full commit id (git ls-remote), unless the ref is one. With --lock, the lock's commit.
     4. Unless step 5 takes the project image from an accepted entry, prepare the builder image (infra/base-builder,
        FROM a toolchain image: the lock's, with --lock; else the newest for the project's language in

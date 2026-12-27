@@ -54,8 +54,8 @@ LIST_SOURCES = (
 )
 # The libraries a build fetches with a credential, one repository a row, and nothing else (private_libraries()).
 PRIVATE_LIBRARIES = ROOT / "infra" / "private-libraries.tsv"
-# The command that prints a read-only token for one repository, run with <owner> <repo>; OSS_VERIFY_GIT_TOKEN_COMMAND
-# replaces it (infra/github-read-token).
+# The command that prints a read-only token for one repository, run with <owner> <repo>: the one in
+# OSS_VERIFY_GIT_TOKEN_COMMAND, else infra/github-read-token, which mints none and says where a token comes from.
 TOKEN_COMMAND = ROOT / "infra" / "github-read-token"
 TOKEN_COMMAND_ENV = "OSS_VERIFY_GIT_TOKEN_COMMAND"
 # The BuildKit secret that carries that token into the build, and the host environment variable `docker build

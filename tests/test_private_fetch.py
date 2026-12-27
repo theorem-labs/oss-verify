@@ -522,6 +522,25 @@ class TestMinting:
                 check_build.mint_token("https://github.com/theorem-labs/theorem-cli-internal")
         assert "/nonexistent/mint" in str(refused.value)
 
+    def test_the_default_command_mints_nothing_and_says_where_a_token_comes_from(self):
+        # A gh-app-token on PATH that prints a token, as the GitHub App helper of a maintainer's machine does: the
+        # default runs no helper of the host's, so no token comes of it.
+        bin_directory = self.directory / "bin"
+        bin_directory.mkdir()
+        helper = bin_directory / "gh-app-token"
+        helper.write_text(f"#!/bin/sh\necho {TOKEN}\n", encoding="utf-8")
+        helper.chmod(0o755)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.delenv(check_build.TOKEN_COMMAND_ENV, raising=False)
+            patch.setenv("PATH", f"{bin_directory}{os.pathsep}{os.environ['PATH']}")
+            with pytest.raises(Failed) as refused:
+                check_build.mint_token("https://github.com/theorem-labs/theorem-cli-internal")
+        said = str(refused.value)
+        assert f"{check_build.TOKEN_COMMAND} exited 1" in said
+        assert "no token for theorem-labs/theorem-cli-internal" in said
+        assert check_build.TOKEN_COMMAND_ENV in said
+        assert TOKEN not in said
+
 
 class TestWhereTheTokenIsNot:
     """The places a token must not reach: a command line, a build argument, the log, a message."""
