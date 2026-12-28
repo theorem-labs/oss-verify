@@ -54,8 +54,8 @@ LIST_SOURCES = (
 )
 # The libraries a build fetches with a credential, one repository a row, and nothing else (private_libraries()).
 PRIVATE_LIBRARIES = ROOT / "infra" / "private-libraries.tsv"
-# The command that prints a read-only token for one repository, run with <owner> <repo>; OSS_VERIFY_GIT_TOKEN_COMMAND
-# replaces it (infra/github-read-token).
+# The command that prints a read-only token for one repository, run with <owner> <repo>: the one in
+# OSS_VERIFY_GIT_TOKEN_COMMAND, else infra/github-read-token, which mints none and says where a token comes from.
 TOKEN_COMMAND = ROOT / "infra" / "github-read-token"
 TOKEN_COMMAND_ENV = "OSS_VERIFY_GIT_TOKEN_COMMAND"
 # The BuildKit secret that carries that token into the build, and the host environment variable `docker build
@@ -314,9 +314,10 @@ def owner_and_name(repo):
 
 
 def mint_token(repo):
-    """A token that may read `repo` and nothing else, minted for this build by the token command (TOKEN_COMMAND, or
-    OSS_VERIFY_GIT_TOKEN_COMMAND). It is returned, never printed, never written to a file here, and never put in a
-    build argument; build_project() hands it to docker as a BuildKit secret.
+    """A token that may read `repo` and nothing else, printed for this build by the command in
+    OSS_VERIFY_GIT_TOKEN_COMMAND. Without it, infra/github-read-token runs, which mints none and says where a token
+    comes from. The token is returned, never printed, never written to a file here, and never put in a build argument;
+    build_project() hands it to docker as a BuildKit secret.
 
     Raise Failed if there is no token. The message holds the command and its standard error with anything
     token-shaped taken out: a credential command's error text can quote what it was given.
@@ -398,7 +399,7 @@ def unreadable(repo, token, said):
     """What to say when git could not even list a repository's refs. A server that refuses a credential and one that
     has no such repository answer alike, so this names what the build tried rather than claiming which it was; what
     git said comes after it, so a failure that is neither (no network, a bad host) is still readable."""
-    with_what = ("with a read-only token minted for this build" if token else
+    with_what = ("with the token that this build's token command gave" if token else
                  "with no credential, which is how every public library is fetched")
     private = "" if private_reason(repo) else (
         f" {normalised_repo(repo)} is not in infra/private-libraries.tsv, so no token was minted for it; a private "
@@ -1091,8 +1092,8 @@ def check_secret_mount(dockerfile, text, token, where):
         why = (f"{dockerfile} has no fetch-commit step at all" if not steps else
                f"a fetch step in {dockerfile} does not mount it: {bare[0][:120]}" if asks else
                f"the fetch step in {dockerfile} does not mount it")
-        raise Failed(f"{where} is in infra/private-libraries.tsv, so this build minted a read-only token for it, but "
-                     f"{why}, so that fetch would get no credential. Put the mount on every fetch step:\n"
+        raise Failed(f"{where} is in infra/private-libraries.tsv, so this build asked its token command for a token "
+                     f"for it, but {why}, so that fetch would get no credential. Put the mount on every fetch step:\n"
                      f"    RUN {SECRET_MOUNT} fetch-commit $SRC/<name>")
     if asks and not token:
         raise Failed(f"{dockerfile} mounts the secret {GIT_TOKEN_SECRET}, but {where} is not in "

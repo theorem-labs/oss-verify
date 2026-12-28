@@ -42,9 +42,11 @@ build manifest.
 It runs these steps:
 
     1. Check projects/<name>/ against the enrollment rules (oss-verify validate).
-    2. For a library in infra/private-libraries.tsv, and for no other, mint a read-only token for that one
-       repository and this one build (infra/github-read-token, or OSS_VERIFY_GIT_TOKEN_COMMAND). Every other
-       library is read with no credential at all, as it always has been.
+    2. For a library in infra/private-libraries.tsv, and for no other, run the command in
+       OSS_VERIFY_GIT_TOKEN_COMMAND for a token for that one repository and this one build. That command must mint
+       it read-only and for that repository alone; nothing here can check that it did. With no command,
+       infra/github-read-token stops the build. Every other library is read with no credential at all, as it always
+       has been.
     3. Resolve repo#ref to a full commit id (git ls-remote), unless the ref is one. With --lock, the lock's commit.
     4. Unless step 5 takes the project image from an accepted entry, prepare the builder image (infra/base-builder,
        FROM a toolchain image: the lock's, with --lock; else the newest for the project's language in
@@ -468,18 +470,19 @@ def main(argv=None):
         sys.exit(f"oss-verify check: {failure}")
 
     try:
-        # A library in infra/private-libraries.tsv, and no other, is fetched with a credential: one token, minted
-        # here for this build alone, read-only and narrowed to that one repository. Nothing is minted for every
-        # other project, so a public build takes the no-credential path it has always taken and never waits on a
-        # token service.
+        # A library in infra/private-libraries.tsv, and no other, is fetched with a credential: one token, from the
+        # token command run here for this build alone, which must make it read-only and narrowed to that one
+        # repository. No token is asked for any other project, so a public build takes the no-credential path it
+        # has always taken and never waits on a token service.
         token = None
         why_private = check_build.private_reason(job.repo)
         if why_private is not None:
-            step(f"mint a read-only token for {check_build.normalised_repo(job.repo)}")
+            step(f"ask the token command for a read-only token for {check_build.normalised_repo(job.repo)}")
             token = check_build.mint_token(job.repo)
             say(f"infra/private-libraries.tsv: {why_private}")
-            say("the token is read-only, is for this repository and this build only, and goes to docker build as "
-                "the secret oss-verify-git-token; it is in no build argument, no layer, no manifest and no log")
+            say("the token command must make the token read-only and for this repository and this build only; "
+                "the token goes to docker build as the secret oss-verify-git-token, and is in no build argument, "
+                "no layer, no manifest and no log")
         if locked:
             commit = locked
             step(f"build {job.repo} at locked commit {commit}")

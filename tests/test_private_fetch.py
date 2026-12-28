@@ -35,6 +35,9 @@ HELPER = ROOT / "infra" / "base-builder" / "git-credential-oss-verify"
 # A token of the shape GitHub gives an App installation. Nothing here reaches GitHub; the server below checks it.
 TOKEN = "ghs_" + "T0kenF0rTheBuildOnly" * 2
 OTHER_TOKEN = "ghs_" + "AnotherT0kenEntirely" * 2
+# The variable that names the token command, spelt as its caller spells it: the private build's enroll-build.yml
+# sets it.
+TOKEN_COMMAND_VARIABLE = "OSS_VERIFY_GIT_TOKEN_COMMAND"
 # The repository the test URLs name. fetch-commit takes https:// only, so git rewrites this to the test server.
 HOST = "https://private.test/"
 GIT = ("git", "-c", "user.email=t@example.invalid", "-c", "user.name=t", "-c", "commit.gpgsign=false",
@@ -489,7 +492,7 @@ class TestMinting:
         path.write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
         path.chmod(0o755)
         with pytest.MonkeyPatch.context() as patch:
-            patch.setenv(check_build.TOKEN_COMMAND_ENV, str(path))
+            patch.setenv(TOKEN_COMMAND_VARIABLE, str(path))
             yield
 
     @pytest.fixture(autouse=True)
@@ -517,10 +520,40 @@ class TestMinting:
 
     def test_a_command_that_is_not_there_says_which(self):
         with pytest.MonkeyPatch.context() as patch:
-            patch.setenv(check_build.TOKEN_COMMAND_ENV, "/nonexistent/mint")
+            patch.setenv(TOKEN_COMMAND_VARIABLE, "/nonexistent/mint")
             with pytest.raises(Failed) as refused:
                 check_build.mint_token("https://github.com/theorem-labs/theorem-cli-internal")
         assert "/nonexistent/mint" in str(refused.value)
+
+    def test_the_default_command_mints_nothing_and_says_where_a_token_comes_from(self):
+        # A gh-app-token on PATH that prints a token, as the GitHub App helper of a maintainer's machine does, and
+        # records each call: the default runs no helper of the host's, so no token comes of it and the helper never
+        # runs, even with its answer thrown away.
+        bin_directory = self.directory / "bin"
+        bin_directory.mkdir()
+        calls = self.directory / "gh-app-token-calls"
+        helper = bin_directory / "gh-app-token"
+        helper.write_text(f'#!/bin/sh\necho "$*" >> {shlex.quote(str(calls))}\necho {TOKEN}\n', encoding="utf-8")
+        helper.chmod(0o755)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.delenv(TOKEN_COMMAND_VARIABLE, raising=False)
+            patch.setenv("PATH", f"{bin_directory}{os.pathsep}{os.environ['PATH']}")
+            with pytest.raises(Failed) as refused:
+                check_build.mint_token("https://github.com/example-owner/example-private-library")
+        said = str(refused.value)
+        assert not calls.exists(), f"the default ran the host's gh-app-token: {calls.read_text(encoding='utf-8')!r}"
+        # The whole message, as a literal: it goes to the build's log, so a repository name added to it fails here
+        # without this file having to spell the name it must not carry.
+        assert said == (
+            "no read-only token for example-owner/example-private-library: "
+            f"{ROOT / 'infra' / 'github-read-token'} exited 1. It said: github-read-token: no token for"
+            " example-owner/example-private-library: OSS_VERIFY_GIT_TOKEN_COMMAND names no command, and this default"
+            " mints none.\n"
+            "  Set OSS_VERIFY_GIT_TOKEN_COMMAND to a command that takes <owner> <repo> and prints a token that may read"
+            " only that repository.\n"
+            "  Theorem builds such a library in the job build (private) of enroll-build.yml in its private statements"
+            " repository, which sets it.")
+        assert TOKEN not in said
 
 
 class TestWhereTheTokenIsNot:
@@ -862,7 +895,7 @@ class TestUnreadable:
     def test_it_names_authorisation_and_not_a_missing_commit(self):
         said = check_build.unreadable("https://github.com/theorem-labs/theorem-cli-internal", TOKEN,
                                       "remote: Not Found")
-        assert "read-only token minted for this build" in said
+        assert "the token that this build's token command gave" in said
         assert "this is not a missing commit" in said
         assert TOKEN not in said
 
@@ -939,7 +972,7 @@ class TestTheSecondReview:
                            encoding="utf-8")
         command.chmod(0o755)
         with pytest.MonkeyPatch.context() as patch:
-            patch.setenv(check_build.TOKEN_COMMAND_ENV, str(command))
+            patch.setenv(TOKEN_COMMAND_VARIABLE, str(command))
             with pytest.raises(Failed) as refused:
                 check_build.mint_token("https://github.com/theorem-labs/theorem-cli-internal")
         assert TOKEN not in str(refused.value)
