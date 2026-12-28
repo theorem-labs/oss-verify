@@ -18,11 +18,11 @@
 # time is accepted, and then "minted for this build" is false however carefully the rest of the path behaves.
 #
 # Theorem builds a listed library in one place: the job `build (private)` of enroll-build.yml in Theorem's private
-# statements repository, whose name this repository does not publish (.github/workflows/enroll-dispatch.yml). That
-# job sets OSS_VERIFY_GIT_TOKEN_COMMAND to a command that signs in with
-# the job's own identity and mints an installation token of the OSS Verify GitHub App with contents:read for that one
-# repository. The enrollment build in .github/workflows/build.yaml sets no command and must never be given one: it
-# builds code from anyone, so an enrollment there that names a listed library fails here.
+# statements repository, which .github/workflows/enroll-dispatch.yml addresses by its id. That job sets
+# OSS_VERIFY_GIT_TOKEN_COMMAND to a command that signs in with the job's own identity and mints an installation token of
+# the OSS Verify GitHub App with contents:read for that one repository. The enrollment build in
+# .github/workflows/build.yaml sets no command and must never be given one: it builds code from anyone, so an enrollment
+# there that names a listed library fails here.
 set -eu
 
 [ $# -eq 2 ] || { echo "usage: github-read-token <owner> <repo>" >&2; exit 2; }

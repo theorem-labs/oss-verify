@@ -539,13 +539,16 @@ class TestMinting:
                 check_build.mint_token("https://github.com/theorem-labs/theorem-cli-internal")
         said = str(refused.value)
         assert not calls.exists(), f"the default ran the host's gh-app-token: {calls.read_text(encoding='utf-8')!r}"
-        assert f"{check_build.TOKEN_COMMAND} exited 1" in said
-        assert "no token for theorem-labs/theorem-cli-internal" in said
-        assert check_build.TOKEN_COMMAND_ENV in said
-        assert "the job build (private) of enroll-build.yml" in said
-        # The private statements repository's name is not published here (.github/workflows/enroll-dispatch.yml),
-        # and this message goes to the build's log.
-        assert "oss-verify-proofs-internal" not in said
+        # The whole message, as a literal: it goes to the build's log, so a repository name added to it fails here
+        # without this file having to spell the name it must not carry.
+        assert said == (
+            f"no read-only token for theorem-labs/theorem-cli-internal: {ROOT / 'infra' / 'github-read-token'} exited 1."
+            " It said: github-read-token: no token for theorem-labs/theorem-cli-internal: OSS_VERIFY_GIT_TOKEN_COMMAND"
+            " names no command, and this default mints none.\n"
+            "  Set OSS_VERIFY_GIT_TOKEN_COMMAND to a command that takes <owner> <repo> and prints a token that may read"
+            " only that repository.\n"
+            "  Theorem builds such a library in the job build (private) of enroll-build.yml in its private statements"
+            " repository, which sets it.")
         assert TOKEN not in said
 
 
