@@ -277,16 +277,22 @@ def run_step(gh, name, needs, **given):
 
 def post(gh, change="", kind="change", head=HEAD, pr_head=None, name="", **env):
     """The step POST_STEP for pull request 8, a writer's, whose run reviewed `head` while the pull request is at
-    `pr_head` (by default `head`); `env` replaces what the job gives the step."""
+    `pr_head` (by default `head`); `env` replaces what the job gives the step. REVIEW, VERDICTS, REASONS and CHANGE go
+    into the review's record, which the step "Read the review" leaves in the runner's temporary directory."""
     gh.serve(f"repos/{REPO}/pulls/8", {"number": 8, "user": {"login": "sjawhar-agent[bot]", "type": "Bot"},
                                         "head": {"sha": pr_head or head}})
     gh.serve(f"repos/{REPO}/issues/8/comments", [])
     gh.serve(f"repos/{REPO}/check-runs", {"id": 1})
-    given = {"PR": "8", "HEAD_SHA": head, "RUN_URL": RUN_URL, "REVIEW": "One change is needed.\n", "VERDICTS": "",
-             "REASONS": "{}", "CHANGE": change, "OUTSIDE": "0" if kind == "enrollment" else "", "NAME": name,
-             "CHECKS": "", "SCREENED": "", "TRUST": "writer", "FREE": "", "GATHER_RESULT": "success",
+    texts = {"REVIEW": "One change is needed.\n", "VERDICTS": "", "REASONS": "{}", "CHANGE": change}
+    texts.update({key: env.pop(key) for key in list(texts) if key in env})
+    (gh.root / "temp" / "review.json").write_text(json.dumps(
+        {"comment": texts["REVIEW"], "verdicts": texts["VERDICTS"], "reasons": texts["REASONS"],
+         "change": texts["CHANGE"]}))
+    given = {"PR": "8", "HEAD_SHA": head, "RUN_URL": RUN_URL, "OUTSIDE": "0" if kind == "enrollment" else "",
+             "NAME": name, "CHECKS": "", "SCREENED": "", "TRUST": "writer", "FREE": "", "GATHER_RESULT": "success",
              "SCREEN_RESULT": "skipped", "SCREEN_VERDICT": "", "REVIEW_RESULT": "success", "HELD": "false",
-             "HOLD_RESULT": "skipped", "CRITICALITY_SCORE": "", "OSS_FUZZ": "", "SIZES": "", **env}
+             "HOLD_RESULT": "skipped", "CRITICALITY_SCORE": "", "OSS_FUZZ": "", "SIZES": "", "LEAK_CHECK_TOKEN": "",
+             **env}
     needs = {"needs.route.outputs.kind": kind, "needs.route.outputs.trust": given["TRUST"],
              "needs.route.outputs.held": "false", "needs.gather.outputs.name": name,
              "needs.review.result": given["REVIEW_RESULT"], "needs.screen.result": given["SCREEN_RESULT"],
@@ -615,10 +621,12 @@ def test_the_refresh_runs_after_a_review_approvals_run_alone():
     assert comment_steps_that_run(ctx) == [*sign_in, REFRESH_STEP]
     # The control: a change's review runs the post and not the refresh.
     gathered = {"digest": "d" * 64, "screen": "false", "name": "", "kind": "change"}
-    got, ctx = run_graph(dict(ITEMS["change"], trust="writer"), outputs={"gather": gathered})
+    reviewed = {"comment": "yes", "record": "review/77/" + "a" * 32}
+    got, ctx = run_graph(dict(ITEMS["change"], trust="writer"), outputs={"gather": gathered, "review": reviewed})
     assert got["comment"] == "success"
     # (The step that takes the label off reads the post's output, which no step has written here.)
-    assert comment_steps_that_run(ctx) == [*sign_in, "Post the comment and record the verdict"]
+    assert comment_steps_that_run(ctx) == [*sign_in, "Install the public leak check", "Read the review",
+                                           "Post the comment and record the verdict"]
     # Not on a run by hand, which never carries route's refresh.
     got, _ = run_graph({"refresh": "true", "pr": "8", "sha": HEAD}, event="workflow_dispatch", ref="refs/heads/main")
     assert got["comment"] == "skipped"
@@ -786,8 +794,8 @@ def result_change(tmp_path, output):
                               "SESSION": as_text(evaluate(result_step["env"]["SESSION"], ctx)), "HEAD_SHA": HEAD,
                               "KIND": "change", "ISSUE": "", "GITHUB_STEP_SUMMARY": os.devnull})
     assert run.returncode == 0, run.stdout + run.stderr
-    [line] = [line for line in written.read_text().splitlines() if line.startswith("change=")]
-    return line[len("change="):]
+    assert not [line for line in written.read_text().splitlines() if line.startswith("change=")]
+    return json.loads((tmp_path / "temp" / "review-record.json").read_text())["change"]
 
 
 @pytest.mark.parametrize("choices, kept, title", [

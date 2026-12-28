@@ -134,9 +134,10 @@ name: "Review"
 #            the build's results, with .claude/skills/review-enrollment/SKILL.md for where those are. It gives a
 #            structured output: the comment that asks the maintainer for each fix, any finding held back (review.md,
 #            rule 6), and a verdict for each check of review.md (pass, fail, person, or optional for a weak F5 or F8)
-#            with the reason of each one that is not pass. The comment, the verdicts and the reasons
-#            are the job's outputs, from which the comment job writes the review comment and the check run Enrollment
-#            review (below); no file and no artifact holds them. When the Review step fails or runs out of its 45
+#            with the reason of each one that is not pass. The comment, the verdicts and the reasons go into one
+#            record in the private bucket (the step "Store the review for the comment job"), from which the comment job
+#            writes the review comment and the check run Enrollment review (below); the job's outputs name the record
+#            and hold none of its text. When the Review step fails or runs out of its 45
 #            minutes, the step "Review again" runs once more with the same inputs; no step counts the attempts.
 #            On a later push it resumes the same Claude Code session as the last review, whoever wrote the pull
 #            request (the screen still reads the new text first), when no commit since the commit it reviewed then
@@ -145,9 +146,9 @@ name: "Review"
 #            for and why, and reviews only the diff since the commit it reviewed then, with one exception: check D3 of
 #            review.md answers each failing result of the Build run's report of the new head. For a change it checks
 #            what review-change.md says, on the pull request's diff and files read as data; on a later push it
-#            resumes the last change review's session for context (key review-<number>), with the head that review
-#            reviewed taken from its review comment only, under the same condition, and judges checks 4 and 5 on the
-#            whole diff again. For
+#            resumes the last change review's session for context (key checked/review-<number>-), with the head that
+#            review reviewed taken from its review comment only, under the same condition, and judges checks 4 and 5
+#            on the whole diff again. For
 #            an issue it drafts the reply as review-issue.md says, from the issue's title, body and comments, read as
 #            data, with no session kept. No job posts the draft, and it is never the public artifact or job summary:
 #            it and what a person decides on it go to the private held-findings bucket
@@ -162,11 +163,14 @@ name: "Review"
 #            stored" fails the job with `::error::NOT STORED: ...` before the model runs, and the cap does not count
 #            that run. The review does not run on a run by hand for a held head (below).
 #   session  saves the review's session in the Actions cache, for the review of the next push (below). It runs no
-#            script and reads nothing of the pull request: it moves the artifact the review job kept into the cache.
+#            script and reads nothing of the pull request: it moves the artifact the comment job kept into the cache.
+#            The review job stores the session in the private bucket, never in an artifact, and the comment job keeps
+#            it as the artifact only once the public leak check finished and passed every file of it.
 #   hold     sends each real bug in a project's own code that a review held back from its comment (review.md, rule 6)
 #            to the disclosure route as a private issue (.github/scripts/review-hold): the review job stores it in a
-#            private bucket that only this job can read, and this job sends every finding stored there, a cancelled
-#            run's too. A finding never reaches a log, an output or an artifact. Its title and text go through
+#            private bucket that no public reader reaches, and this job sends every finding stored there (held/), a
+#            cancelled run's too; the comment job reads only the review's record (review/) and session (session/) there.
+#            A finding never reaches a log, an output or an artifact. Its title and text go through
 #            .github/scripts/review-neutralize before they are posted, as the comment's do (below).
 #   comment  writes, as the oss-verify App, what the run decided. For an enrollment pull request, on every run whose
 #            gather job took the project, or that route held at the daily cap, its step "Post the comment and record
@@ -189,6 +193,10 @@ name: "Review"
 #            the triage comment starts with its own marker; an enrollment's comment then gives the fixed first
 #            sentence of the check run's conclusion, and a change's the title of its check run review
 #            (.github/scripts/review-body).
+#            Before it posts any of them, the step runs Theorem's public leak check over the comment and every string
+#            of each check run (.github/scripts/public-text-check, dispatch://INFRA-9191): a credential, a customer's
+#            name or private code posts none of them and fails the step; a check that cannot finish posts them with a
+#            warning in the log and the step summary.
 #            For every pull request it reviews or holds, the same step, or the hold's step, also posts the check run
 #            review on the head the run reviewed (.github/scripts/review-check), which R14 of
 #            dispatch://INFRA-5359/spec has main's ruleset require from this App, once agent-infra's github/ program
@@ -241,8 +249,9 @@ name: "Review"
 #            validate and the checklist. The full table, for Theorem's reviewers, is this job's summary: it adds the
 #            project's standing, stars and forks, outside participants, criticality score, OSS-Fuzz, .oss-verify/ in
 #            its repository and its status in the proofs index. Both inform the review and decide nothing.
-#   triage   does nothing but post the text triage-gather produced, or update the one already there, as the oss-verify
-#            App, with an installation token that can write pull requests in this repository only.
+#   triage   posts the text triage-gather produced, or updates the one already there, as the oss-verify App, with an
+#            installation token that can write pull requests in this repository only, once the public leak check
+#            passes it, as the comment job's posts.
 #   collect  always runs, last, and reports the check review jobs (below).
 #
 # collect, the check review jobs, runs .github/scripts/collect on every run, after all the other jobs whatever their
@@ -290,14 +299,20 @@ name: "Review"
 # outside the checkout): no shell, no network and no tool that writes, so the text of the pull request, which it reads
 # as data (review.md, rule 1), cannot make it run anything or reach the job's tokens. The action keeps the GitHub
 # identity token's request variables out of Claude Code's environment, and with allowed_non_write_users it keeps the
-# GitHub token out of the checkout's git config. Never re-run the review job with debug logging (ACTIONS_STEP_DEBUG):
-# the action then prints the whole conversation, a held finding too, to the public log. The comment job and the triage
-# job alone write to this repository: they post as the oss-verify GitHub App (oss-verify[bot]), with an installation
-# token that can write pull requests in this repository only. The comment job's token can also write its checks and
-# issues (the check run, the label and the hold comment). For the approval of held runs and the replay of a merge alone,
+# GitHub token out of the checkout's git config. A run with debug logging (a re-run with it, or ACTIONS_STEP_DEBUG)
+# reviews nothing: the action would print the whole conversation, a held finding too, and the runner every step
+# output, the review's structured output too, to the public log, so the review job's first step stops it. The comment
+# job and the triage job alone write to this repository: they post as the oss-verify GitHub App (oss-verify[bot]),
+# with an installation token that can write pull requests in this repository only. The comment job's token can also
+# write its checks and issues (the check run, the label and the hold comment). For the approval of held runs and the
+# replay of a merge alone,
 # the comment job makes a second token, which can write the runs of this repository and nothing else. Each job makes its
 # tokens from the App's client id below and its private key, which it reads at run time from Secret Manager
-# (oss-verify-github-app-key), and runs no code of the pull request or the project.
+# (oss-verify-github-app-key), and runs no code of the pull request or the project. Both jobs also read, from Secret
+# Manager, github-read-ossv-leak-check: a GitHub token with contents: read on theorem-labs/agent-infra and
+# theorem-labs/oss-verify-proofs-internal. With it they fetch Theorem's public leak check from agent-infra at the
+# pinned commit, check each file's sha256, and run it, with the held fuzz-target list, over each text before they
+# post it (.github/scripts/public-text-check).
 #
 # This repository stores no long-lived credential for any of that. dispatch://INFRA-3746 (a part of
 # dispatch://INFRA-3369) makes Theorem's identities admit this file, on refs/heads/main and only from its own events
@@ -307,8 +322,9 @@ name: "Review"
 # three applies of dispatch://INFRA-3746 (bootstrap/, anthropic-org/ and root/ in agent-infra) ran on 2026-11-17.
 # So each job that signs in (screen, review, hold, comment and triage) can sign in once this file is on main. A
 # token carries no job name, so what keeps each Google account to the job that needs it is the job's GitHub Environment,
-# which the token carries a claim for: `ossv-ci`, which the review job uses only to store a held finding or an issue's
-# draft, can be acted as only from the environment `enroll-review`, which the review job declares; `ossv-app-comment`,
+# which the token carries a claim for: `ossv-ci`, which the review job uses only to store a held finding, an issue's
+# draft, the review's record and its session in the private bucket, can be acted as only from the environment
+# `enroll-review`, which the review job declares; `ossv-app-comment`,
 # the account these jobs read the App's key as, only from `comment`, which the hold, comment and triage jobs
 # declare; the screen's account, only from `review-screen`, which the screen job declares. A job that declares no
 # environment, gather and triage-gather among them, reaches no account.
@@ -353,8 +369,11 @@ name: "Review"
 # without it.
 #
 # The review's session goes from one push to the next in the Actions cache, under the key
-# enroll-review/<pull request>/<project>/<run id>-<attempt>: ~/.claude/projects, where Claude Code keeps its sessions,
-# and ~/.claude/ossv-last-review, one line `session=<id> head=<commit>`. The gather job restores the newest entry of
+# checked/enroll-review/<pull request>/<project>/<run id>-<attempt> (a change's: checked/review-<pull request>-<run
+# id>-<attempt>): ~/.claude/projects, where Claude Code keeps its sessions, and ~/.claude/ossv-last-review, one line
+# `session=<id> head=<commit>`. The prefix checked/ holds only sessions the public leak check passed whole (the session
+# job); the gather job never restores an entry of the prefixes before it, which the workflow saved unchecked, since it
+# puts what it restores in the public artifact review-data. The gather job restores the newest entry of
 # the pull request and project; when the head descends from the commit that session reviewed, and no commit since that
 # commit brings in a commit of the base branch (after a merge of the base, the review is fresh), review-gather writes
 # the diff since then and the review resumes that session (claude --resume <id>, which keeps its id) to review only
@@ -366,9 +385,11 @@ name: "Review"
 # restores the entry could act on what the pull request put there (GitHub's dependency caching reference,
 # "Bypassing the default untrusted-trigger cache restriction"). So the gather job, which reads the pull request, only
 # restores (cache-mode: read), and keeps the session in the file the review job takes; the review job, which runs the
-# model, does not touch the cache. After the review it keeps the two paths as the artifact
-# enroll-review-session, for one day, and the session job saves that artifact, by its id, in the cache (cache-mode:
-# write): that job checks out nothing, runs no script, holds no permission and no identity token, and runs two pinned
+# model, does not touch the cache. After the review it stores the two paths in the private bucket; the comment job
+# reads them, runs the public leak check over every file, and only when that check finished and passed keeps them as
+# the artifact enroll-review-session, for one day. The session job saves that artifact, by its id, in the cache
+# (cache-mode: write): that job checks out nothing, runs no script, holds no permission and no identity token, and runs
+# two pinned
 # actions that move the files. Both are main's copy of this file, whatever the pull request changes. A run on main
 # restores only entries that a run on main saved: a pull request's own runs (pull_request, or a push to its branch)
 # save only in the scope of refs/pull/<n>/merge or of their branch, which a run on main does not restore. So the code
@@ -376,12 +397,13 @@ name: "Review"
 # What the gather job restores is still text that the pull request steered, the session of its own earlier review:
 # it is the model's context, read as data as the pull request itself is, and no step runs it.
 # A session holds the public inputs the review read and the review's own reasoning. As with every cache entry of main,
-# a pull request's own run can read it, and so can anyone signed in to GitHub, for a day, as the artifact. GitHub
+# a pull request's own run can read it, and so can anyone signed in to GitHub, for a day, as the artifact: so only a
+# session the public leak check passed whole is kept. GitHub
 # drops an entry that no run has read for 7 days, and the next review is then fresh. A save that fails is a warning,
 # never a failure, and the next review is then fresh too. A review that holds back a finding (review.md, rule 6) keeps
 # no session, because the session would hold the finding: the next push resumes the last session kept before it, or
 # starts fresh.
-# A change review keeps its session the same way under review-<number>-<run id>-<attempt>, for context only:
+# A change review keeps its session the same way under checked/review-<number>-<run id>-<attempt>, for context only:
 # review-gather takes the commit its last review reviewed from the review comment of that review, never from
 # ossv-last-review, and the review judges checks 4 and 5 on the whole diff again (.github/scripts/review-gather). Of
 # the cached file it takes the session's id, and resumes that session only when the head the file names is the commit
@@ -984,7 +1006,7 @@ jobs:
       HEAD_SHA: ${{ needs.route.outputs.sha }}
       # A change review's session, by pull request; the last `-` keeps one pull request's key from being the start of
       # another's (pull request 1 and pull request 10), which restore-keys would match.
-      CHANGE_KEY: review-${{ needs.route.outputs.pr }}-
+      CHANGE_KEY: checked/review-${{ needs.route.outputs.pr }}-
     outputs:
       digest: ${{ steps.keep.outputs.digest }}
       # true when the screen reads the item first: route's trust is screen, or the review would read text of an
@@ -1086,7 +1108,7 @@ jobs:
       - name: Restore the last review's session and the head it reviewed
         if: steps.project.outputs.kind == 'enrollment'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (sha-pinned)
-        env: {SESSION_KEY: "enroll-review/${{ needs.route.outputs.pr }}/${{ steps.project.outputs.name }}/"}
+        env: {SESSION_KEY: "checked/enroll-review/${{ needs.route.outputs.pr }}/${{ steps.project.outputs.name }}/"}
         with: {path: "~/.claude/projects\n~/.claude/ossv-last-review", key: "${{ env.SESSION_KEY }}${{ github.run_id }}-${{ github.run_attempt }}", restore-keys: "${{ env.SESSION_KEY }}"}
       # A change review that resumes its last session (a later push with no commit of the base since the head that
       # session reviewed) does so for context only: review-gather takes the head that session reviewed
@@ -1499,25 +1521,29 @@ jobs:
       # stack output spendCollectorTailnetUrl (`pulumi stack output spendCollectorTailnetUrl --stack prod` in root/).
       SPEND_COLLECTOR_URL: "http://100.116.58.240"
     outputs:
-      # The result step writes it for an enrollment or a change, never for an issue: an issue's draft, which no one has
-      # approved, is in no output (a re-run with debug logging prints outputs to the public log).
+      # yes when the result step wrote the review's record, for an enrollment or a change; never for an issue, whose
+      # draft, which no one has approved, is in no output (a re-run with debug logging prints outputs to the public log).
       comment: ${{ steps.result.outputs.comment }}
       held_object: ${{ steps.held.outputs.object }}
-      # An enrollment's verdicts and their reasons, each the structured output's object as one line of JSON, which the
-      # comment job parses: its step "Post the comment and record the verdict" writes the comment and the check run
-      # Enrollment review from them. No file and no artifact holds them.
-      verdicts: ${{ steps.result.outputs.verdicts }}
-      reasons: ${{ steps.result.outputs.reasons }}
-      # The verdicts and choices of review-change.md, as one line of JSON: of a change, and of the files of an
-      # enrollment outside its projects/<name>/ (the gather job's outside). The comment job posts the check run review
-      # from them (.github/scripts/review-check).
-      change: ${{ steps.result.outputs.change }}
-      # The id of the artifact enroll-review-session, which the session job saves in the cache; empty when no session
-      # is kept.
-      session: ${{ steps.session.outputs.artifact-id }}
+      # The name of the review's record in the private bucket: its comment, an enrollment's verdicts and their reasons,
+      # and the verdicts and choices of review-change.md (the step "Store the review for the comment job"). The comment
+      # job reads the record from there, so no output, step env or log holds the review's text before the public leak
+      # check reads it: GitHub's runner prints each step's env in the public log.
+      record: ${{ steps.record.outputs.object }}
+      # The name of the review's session in the private bucket (the step "Store the review's session for the comment
+      # job"); empty when no session is kept. The comment job keeps it as the artifact the session job saves.
+      session_object: ${{ steps.session.outputs.object }}
       # Its kind, which the session job reads to select the cache key; it does not read the event.
       kind: ${{ needs.gather.outputs.kind || needs.route.outputs.kind }}
     steps:
+      # With debug logging on, GitHub's runner prints every step output in the public log (FileCommandManager, "Set
+      # output"), the action's structured output too, which holds the review's text before the public leak check
+      # reads it, and the action prints the conversation. runner.debug is 1 exactly then. So no model runs.
+      - name: No review with debug logging
+        if: runner.debug == '1'
+        run: |
+          echo "::error::This run has debug logging on, which prints the review's text to this public log. Re-run it without debug logging."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)
         with: {persist-credentials: false, fetch-depth: 0}
       # The cap on the model runs of the issue path: this repository is public, so anyone with a GitHub account can open
@@ -1725,30 +1751,31 @@ jobs:
               > "$RUNNER_TEMP/issue-draft.md"
             exit 0
           fi
-          # The job's outputs that the comment job reads, each in one environment variable of its step: Linux refuses
-          # to start a process with one over 128 KiB, so each is cut until it is at most 100,000 bytes. The comment
-          # first to the 50,000 characters review-body keeps of it, then to half of that, as often as it takes.
-          delimiter="comment_$(openssl rand -hex 16)"
+          # The review's record, which the comment job reads from the private bucket (the step "Store the review for the
+          # comment job"): each text is one environment variable of the comment job's step, and Linux refuses to start a
+          # process with one over 128 KiB, so each is cut until it is at most 100,000 bytes. The comment first to the
+          # 50,000 characters review-body keeps of it, then to half of that, as often as it takes.
           for limit in 50000 25000 12500 6250 3125 0; do
             jq -r --argjson n "$limit" '.comment[0:$n]' <<< "$out" > "$RUNNER_TEMP/comment.md"
             (( $(wc -c < "$RUNNER_TEMP/comment.md") > 100000 )) || break
           done
-          { echo "comment<<$delimiter"; cat "$RUNNER_TEMP/comment.md"; echo "$delimiter"; } >> "$GITHUB_OUTPUT"
+          jq -j --argjson n "$limit" '.comment[0:$n] | if type == "string" then . else tojson end' <<< "$out" \
+            > "$RUNNER_TEMP/record-comment"
+          verdicts="" reasons=""
           # Only an enrollment's schema has reasons and a held finding, and only an enrollment's verdicts are read: the
           # comment job records them in the check run Enrollment review. jq -c writes each on one line. Only a check id's
           # verdict and reason are kept, and only a verdict of a word (review-verdict reads no other; it counts any
           # other as person). Each reason is cut to the 1,500 characters the check run shows (review-verdict's
           # REASON_LIMIT), and all of them to half of that, as often as it takes.
           if [ "$KIND" = enrollment ]; then
-            echo "verdicts=$(jq -c '.verdicts | if type == "object" then with_entries(select((.key | test("\\A[A-G][0-9]?\\z"))
-              and (.value | type == "string" and length <= 8))) else {} end' <<< "$out")" >> "$GITHUB_OUTPUT"
+            verdicts=$(jq -c '.verdicts | if type == "object" then with_entries(select((.key | test("\\A[A-G][0-9]?\\z"))
+              and (.value | type == "string" and length <= 8))) else {} end' <<< "$out")
             for limit in 1500 750 375 187 93 46 0; do
               reasons=$(jq -c --argjson n "$limit" '.reasons | if type == "object" then
                 with_entries(select((.key | test("\\A[A-G][0-9]?\\z")) and (.value | type == "string"))
                   | .value |= .[0:$n]) else {} end' <<< "$out")
               (( $(printf '%s' "$reasons" | wc -c) > 100000 )) || break
             done
-            echo "reasons=$reasons" >> "$GITHUB_OUTPUT"
           fi
           # The verdicts and choices of review-change.md, for the check run review (.github/scripts/review-check): a
           # change's own, or an enrollment's `change`, of its files outside projects/<name>/; null when there are none.
@@ -1768,33 +1795,63 @@ jobs:
                 else null end' <<< "$out")
             (( $(printf '%s' "$change" | wc -c) > 100000 )) || break
           done
-          echo "change=$change" >> "$GITHUB_OUTPUT"
+          printf '%s' "$verdicts" > "$RUNNER_TEMP/record-verdicts"
+          printf '%s' "$reasons" > "$RUNNER_TEMP/record-reasons"
+          printf '%s' "$change" > "$RUNNER_TEMP/record-change"
+          jq -n --rawfile comment "$RUNNER_TEMP/record-comment" --rawfile verdicts "$RUNNER_TEMP/record-verdicts" \
+            --rawfile reasons "$RUNNER_TEMP/record-reasons" --rawfile change "$RUNNER_TEMP/record-change" \
+            '{comment: $comment, verdicts: $verdicts, reasons: $reasons, change: $change}' > "$RUNNER_TEMP/review-record.json"
+          { echo "comment=yes"; echo "record=yes"; } >> "$GITHUB_OUTPUT"
           { echo '<!-- held finding -->'; jq -r '.held // ""' <<< "$out"; } > "$RUNNER_TEMP/held-finding.md"
           if jq -e '(.held // "") | test("\\S")' <<< "$out" > /dev/null; then echo "held=yes" >> "$GITHUB_OUTPUT"
           else mkdir -p ~/.claude && printf 'session=%s head=%s\n' "$SESSION" "$HEAD_SHA" > ~/.claude/ossv-last-review; fi
-      # A session that holds a held finding is not kept: any run of a pull request can read main's cache. This job only
-      # restores the cache, so it keeps the session as an artifact, for a day, and the session job saves it in the cache.
-      # The artifact's root is ~/.claude, where both paths are. A failed upload, as a failed save before, is a warning,
-      # and the next review is then fresh.
-      - name: Keep this review's session for the next push's review
-        id: session
-        if: ${{ steps.result.outputs.held != 'yes' && (env.KIND == 'enrollment' || env.KIND == 'change') }}
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (sha-pinned)
-        with: {name: enroll-review-session, path: "~/.claude/projects\n~/.claude/ossv-last-review", include-hidden-files: true, if-no-files-found: warn, retention-days: 1, overwrite: true}
       # A sign-in of its own, after the model: its 300 s token is minted for the store step that follows, never older.
       - name: Sign in to Google Cloud to store the held finding, or an issue's draft
         id: gcp-held
-        if: ${{ steps.result.outputs.held == 'yes' || env.KIND == 'issue' }}
+        if: ${{ steps.result.outputs.record == 'yes' || steps.result.outputs.held == 'yes' || env.KIND == 'issue' }}
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0 (sha-pinned)
         with: {workload_identity_provider: "${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER }}", service_account: "${{ env.GCP_SERVICE_ACCOUNT }}", token_format: access_token, access_token_lifetime: 300s, create_credentials_file: false, export_environment_variables: false}
+      # The review's record (its comment, an enrollment's verdicts and reasons, and the verdicts and choices of
+      # review-change.md), into the private bucket under review/, which the hold job does not read. The comment job
+      # reads it back by the object's name, this job's output record: no output, step env or log holds its text.
+      - name: Store the review for the comment job
+        id: record
+        if: ${{ steps.result.outputs.record == 'yes' }}
+        env: {GCP_ACCESS_TOKEN: "${{ steps.gcp-held.outputs.access_token }}", RUN_ID: "${{ github.run_id }}", RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"}
+        run: |
+          set -euo pipefail
+          name="review/$RUN_ID/$(openssl rand -hex 16)"
+          header=$(printf 'oss-verify review v1\npr: %s\nhead: %s\nproject: %s\nrun: %s\n---' "$PR" "$HEAD_SHA" "$NAME" "$RUN_URL")
+          generation=$(.github/scripts/held-bucket-put "$name" "$header" "$RUNNER_TEMP/review-record.json")
+          echo "object=$name" >> "$GITHUB_OUTPUT" && echo "Stored the review as $name, generation $generation."
+      # A session that holds a held finding is not kept: any run of a pull request can read main's cache. Any other
+      # session (Claude Code's transcript, which holds the review's text) goes to the private bucket under session/,
+      # never to an artifact, which any signed-in account can download from this public repository: the comment job
+      # keeps it as the artifact the session job saves in the cache only once the public leak check finished and passed
+      # every file of it. A failed store is a warning, and the next review is then fresh.
+      - name: Store the review's session for the comment job
+        id: session
+        if: ${{ steps.result.outputs.held != 'yes' && (env.KIND == 'enrollment' || env.KIND == 'change') }}
+        continue-on-error: true
+        env: {GCP_ACCESS_TOKEN: "${{ steps.gcp-held.outputs.access_token }}", RUN_ID: "${{ github.run_id }}"}
+        run: |
+          set -euo pipefail
+          tar -czf "$RUNNER_TEMP/session.tgz" -C ~/.claude projects ossv-last-review
+          name="session/$RUN_ID/$(openssl rand -hex 16)"
+          # The token reaches curl as a header file, never as an argument.
+          curl -q -sSf --max-time 120 -X POST -H @<(builtin printf 'Authorization: Bearer %s\n' "$GCP_ACCESS_TOKEN") \
+            -H 'Content-Type: application/gzip' --data-binary @"$RUNNER_TEMP/session.tgz" \
+            "https://storage.googleapis.com/upload/storage/v1/b/theorem-agent-infra-oss-verify-held-findings/o?uploadType=media&ifGenerationMatch=0&name=${name//\//%2F}" \
+            | jq -er '.generation | select(type == "string" and test("^[0-9]{1,20}$"))' > /dev/null
+          echo "object=$name" >> "$GITHUB_OUTPUT" && echo "Stored the review's session as $name."
       # An issue's draft, into the private bucket under issue-drafts/, which the hold job does not read; the job
       # summary names the command a person at Theorem reads it with (.github/scripts/store-issue-draft).
       - name: Store the issue draft for a person
         if: env.KIND == 'issue'
         env: {GCP_ACCESS_TOKEN: "${{ steps.gcp-held.outputs.access_token }}", RUN_ID: "${{ github.run_id }}", RUN_ATTEMPT: "${{ github.run_attempt }}", RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"}
         run: .github/scripts/store-issue-draft "$RUNNER_TEMP/issue-draft.md"
-      # Into the private bucket only the hold job reads (the top of this file); never a log, an output or an artifact.
+      # Into the private bucket under held/, which only the hold job reads (the top of this file); never a log, an output
+      # or an artifact.
       - name: Store the held finding for the hold job
         id: held
         if: ${{ steps.result.outputs.held == 'yes' }}
@@ -1805,34 +1862,6 @@ jobs:
           header=$(printf 'oss-verify held finding v1\npr: %s\nhead: %s\nproject: %s\nrun: %s\n---' "$PR" "$HEAD_SHA" "$NAME" "$RUN_URL")
           generation=$(.github/scripts/held-bucket-put "$name" "$header" "$RUNNER_TEMP/held-finding.md")
           echo "object=$name" >> "$GITHUB_OUTPUT" && echo "Stored the held finding as $name, generation $generation."
-
-  session:
-    # Saves the session the review job kept in the Actions cache, under the key the gather job restores from, for the
-    # review of the next push (the top of this file). The gather job reads the pull request and the review job runs the
-    # model, so neither writes the cache. This job writes it, and it processes no input of the pull request before it
-    # writes, as GitHub's dependency caching reference asks of a job that declares a write-capable cache-mode on an
-    # untrusted trigger: it checks out nothing, runs no script, holds no permission and no identity token, and its two
-    # pinned actions move the one artifact the review job uploaded, by that artifact's id, into the cache. A save that fails is
-    # a warning, never a failure, as a cache save is in any job: the next review is then fresh.
-    needs: [route, gather, review]
-    if: ${{ !cancelled() && needs.review.outputs.session != '' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    cache-mode: write
-    permissions: {}
-    env:
-      # Kind comes from the review job's output. The review job does not write the cache, so this job selects its key
-      # without reading any event data.
-      KIND: ${{ needs.review.outputs.kind }}
-      SESSION_KEY: ${{ needs.review.outputs.kind == 'change' && format('review-{0}-', needs.route.outputs.pr) || format('enroll-review/{0}/{1}/', needs.route.outputs.pr, needs.gather.outputs.name) }}
-    steps:
-      - name: Take the session the review job kept
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2 (sha-pinned)
-        with: {artifact-ids: "${{ needs.review.outputs.session }}", path: "~/.claude"}
-      - name: Keep it for the next push's review
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (sha-pinned)
-        with: {path: "~/.claude/projects\n~/.claude/ossv-last-review", key: "${{ env.SESSION_KEY }}${{ github.run_id }}-${{ github.run_attempt }}"}
 
   hold:
     # Sends every finding stored in the held-findings bucket to the disclosure route as a private issue
@@ -2031,7 +2060,7 @@ jobs:
                           && (needs.screen.outputs.verdict != 'clean' || needs.review.result == 'failure'
                               || needs.review.result == 'cancelled'))))))) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     # The GitHub Environment is what gets this job the App's key and keeps it from every other job: its identity
     # token carries an `environment` claim, and only a token with that claim may act as ossv-app-comment, the
     # dedicated reader of the key for these jobs (Theorem's infrastructure code). Its one protection rule is
@@ -2057,8 +2086,9 @@ jobs:
       # review-check reads for a reserved choice and for a hold (approval.py's person_approval).
       contents: read
       # Only for the GitHub identity token that Google's federation trades for an access token of
-      # ossv-app-comment@theorem-agent-root, which reads the App's key. It writes with the oss-verify App's token, not
-      # this job's, and runs no code of the pull request.
+      # ossv-app-comment@theorem-agent-root, which reads the App's key, the leak check's read token and the review's
+      # record in the private bucket. It writes with the oss-verify App's token, not this job's, and runs no code of the
+      # pull request.
       id-token: write
     env:
       # The review job's provider, and the account only a job in this environment can act as
@@ -2084,6 +2114,10 @@ jobs:
       # Whether this job records the check run Enrollment review: an enrollment whose project the gather job took, or
       # one that route held at the daily cap, on every path, held or not.
       RECORD: ${{ needs.route.outputs.kind == 'enrollment' && (needs.gather.outputs.name != '' || needs.route.outputs.trust == 'cap') }}
+    outputs:
+      # The id of the artifact enroll-review-session, which the session job saves in the cache; empty when no session
+      # is kept.
+      session: ${{ steps.session.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)
         with:
@@ -2138,6 +2172,39 @@ jobs:
           permission-checks: write
           permission-pull-requests: write
           permission-issues: write
+
+      # Theorem's public leak check, which the step "Post the comment and record the verdict" runs over the exact text of
+      # the review's comment and check runs before it posts them (.github/scripts/public-text-check): a finding posts
+      # none of them and fails the step, and a check that cannot finish posts with a warning. This step never fails;
+      # what it could not do, the check says. A refresh posts the App's own record, which holds no text of the review.
+      - name: Install the public leak check
+        id: leak-check
+        if: env.APPROVE != 'true' && (env.RECORD == 'true' || (env.KIND == 'change' && env.HOLDING != 'true'))
+        env:
+          GCP_ACCESS_TOKEN: ${{ steps.gcp.outputs.access_token }}
+        run: .github/scripts/public-text-check install
+
+      # The review's comment, verdicts, reasons and change, from the private bucket where the review job stored them
+      # (its step "Store the review for the comment job"), into this runner's temporary directory: never an output or a
+      # step's env, which the public log can show before the public leak check reads them.
+      - name: Read the review
+        id: review-read
+        if: env.APPROVE != 'true' && needs.review.outputs.record != ''
+        env:
+          GCP_ACCESS_TOKEN: ${{ steps.gcp.outputs.access_token }}
+          OBJECT: ${{ needs.review.outputs.record }}
+        run: |
+          set -euo pipefail
+          [[ $OBJECT =~ ^review/[0-9]+/[0-9a-f]{32}$ ]] || { echo "::error::$OBJECT is not a review this job reads."; exit 1; }
+          curl -q -sSf --max-time 60 -H @<(builtin printf 'Authorization: Bearer %s\n' "$GCP_ACCESS_TOKEN") \
+            -o "$RUNNER_TEMP/review.object" \
+            "https://storage.googleapis.com/storage/v1/b/theorem-agent-infra-oss-verify-held-findings/o/${OBJECT//\//%2F}?alt=media"
+          # The object is held-bucket-put's header, to its line ---, and then the record.
+          sed '1,/^---$/d' "$RUNNER_TEMP/review.object" \
+            | jq -ce 'select(type == "object" and ([.comment, .verdicts, .reasons, .change] | all(type == "string")))' \
+            > "$RUNNER_TEMP/review.part"
+          mv "$RUNNER_TEMP/review.part" "$RUNNER_TEMP/review.json"
+          echo "Read the review $OBJECT."
 
       # A token of its own, with actions: write alone, made only when the screen passed a held head (APPROVE) or for
       # the replay of a merge (REPLAY). The App's configuration has actions: write (gh api apps/oss-verify), but
@@ -2349,15 +2416,13 @@ jobs:
           REPO: ${{ github.repository }}
           PR: ${{ needs.route.outputs.pr }}
           HEAD_SHA: ${{ needs.route.outputs.sha }}
+          # The public leak check's read of the held fuzz targets (the step "Install the public leak check").
+          LEAK_CHECK_TOKEN: ${{ steps.leak-check.outputs.token }}
           # The check run's details_url: this run.
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          # The review's comment, and an enrollment's verdicts and their reasons (the review job's outputs).
-          REVIEW: ${{ needs.review.outputs.comment }}
-          VERDICTS: ${{ needs.review.outputs.verdicts }}
-          REASONS: ${{ needs.review.outputs.reasons }}
-          # The verdicts and choices of review-change.md, of a change or of an enrollment's files outside its project,
-          # and how many such files the enrollment changes, for the check run review.
-          CHANGE: ${{ needs.review.outputs.change }}
+          # The review's comment, an enrollment's verdicts and their reasons, and the verdicts and choices of
+          # review-change.md come from the record that the step "Read the review" left (below), not from this env.
+          # How many files outside its project an enrollment changes, for the check run review.
           OUTSIDE: ${{ needs.gather.outputs.outside }}
           NAME: ${{ needs.gather.outputs.name }}
           CHECKS: ${{ needs.gather.outputs.checks }}
@@ -2380,6 +2445,17 @@ jobs:
           SIZES: ${{ needs.gather.outputs.sizes }}
         run: |
           set -euo pipefail
+          # The review's texts, which review-body, review-verdict and review-check read from their environment: from the
+          # record the step "Read the review" took from the private bucket, never from this step's env, which the public
+          # log shows. Each is empty when no review ran.
+          REVIEW="" VERDICTS="" REASONS="" CHANGE=""
+          if [ -f "$RUNNER_TEMP/review.json" ]; then
+            REVIEW=$(jq -j .comment "$RUNNER_TEMP/review.json"; printf x) && REVIEW=${REVIEW%x}
+            VERDICTS=$(jq -j .verdicts "$RUNNER_TEMP/review.json")
+            REASONS=$(jq -j .reasons "$RUNNER_TEMP/review.json")
+            CHANGE=$(jq -j .change "$RUNNER_TEMP/review.json")
+          fi
+          export REVIEW VERDICTS REASONS CHANGE
           # A pull request's comment only: a run for an issue has no pull request, and an issue's draft is never posted.
           [[ ${PR:-} =~ ^[0-9]+$ ]] || { echo "::error::This run has no pull request, so nothing is posted."; exit 1; }
           [[ ${HEAD_SHA:-} =~ ^[0-9a-f]{40}$ ]] || { echo "::error::This run names no head commit, so nothing is posted."; exit 1; }
@@ -2432,16 +2508,29 @@ jobs:
           # The check run review, before anything is posted: review-check reads CHANGE, OUTSIDE and NAME, and the
           # pull request's reviews for a choice reserved for a person and, with HOLD, for the hold.
           check=$(HOLD=$hold JOB=$job .github/scripts/review-check)
+          # Each text this step posts goes through the public leak check before anything is posted: the strings of each
+          # check run as GitHub shows them, and the comment. A finding posts none of them and fails the step. The
+          # links that go into the check run review's summary below are this run's address and the comment's.
+          jq -r '.. | strings' <<< "$check" > "$RUNNER_TEMP/check.txt"
+          texts=("$RUNNER_TEMP/check.txt")
+          if [ "$RECORD" = true ]; then
+            jq -r '.. | strings' <<< "$verdict" > "$RUNNER_TEMP/verdict.txt"
+            texts+=("$RUNNER_TEMP/verdict.txt")
+          fi
+          if [ -z "$hold" ] && [ "$current" = "$HEAD_SHA" ]; then
+            rules=review-change.md
+            [ "$RECORD" != true ] || rules=review.md
+            CONCLUSION=$conclusion RULES=$rules TITLE=$(jq -r .output.title <<< "$check") .github/scripts/review-body \
+              > "$RUNNER_TEMP/comment.md"
+            texts+=("$RUNNER_TEMP/comment.md")
+          fi
+          .github/scripts/public-text-check check "the review's comment and check runs" "${texts[@]}"
           url=""
           if [ -n "$hold" ]; then
             echo "No comment: the review gave no verdicts ($hold${job:+, the $job job}), and an earlier comment stays."
           elif [ "$current" != "$HEAD_SHA" ]; then
             echo "The pull request's head is now $current, not $HEAD_SHA: the run of $current posts the comment."
           else
-            rules=review-change.md
-            [ "$RECORD" != true ] || rules=review.md
-            CONCLUSION=$conclusion RULES=$rules TITLE=$(jq -r .output.title <<< "$check") .github/scripts/review-body \
-              > "$RUNNER_TEMP/comment.md"
             # Ours is the oss-verify App's comment that starts with the marker.
             existing=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
               --jq '.[] | select(.user.login == "oss-verify[bot]" and (.body | startswith("<!-- oss-verify-review -->"))) | .id')
@@ -2524,6 +2613,84 @@ jobs:
               || [[ $out == *"(HTTP 404)"* ]] || { echo "::error::the hold comment $id could not be deleted: $out"; exit 1; }
           done <<< "$held"
 
+      # A sign-in of its own for the session's read: the job's first token lives 300 s, and this step can come later
+      # than that. Unlike the job's first sign-in, its failure fails nothing but the keeping of the session: the next
+      # step then reads nothing and fails alone.
+      - name: Sign in to Google Cloud to read the review's session
+        id: gcp-session
+        if: needs.review.outputs.session_object != ''
+        continue-on-error: true
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0 (sha-pinned)
+        with:
+          workload_identity_provider: ${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_lifetime: 300s
+          create_credentials_file: false
+          export_environment_variables: false
+
+      # The review's session, from the private bucket (the review job's step "Store the review's session for the
+      # comment job"), through the public leak check: every file of it, since it holds the review's text and what the
+      # review read. Only a check that finished and passed lets the step after it keep the session as the artifact the
+      # session job saves in the cache, which any run of a pull request can read (MUST_FINISH=1). A finding, a check that
+      # could not finish or a read that fails fails this step alone, and the next review is then fresh.
+      - name: Read the review's session and check it
+        id: session-check
+        if: needs.review.outputs.session_object != ''
+        continue-on-error: true
+        env:
+          GCP_ACCESS_TOKEN: ${{ steps.gcp-session.outputs.access_token }}
+          OBJECT: ${{ needs.review.outputs.session_object }}
+          LEAK_CHECK_TOKEN: ${{ steps.leak-check.outputs.token }}
+          MUST_FINISH: "1"
+        run: |
+          set -euo pipefail
+          [[ $OBJECT =~ ^session/[0-9]+/[0-9a-f]{32}$ ]] || { echo "::error::$OBJECT is not a session this job reads."; exit 1; }
+          curl -q -sSf --max-time 120 -H @<(builtin printf 'Authorization: Bearer %s\n' "$GCP_ACCESS_TOKEN") \
+            -o "$RUNNER_TEMP/session.tgz" \
+            "https://storage.googleapis.com/storage/v1/b/theorem-agent-infra-oss-verify-held-findings/o/${OBJECT//\//%2F}?alt=media"
+          mkdir -p "$RUNNER_TEMP/session"
+          tar --no-same-owner --no-same-permissions -xzf "$RUNNER_TEMP/session.tgz" -C "$RUNNER_TEMP/session"
+          mapfile -d '' files < <(find "$RUNNER_TEMP/session" -type f -print0)
+          (( ${#files[@]} )) || { echo "::error::The review's session holds no file."; exit 1; }
+          .github/scripts/public-text-check check "the review's session" "${files[@]}"
+
+      - name: Keep the review's session for the next push's review
+        id: session
+        if: steps.session-check.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (sha-pinned)
+        with: {name: enroll-review-session, path: "${{ runner.temp }}/session/projects\n${{ runner.temp }}/session/ossv-last-review", include-hidden-files: true, if-no-files-found: warn, retention-days: 1, overwrite: true}
+
+  session:
+    # Saves the session the comment job kept in the Actions cache, under the key the gather job restores from, for the
+    # review of the next push (the top of this file). The gather job reads the pull request and the review job runs the
+    # model, so neither writes the cache. This job writes it, and it processes no input of the pull request before it
+    # writes, as GitHub's dependency caching reference asks of a job that declares a write-capable cache-mode on an
+    # untrusted trigger: it checks out nothing, runs no script, holds no permission and no identity token, and its two
+    # pinned actions move the one artifact the comment job uploaded, by that artifact's id, into the cache. The comment
+    # job uploads it only once the public leak check passed every file of the session. A save that fails is
+    # a warning, never a failure, as a cache save is in any job: the next review is then fresh.
+    needs: [route, gather, review, comment]
+    if: ${{ !cancelled() && needs.comment.outputs.session != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    cache-mode: write
+    permissions: {}
+    env:
+      # Kind comes from the review job's output. The review job does not write the cache, so this job selects its key
+      # without reading any event data.
+      KIND: ${{ needs.review.outputs.kind }}
+      SESSION_KEY: ${{ needs.review.outputs.kind == 'change' && format('checked/review-{0}-', needs.route.outputs.pr) || format('checked/enroll-review/{0}/{1}/', needs.route.outputs.pr, needs.gather.outputs.name) }}
+    steps:
+      - name: Take the session the comment job kept
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2 (sha-pinned)
+        with: {artifact-ids: "${{ needs.comment.outputs.session }}", path: "~/.claude"}
+      - name: Keep it for the next push's review
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (sha-pinned)
+        with: {path: "~/.claude/projects\n~/.claude/ossv-last-review", key: "${{ env.SESSION_KEY }}${{ github.run_id }}-${{ github.run_attempt }}"}
+
   triage-gather:
     # Writes the triage comment of a pull request that touches projects/, after a Triage run that ended success, or on
     # a run by hand that a person starts (route's output triage). It reads the pull request through the GitHub API, as
@@ -2567,13 +2734,14 @@ jobs:
     # that token from the App's client id and its private key, which it reads at run time from Secret Manager
     # (oss-verify-github-app-key in theorem-agent-infra), signing in with this job's GitHub identity token by Google
     # workload identity federation (Theorem's infrastructure code). This repository stores no copy of the key. It
-    # does nothing but post that text, and runs no code of the pull request.
+    # does nothing but post that text, after Theorem's public leak check passes it (.github/scripts/public-text-check,
+    # main's), and runs no code of the pull request.
     needs: [route, triage-gather]
     if: >-
       needs.triage-gather.outputs.comment != ''
       && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 5
     # The GitHub Environment is what gets this job the App's key and keeps it from every other job: its identity
     # token carries an `environment` claim, and only a token with that claim may act as ossv-app-comment, the
     # dedicated reader of the key for these jobs (Theorem's infrastructure code). Its one protection rule is
@@ -2590,9 +2758,11 @@ jobs:
       group: review-triage-${{ needs.route.outputs.pr }}
       cancel-in-progress: true
     permissions:
+      # Only for the checkout of .github/scripts, main's (public-text-check).
+      contents: read
       # Only for the GitHub identity token that Google's federation trades for an access token of
-      # ossv-app-comment@theorem-agent-root, which reads the App's key. This job posts text and runs no code of the
-      # pull request.
+      # ossv-app-comment@theorem-agent-root, which reads the App's key and the leak check's read token. This job posts
+      # text and runs no code of the pull request.
       id-token: write
     env:
       # Theorem's Google project, as Theorem's infrastructure code declares them. Public identifiers, not
@@ -2601,6 +2771,11 @@ jobs:
       GCP_WORKLOAD_IDENTITY_PROVIDER: projects/844532188053/locations/global/workloadIdentityPools/github/providers/github-ossv
       GCP_SERVICE_ACCOUNT: ossv-app-comment@theorem-agent-root.iam.gserviceaccount.com
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
       - name: Sign in to Google Cloud
         id: gcp
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0 (sha-pinned)
@@ -2640,13 +2815,24 @@ jobs:
           private-key: ${{ steps.key.outputs.key }}
           permission-pull-requests: write
 
+      # As in the comment job: it never fails, and what it could not do, the check says.
+      - name: Install the public leak check
+        id: leak-check
+        env:
+          GCP_ACCESS_TOKEN: ${{ steps.gcp.outputs.access_token }}
+        run: .github/scripts/public-text-check install
+
       - name: Post the comment, or update the one already there
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           REPO: ${{ github.repository }}
           PR: ${{ needs.route.outputs.pr }}
           COMMENT: ${{ needs.triage-gather.outputs.comment }}
+          LEAK_CHECK_TOKEN: ${{ steps.leak-check.outputs.token }}
         run: |
+          # The exact comment goes through the public leak check first: a finding posts nothing and fails the step.
+          printf '%s' "$COMMENT" > "$RUNNER_TEMP/triage.md"
+          .github/scripts/public-text-check check "the triage comment" "$RUNNER_TEMP/triage.md"
           # Ours is the oss-verify App's comment that starts with the marker.
           existing=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
             --jq '.[] | select(.user.login == "oss-verify[bot]" and (.body | startswith("<!-- oss-verify-triage -->"))) | .id')
@@ -2717,7 +2903,7 @@ jobs:
                 || (needs.screen.result == 'success' && needs.screen.outputs.verdict == 'clean'))
             && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') }}
           SESSION: ${{ needs.session.result }}
-          ASKED_SESSION: ${{ needs.review.outputs.session != '' }}
+          ASKED_SESSION: ${{ needs.comment.outputs.session != '' }}
           HOLD: ${{ needs.hold.result }}
           ASKED_HOLD: >-
             ${{ needs.review.result != 'skipped' && (needs.gather.outputs.kind || needs.route.outputs.kind) == 'enrollment'

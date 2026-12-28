@@ -15,8 +15,9 @@
 #     [CURRENT_OBJECT=<this run's object>] .github/scripts/review-hold <work directory>
 #
 # The bucket is theorem-agent-infra-oss-verify-held-findings (Theorem's infrastructure code): review.yml's review job,
-# as ossv-ci, creates objects in it: held/<run id>/<32 random hex digits> for a held finding, and
-# issue-drafts/<issue>/<run id>-<attempt> for an issue's draft, which this script never reads. The hold job, as
+# as ossv-ci, creates objects in it: held/<run id>/<32 random hex digits> for a held finding, and, which this script
+# never reads, issue-drafts/<issue>/<run id>-<attempt> for an issue's draft, and review/<run id>/<32 hex digits> and
+# session/<run id>/<32 hex digits> for the review's record and session, which the comment job reads. The hold job, as
 # ossv-app-comment, can list, read and delete them; this script lists only held/. It reads at most 20 objects in one
 # run, this run's first, each of at most 1.1 MB, and only their bytes, never their metadata. An object another hold job
 # deleted meanwhile (404) is gone, not a failure. It fails only when CURRENT_OBJECT, this run's own finding, is not
