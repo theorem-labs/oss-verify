@@ -17,8 +17,9 @@
 # an account-wide one, or a read-only one from a writable one. A command that prints the same fixed token every
 # time is accepted, and then "minted for this build" is false however carefully the rest of the path behaves.
 #
-# Theorem builds a listed library in one place: the job `build (private)` of enroll-build.yml in
-# theorem-labs/oss-verify-proofs-internal. That job sets OSS_VERIFY_GIT_TOKEN_COMMAND to a command that signs in with
+# Theorem builds a listed library in one place: the job `build (private)` of enroll-build.yml in Theorem's private
+# statements repository, whose name this repository does not publish (.github/workflows/enroll-dispatch.yml). That
+# job sets OSS_VERIFY_GIT_TOKEN_COMMAND to a command that signs in with
 # the job's own identity and mints an installation token of the OSS Verify GitHub App with contents:read for that one
 # repository. The enrollment build in .github/workflows/build.yaml sets no command and must never be given one: it
 # builds code from anyone, so an enrollment there that names a listed library fails here.
@@ -30,6 +31,6 @@ echo "github-read-token: no token for $1/$2: OSS_VERIFY_GIT_TOKEN_COMMAND names 
   "default mints none." >&2
 echo "  Set OSS_VERIFY_GIT_TOKEN_COMMAND to a command that takes <owner> <repo> and prints a token that may" \
   "read only that repository." >&2
-echo "  Theorem builds such a library in the job build (private) of enroll-build.yml in" \
-  "theorem-labs/oss-verify-proofs-internal, which sets it." >&2
+echo "  Theorem builds such a library in the job build (private) of enroll-build.yml in its private" \
+  "statements repository, which sets it." >&2
 exit 1

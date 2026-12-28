@@ -20,8 +20,8 @@
 # describes the whole path.
 #
 # The enrollment build in .github/workflows/build.yaml has no token command and must never be given one: it builds
-# code from anyone. Theorem builds a library listed here in the job build (private) of enroll-build.yml in
-# theorem-labs/oss-verify-proofs-internal, which sets the command.
+# code from anyone. Theorem builds a library listed here in the job build (private) of enroll-build.yml in its
+# private statements repository, which sets the command.
 #
 # repository	why it is private
 https://github.com/theorem-labs/cjson-ossv267	ours and not public

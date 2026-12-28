@@ -542,6 +542,10 @@ class TestMinting:
         assert f"{check_build.TOKEN_COMMAND} exited 1" in said
         assert "no token for theorem-labs/theorem-cli-internal" in said
         assert check_build.TOKEN_COMMAND_ENV in said
+        assert "the job build (private) of enroll-build.yml" in said
+        # The private statements repository's name is not published here (.github/workflows/enroll-dispatch.yml),
+        # and this message goes to the build's log.
+        assert "oss-verify-proofs-internal" not in said
         assert TOKEN not in said
 
 
