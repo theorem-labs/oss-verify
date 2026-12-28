@@ -314,9 +314,10 @@ def owner_and_name(repo):
 
 
 def mint_token(repo):
-    """A token that may read `repo` and nothing else, minted for this build by the token command (TOKEN_COMMAND, or
-    OSS_VERIFY_GIT_TOKEN_COMMAND). It is returned, never printed, never written to a file here, and never put in a
-    build argument; build_project() hands it to docker as a BuildKit secret.
+    """A token that may read `repo` and nothing else, printed for this build by the command in
+    OSS_VERIFY_GIT_TOKEN_COMMAND. Without it, infra/github-read-token runs, which mints none and says where a token
+    comes from. The token is returned, never printed, never written to a file here, and never put in a build argument;
+    build_project() hands it to docker as a BuildKit secret.
 
     Raise Failed if there is no token. The message holds the command and its standard error with anything
     token-shaped taken out: a credential command's error text can quote what it was given.
