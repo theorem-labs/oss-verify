@@ -523,12 +523,14 @@ class TestMinting:
         assert "/nonexistent/mint" in str(refused.value)
 
     def test_the_default_command_mints_nothing_and_says_where_a_token_comes_from(self):
-        # A gh-app-token on PATH that prints a token, as the GitHub App helper of a maintainer's machine does: the
-        # default runs no helper of the host's, so no token comes of it.
+        # A gh-app-token on PATH that prints a token, as the GitHub App helper of a maintainer's machine does, and
+        # records each call: the default runs no helper of the host's, so no token comes of it and the helper never
+        # runs, even with its answer thrown away.
         bin_directory = self.directory / "bin"
         bin_directory.mkdir()
+        calls = self.directory / "gh-app-token-calls"
         helper = bin_directory / "gh-app-token"
-        helper.write_text(f"#!/bin/sh\necho {TOKEN}\n", encoding="utf-8")
+        helper.write_text(f'#!/bin/sh\necho "$*" >> {shlex.quote(str(calls))}\necho {TOKEN}\n', encoding="utf-8")
         helper.chmod(0o755)
         with pytest.MonkeyPatch.context() as patch:
             patch.delenv(check_build.TOKEN_COMMAND_ENV, raising=False)
@@ -536,6 +538,7 @@ class TestMinting:
             with pytest.raises(Failed) as refused:
                 check_build.mint_token("https://github.com/theorem-labs/theorem-cli-internal")
         said = str(refused.value)
+        assert not calls.exists(), f"the default ran the host's gh-app-token: {calls.read_text(encoding='utf-8')!r}"
         assert f"{check_build.TOKEN_COMMAND} exited 1" in said
         assert "no token for theorem-labs/theorem-cli-internal" in said
         assert check_build.TOKEN_COMMAND_ENV in said
