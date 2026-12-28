@@ -62,7 +62,7 @@ token_file=${OSS_VERIFY_TOKEN_FILE:-/run/secrets/oss-verify-git-token}
 git() { command git -c credential.helper= -c protocol.allow=never -c protocol.https.allow=always "$@"; }
 
 if [ -s "$token_file" ]; then
-  credential="a read-only token minted for this build"
+  credential="the token that this build's token command gave"
   token=$(cat "$token_file")
   OSS_VERIFY_TOKEN_FILE=$token_file
   # The helper answers for this repository and no other: `git submodule update --recursive` reaches whatever

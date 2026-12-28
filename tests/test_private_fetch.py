@@ -280,7 +280,7 @@ class TestFetchCommit:
         code, said, _ = self.fetch("secret.git", self.commits["secret"], OTHER_TOKEN)
         assert code == 1
         assert "not authorised to read" in said
-        assert "a read-only token minted for this build" in said
+        assert "the token that this build's token command gave" in said
         assert "has no commit" not in said
 
     @pytest.mark.parametrize("name, token", [pytest.param("public.git", None, id="public.git"),
@@ -888,7 +888,7 @@ class TestUnreadable:
     def test_it_names_authorisation_and_not_a_missing_commit(self):
         said = check_build.unreadable("https://github.com/theorem-labs/theorem-cli-internal", TOKEN,
                                       "remote: Not Found")
-        assert "read-only token minted for this build" in said
+        assert "the token that this build's token command gave" in said
         assert "this is not a missing commit" in said
         assert TOKEN not in said
 

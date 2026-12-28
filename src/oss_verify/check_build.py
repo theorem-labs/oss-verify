@@ -399,7 +399,7 @@ def unreadable(repo, token, said):
     """What to say when git could not even list a repository's refs. A server that refuses a credential and one that
     has no such repository answer alike, so this names what the build tried rather than claiming which it was; what
     git said comes after it, so a failure that is neither (no network, a bad host) is still readable."""
-    with_what = ("with a read-only token minted for this build" if token else
+    with_what = ("with the token that this build's token command gave" if token else
                  "with no credential, which is how every public library is fetched")
     private = "" if private_reason(repo) else (
         f" {normalised_repo(repo)} is not in infra/private-libraries.tsv, so no token was minted for it; a private "
@@ -1092,8 +1092,8 @@ def check_secret_mount(dockerfile, text, token, where):
         why = (f"{dockerfile} has no fetch-commit step at all" if not steps else
                f"a fetch step in {dockerfile} does not mount it: {bare[0][:120]}" if asks else
                f"the fetch step in {dockerfile} does not mount it")
-        raise Failed(f"{where} is in infra/private-libraries.tsv, so this build minted a read-only token for it, but "
-                     f"{why}, so that fetch would get no credential. Put the mount on every fetch step:\n"
+        raise Failed(f"{where} is in infra/private-libraries.tsv, so this build asked its token command for a token "
+                     f"for it, but {why}, so that fetch would get no credential. Put the mount on every fetch step:\n"
                      f"    RUN {SECRET_MOUNT} fetch-commit $SRC/<name>")
     if asks and not token:
         raise Failed(f"{dockerfile} mounts the secret {GIT_TOKEN_SECRET}, but {where} is not in "
