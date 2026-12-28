@@ -280,7 +280,7 @@ class TestFetchCommit:
         code, said, _ = self.fetch("secret.git", self.commits["secret"], OTHER_TOKEN)
         assert code == 1
         assert "not authorised to read" in said
-        assert "the token that this build's token command gave" in said
+        assert "a read-only token minted for this build" in said
         assert "has no commit" not in said
 
     @pytest.mark.parametrize("name, token", [pytest.param("public.git", None, id="public.git"),
