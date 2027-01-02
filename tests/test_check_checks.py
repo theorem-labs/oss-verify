@@ -3497,10 +3497,11 @@ class ReviewJob(unittest.TestCase):
             # The token is in no argument of curl, which any process of the runner can read, and in no line of the log.
             self.assertNotIn(token or "\0", curl + run.stdout + run.stderr)
             # Nor in curl's environment, which the step's env would give it (the step runs `export -n TOKEN` first):
-            # the token reaches curl on its standard input alone.
-            self.assertEqual(bool(curl), "\nPATH=" in f"\n{curl_env}", curl_env)
-            self.assertNotIn(token or "\0", curl_env)
-            self.assertNotIn("\nTOKEN=", f"\n{curl_env}")
+            # the token reaches curl on its standard input alone. The messages name no value of the environment, which
+            # is the runner's own.
+            self.assertEqual(bool(curl), "\nPATH=" in f"\n{curl_env}", "curl's environment was not recorded")
+            self.assertFalse(token and token in curl_env, "the token is in curl's environment")
+            self.assertFalse("\nTOKEN=" in f"\n{curl_env}", "TOKEN is in curl's environment")
             return run, env, curl, stdin
 
     def test_the_export_names_the_collector_and_writes_no_header(self):
