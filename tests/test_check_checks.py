@@ -3218,8 +3218,10 @@ class ReviewJob(unittest.TestCase):
         """Decision 11: when the Review step fails (or runs out of its time), the second sign-in and "Review again"
         run, with the same inputs; the result step reads the second attempt's execution file and session."""
         names = [s.get("name") for s in self.jobs["review"]["steps"]]
+        # Between the attempts, the collector's second sign-in, then the gateway's, so the gateway's token is the newer
+        # one (the collector's sign-ins: test_the_collector_sign_ins_are_the_gateways_but_for_the_audience).
         self.assertEqual(names[names.index("Review"):names.index("Keep the draft, and the held finding apart from it")],
-                         ["Review", *self.AGAIN, "Leave the tailnet"])
+                         ["Review", "Sign in to the cost collector again", *self.AGAIN, "Leave the tailnet"])
         for outcome, runs in (("failure", True), ("success", False)):
             for name in self.AGAIN:
                 with self.subTest(outcome=outcome, step=name):
@@ -3251,10 +3253,13 @@ class ReviewJob(unittest.TestCase):
         # The outputs are the review's alone: no step writes a count of the attempts.
         self.assertEqual(set(output), {"comment", "verdicts", "reasons", "change"})
 
-    # The cost collector's URL: agent-infra's root/ stack output spendCollectorTailnetUrl (`pulumi stack output
-    # spendCollectorTailnetUrl --stack prod` in root/), http:// and the IPv4 address Tailscale gave the Service
-    # svc:spend when it created the Service.
-    COLLECTOR_URL = "http://100.116.58.240"
+    # The cost collector's URL: agent-infra's shared/internalnames SpendCollectorHost, which Dispatch's internal front
+    # F3 serves, over https:// (dispatch://INFRA-10531).
+    COLLECTOR_URL = "https://spend.internal.theorem.dev"
+    # The audience of the collector's sign-in: agent-infra's shared/internalnames InternalAppsClientID, the OAuth client
+    # id whose tokens the collector's front takes from a service account. The front answers 401 to an audience it does
+    # not list, COLLECTOR_URL among them (dispatch://INFRA-10531).
+    COLLECTOR_AUDIENCE = "805240912354-r3plbrchitp0fiho7gr8f1mvuth9vq2c.apps.googleusercontent.com"
 
     JOIN = "Join Theorem's tailnet, to reach the model gateway and export this review's usage"
 
@@ -3330,13 +3335,67 @@ class ReviewJob(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(sudo, "")
 
-    def test_no_step_reads_the_collector_token(self):
-        # The review exports its usage on the tailnet with no token: review.yml names neither the token's secret, nor
-        # the project it was read from, nor the exporter's header variable that would carry it.
+    def test_only_the_review_steps_get_the_collector_token_of_the_sign_in_before_them(self):
+        # No stored token: review.yml names neither the old token's secret nor the project it was read from.
         text = (ROOT / ".github" / "workflows" / "review.yml").read_text()
         self.assertNotIn("agent-spend-otel-token", text)
         self.assertNotIn("agent-otel-public", text)
-        self.assertNotIn("OTEL_EXPORTER_OTLP_HEADERS", text)
+        # The exporter's header variable is in the env of the two Review steps alone: not in the job's env, not in
+        # another step's, and never written by a script, as into $GITHUB_ENV, which every later step reads.
+        steps = self.jobs["review"]["steps"]
+        self.assertNotIn("OTEL_EXPORTER_OTLP_HEADERS", self.jobs["review"]["env"])
+        self.assertEqual([s["name"] for s in steps if "OTEL_EXPORTER_OTLP_HEADERS" in s.get("env", {})],
+                         ["Review", "Review again"])
+        self.assertEqual([s["name"] for s in steps if "OTEL_EXPORTER_OTLP_HEADERS" in s.get("run", "")], [])
+        # Each attempt's header carries the token of its own sign-in, in the form Claude Code's exporter reads
+        # (OpenTelemetry's key=value list): an hour-long token from before the first attempt may not outlast the second.
+        tokens = {f"steps.{self.steps[name]['id']}.outputs.id_token": name
+                  for name in ("Sign in to the cost collector", "Sign in to the cost collector again")}
+        for review, sign_in in (("Review", "Sign in to the cost collector"),
+                                ("Review again", "Sign in to the cost collector again")):
+            with self.subTest(step=review):
+                self.assertEqual(interpolated(self.steps[review]["env"]["OTEL_EXPORTER_OTLP_HEADERS"], tokens),
+                                 f"Authorization=Bearer {sign_in}")
+        # The second attempt exports only with a token of its own: when its sign-in gave none, the front would refuse
+        # every record, so its env turns off the telemetry that the export step wrote into $GITHUB_ENV (a step's own
+        # env wins over $GITHUB_ENV). The first attempt keeps the export step's value.
+        self.assertNotIn("CLAUDE_CODE_ENABLE_TELEMETRY", self.steps["Review"].get("env", {}))
+        switch = self.steps["Review again"]["env"]["CLAUDE_CODE_ENABLE_TELEMETRY"]
+        for token, telemetry in (("a.token", "1"), ("", ""), (None, "")):
+            with self.subTest(token=token):
+                self.assertEqual(interpolated(switch, {"steps.spend-again.outputs.id_token": token}), telemetry)
+
+    def test_the_collector_sign_ins_are_the_gateways_but_for_the_audience(self):
+        """Each sign-in to the cost collector asks the gateway's provider for an identity token of the gateway's
+        account, oss-verify-ci, with the email claim, for the audience SPEND_COLLECTOR_AUDIENCE, the OAuth client id the
+        collector's front takes: the account that access-spend-collector@theorem.dev must hold, and the email claim by
+        which the front finds the account in the group (dispatch://INFRA-10531). Neither fails the review when it
+        fails, and each stops within 2 minutes."""
+        env = {f"env.{k}": v for k, v in self.jobs["review"]["env"].items()}
+        gateway = self.steps["Sign in to the model gateway"]
+        for name in ("Sign in to the cost collector", "Sign in to the cost collector again"):
+            with self.subTest(step=name):
+                step = self.steps[name]
+                self.assertEqual(step["uses"], gateway["uses"])
+                self.assertEqual({k: v for k, v in step["with"].items() if k != "id_token_audience"},
+                                 {k: v for k, v in gateway["with"].items() if k != "id_token_audience"})
+                self.assertEqual(interpolated(step["with"]["id_token_audience"], env), self.COLLECTOR_AUDIENCE)
+                self.assertIs(step.get("continue-on-error"), True)
+                self.assertEqual(step["timeout-minutes"], 2)
+        self.assertEqual((gateway["with"]["token_format"], gateway["with"]["id_token_include_email"]),
+                         ("id_token", True))
+        # The first comes right after the join and right before the export step, which probes with its token.
+        names = [s.get("name") for s in self.jobs["review"]["steps"]]
+        self.assertEqual(names.index(self.JOIN) + 2, names.index("Export the review's usage to the cost collector"))
+        self.assertEqual(names.index(self.JOIN) + 1, names.index("Sign in to the cost collector"))
+        self.assertNotIn("if", self.steps["Sign in to the cost collector"])
+        # The second, only when the first attempt failed and the export step wrote the exporter variables.
+        again = self.steps["Sign in to the cost collector again"]["if"]
+        for review, exported, runs in (("failure", "1", True), ("failure", None, False), ("success", "1", False),
+                                       ("success", None, False)):
+            with self.subTest(review=review, exported=exported):
+                self.assertIs(bool(evaluate(again, {"steps.review.outcome": review,
+                                                    "env.CLAUDE_CODE_ENABLE_TELEMETRY": exported})), runs)
 
     def test_the_review_stops_before_the_sign_in_on_any_other_gateway_url(self):
         step = self.steps["Check the model gateway's URL"]
@@ -3368,43 +3427,56 @@ class ReviewJob(unittest.TestCase):
         self.assertEqual(names.index("Sign in to the model gateway") + 1, names.index("Review"))
 
     def test_no_google_sign_in_of_the_job_leaves_its_credential_to_the_later_steps(self):
-        """Each Google sign-in of the review job, the model gateway's two among them, gives its token as its output
-        alone. The action's default writes a credentials file into the workspace, where the review's model works, and
-        exports its path and project to every later step: both are off."""
+        """Each Google sign-in of the review job, the model gateway's two and the cost collector's two among them, gives
+        its token as its output alone. The action's default writes a credentials file into the workspace, where the
+        review's model works, and exports its path and project to every later step: both are off."""
         sign_ins = [(s["name"], s["with"]) for s in self.jobs["review"]["steps"]
                     if s.get("uses", "").split("@")[0] == "google-github-actions/auth"]
-        self.assertLessEqual({"Sign in to the model gateway", "Sign in to the model gateway again"},
+        self.assertLessEqual({"Sign in to the model gateway", "Sign in to the model gateway again",
+                              "Sign in to the cost collector", "Sign in to the cost collector again"},
                              {name for name, _ in sign_ins})
         self.assertEqual([(name, given.get("create_credentials_file"), given.get("export_environment_variables"))
                           for name, given in sign_ins if given.get("create_credentials_file") is not False
                           or given.get("export_environment_variables") is not False], [])
 
-    def export(self, outcome, name="libreac", kind="enrollment", answers=True):
-        """The export step, with the job's own SPEND_COLLECTOR_URL as Actions gives it, and a stand-in curl that
-        records its arguments and answers, or fails as a refused connection does (exit status 7)."""
+    # A stand-in for the sign-in's token, with a printf format and a shell expansion that the step must pass on as text.
+    TOKEN = "stand-in.id%stoken$HOME"
+
+    def export(self, outcome, name="libreac", kind="enrollment", answers=True, sign_in="success", token=TOKEN,
+               code="404"):
+        """The export step, with the job's own SPEND_COLLECTOR_URL as Actions gives it, the collector sign-in's outcome
+        and token, and a stand-in curl that records its arguments and its standard input, and prints `code` as -w
+        '%{http_code}' does, or fails as a refused connection does (exit status 7)."""
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             (root / "bin").mkdir()
             (root / "bin" / "curl").write_text(f"#!/bin/bash\nprintf '%s\\n' \"$@\" >> {shlex.quote(str(root / 'curl'))}\n"
-                                               f"exit {0 if answers else 7}\n")
+                                               f"cat >> {shlex.quote(str(root / 'stdin'))}\n"
+                                               + (f"printf %s {shlex.quote(code)}\n" if answers else "exit 7\n"))
             (root / "bin" / "curl").chmod(0o755)
             step = self.steps["Export the review's usage to the cost collector"]
             run = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=root, capture_output=True, text=True,
                                  env={**os.environ, "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
                                       "GITHUB_ENV": str(root / "env"), "TAILNET": outcome, "NAME": name, "KIND": kind,
+                                      "SIGN_IN": sign_in, "TOKEN": token,
                                       "SPEND_COLLECTOR_URL": self.jobs["review"]["env"]["SPEND_COLLECTOR_URL"]})
-            env, curl = ((root / f).read_text() if (root / f).exists() else "" for f in ("env", "curl"))
-            return run, env, curl
+            env, curl, stdin = ((root / f).read_text() if (root / f).exists() else "" for f in ("env", "curl", "stdin"))
+            # The token is in no argument of curl, which any process of the runner can read, and in no line of the log.
+            self.assertNotIn(token or "\0", curl + run.stdout + run.stderr)
+            return run, env, curl, stdin
 
-    def test_the_export_names_the_tailnet_endpoint_and_no_header(self):
-        run, env, curl = self.export("success")
+    def test_the_export_names_the_collector_and_writes_no_header(self):
+        run, env, curl, stdin = self.export("success")
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout, "")
-        # The probe: one GET of the collector's address, for at most 10 seconds.
-        self.assertEqual(curl, f"-q\n-sS\n--max-time\n10\n-o\n/dev/null\n{self.COLLECTOR_URL}\n")
+        # The probe: one GET of the collector's URL, with the sign-in's token on curl's standard input, for at most 10
+        # seconds, which prints the answer's status.
+        self.assertEqual(curl, f"-q\n-sS\n--max-time\n10\n-o\n/dev/null\n-w\n%{{http_code}}\n-H\n@-\n"
+                               f"{self.COLLECTOR_URL}\n")
+        self.assertEqual(stdin, f"Authorization: Bearer {self.TOKEN}\n")
         self.assertEqual(env, "CLAUDE_CODE_ENABLE_TELEMETRY=1\nOTEL_LOGS_EXPORTER=otlp\nOTEL_METRICS_EXPORTER=none\n"
                          "OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf\n"
-                         "OTEL_EXPORTER_OTLP_ENDPOINT=http://100.116.58.240\n"
+                         "OTEL_EXPORTER_OTLP_ENDPOINT=https://spend.internal.theorem.dev\n"
                          "OTEL_RESOURCE_ATTRIBUTES=theorem.project=oss-verify,theorem.subproject=libreac,"
                          "theorem.lane=enroll-review-ci,theorem.credential=oss-verify-ci\n")
         self.assertNotIn("Authorization", env)
@@ -3413,13 +3485,31 @@ class ReviewJob(unittest.TestCase):
         # A change and an issue keep their own subproject, as they did with the token.
         for kind in ("change", "issue"):
             with self.subTest(kind=kind):
-                _, env, _ = self.export("success", name="", kind=kind)
+                _, env, _, _ = self.export("success", name="", kind=kind)
                 self.assertIn(f"theorem.subproject=_{kind},", env)
+        # An answer of 2xx, 404 or 405 is the collector's: an OTLP receiver answers 404 or 405 to a GET of a path it
+        # does not serve.
+        for code in ("200", "204", "404", "405"):
+            with self.subTest(code=code):
+                run, env, _, _ = self.export("success", code=code)
+                self.assertEqual((run.returncode, run.stdout), (0, ""), run.stderr)
+                self.assertIn(f"OTEL_EXPORTER_OTLP_ENDPOINT={self.COLLECTOR_URL}\n", env)
+        # Any other answer, such as the front's 503 while its list of the group's members is stale, may be an error
+        # that ends before the review does: the records are exported, and a warning says that the collector may not
+        # take them.
+        for code in ("500", "502", "503", "301", "400", "408", "429"):
+            with self.subTest(code=code):
+                run, env, _, _ = self.export("success", code=code)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.stdout, f"::warning::The cost collector at '{self.COLLECTOR_URL}' answered HTTP "
+                                             f"{code}: this review's usage is exported, but the collector may not "
+                                             "take it.\n")
+                self.assertIn(f"OTEL_EXPORTER_OTLP_ENDPOINT={self.COLLECTOR_URL}\n", env)
 
     def test_the_export_passes_when_the_tailnet_join_fails(self):
         for outcome in ("failure", "skipped", ""):
             with self.subTest(outcome=outcome):
-                run, env, curl = self.export(outcome)
+                run, env, curl, _ = self.export(outcome)
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertIn("::warning::", run.stdout)
                 self.assertIn("tailnet", run.stdout)
@@ -3430,13 +3520,34 @@ class ReviewJob(unittest.TestCase):
         self.assertLess(names.index("Export the review's usage to the cost collector"), names.index("Review"))
         self.assertNotIn("if", self.steps["Review"])
 
+    def test_the_export_passes_and_writes_nothing_when_the_job_got_no_token(self):
+        for sign_in, token in (("failure", ""), ("skipped", ""), ("", ""), ("success", ""), ("failure", self.TOKEN)):
+            with self.subTest(sign_in=sign_in, token=bool(token)):
+                run, env, curl, _ = self.export("success", sign_in=sign_in, token=token)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.stdout, "::warning::This job got no token for the cost collector: this review's "
+                                             "usage is not exported.\n")
+                self.assertEqual((env, curl), ("", ""))
+
     def test_review_runs_when_the_collector_does_not_answer(self):
-        run, env, curl = self.export("success", answers=False)
+        run, env, curl, _ = self.export("success", answers=False)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn(f"::warning::The cost collector did not answer at '{self.COLLECTOR_URL}' on the tailnet",
                       run.stdout)
         self.assertEqual(env, "")
         self.assertTrue(curl.endswith(f"{self.COLLECTOR_URL}\n"))
+
+    def test_review_runs_and_nothing_is_exported_when_the_collector_refuses_the_token(self):
+        # The collector's front answers 401 to a token for an audience it does not list and 403 to an account outside
+        # the group access-spend-collector@theorem.dev: every record would be lost.
+        for code in ("401", "403"):
+            with self.subTest(code=code):
+                run, env, _, stdin = self.export("success", code=code)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.stdout, f"::warning::The cost collector at '{self.COLLECTOR_URL}' refused this "
+                                             f"job's token (HTTP {code}): this review's usage is not exported.\n")
+                self.assertEqual(env, "")
+                self.assertEqual(stdin, f"Authorization: Bearer {self.TOKEN}\n")
 
 
 class SessionCache(unittest.TestCase):
