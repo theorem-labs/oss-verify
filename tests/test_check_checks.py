@@ -862,8 +862,10 @@ class GoogleIdentities(unittest.TestCase):
     github, in theorem-agent-root (project 844532188053), and acts only as accounts of that project. The screen job
     signs in through the pool review-screen, in theorem-agent-infra (project 805240912354), and acts only as
     review-screen@theorem-agent-infra (Holdings in test_outside_screen keeps the other jobs of review.yml and build.yaml
-    off that pool). No other pool or project is allowed. #171 moved the pool github from theorem-agent-infra to
-    theorem-agent-root: when the identities move again, this test names each job that stays behind."""
+    off that pool). The review job also signs in to the cost collector as the account and through the provider that the
+    variables of its environment enroll-review give (PUBLISHED). No other pool or project is allowed. #171 moved the
+    pool github from theorem-agent-infra to theorem-agent-root: when the identities move again, this test names each
+    job that stays behind."""
 
     # Each pool that a job can sign in through: the number of its project, its one provider, and the accounts that its
     # jobs can act as (any account of a project, as "*@<the project's domain>", or one account).
@@ -875,6 +877,12 @@ class GoogleIdentities(unittest.TestCase):
     VARIABLES = {"GCP_WORKLOAD_IDENTITY_PROVIDER": "provider", "GCP_SERVICE_ACCOUNT": "account",
                  "GATEWAY_SERVICE_ACCOUNT": "account"}
     INPUTS = {"workload_identity_provider": "provider", "service_account": "account"}
+    # A provider or an account that a job names by a variable of its GitHub environment, with that environment's name.
+    # agent-infra's github program sets these variables of enroll-review from the account and the provider that its
+    # root/ makes for the review job alone (dispatch://INFRA-10531), and its own tests check the values. No other
+    # variable and no other environment may name an identity.
+    PUBLISHED = {"${{ vars.SPEND_SENDER_WORKLOAD_IDENTITY_PROVIDER }}": ("provider", "enroll-review"),
+                 "${{ vars.SPEND_SENDER_SERVICE_ACCOUNT }}": ("account", "enroll-review")}
     # The jobs that sign in to Google, by file. The test must find each of them, so that it cannot pass on no job.
     JOBS = {("review.yml", "screen"), ("review.yml", "review"), ("review.yml", "hold"), ("review.yml", "comment"),
             ("review.yml", "triage"), ("enroll-dispatch.yml", "dispatch"), ("required-checks.yml", "post")}
@@ -907,6 +915,14 @@ class GoogleIdentities(unittest.TestCase):
                 if not (named["provider"] or named["account"] or why):
                     continue
                 checked.add((path.name, name))
+                environment = job.get("environment")
+                environment = environment.get("name") if isinstance(environment, dict) else environment
+                for kind in named:
+                    for value in sorted(named[kind] & set(self.PUBLISHED)):
+                        named[kind].discard(value)
+                        if self.PUBLISHED[value] != (kind, environment):
+                            why.append(f"{value} is the {' of the environment '.join(self.PUBLISHED[value])}, not the "
+                                       f"{kind} of the environment {environment}")
                 if not named["provider"]:
                     why.append("it names an account but no provider")
                 pools = set()
@@ -3253,13 +3269,22 @@ class ReviewJob(unittest.TestCase):
         # The outputs are the review's alone: no step writes a count of the attempts.
         self.assertEqual(set(output), {"comment", "verdicts", "reasons", "change"})
 
-    # The cost collector's URL: agent-infra's shared/internalnames SpendCollectorHost, which Dispatch's internal front
-    # F3 serves, over https:// (dispatch://INFRA-10531).
-    COLLECTOR_URL = "https://spend.internal.theorem.dev"
-    # The audience of the collector's sign-in: agent-infra's shared/internalnames InternalAppsClientID, the OAuth client
-    # id whose tokens the collector's front takes from a service account. The front answers 401 to an audience it does
-    # not list, COLLECTOR_URL among them (dispatch://INFRA-10531).
-    COLLECTOR_AUDIENCE = "805240912354-r3plbrchitp0fiho7gr8f1mvuth9vq2c.apps.googleusercontent.com"
+    # Stand-ins for the variables of the environment enroll-review that agent-infra's github program sets from its own
+    # code (dispatch://INFRA-10531): the cost collector's URL, the audience of its sign-in, the account that signs in
+    # and that account's provider. No other value of the job is one of them, so a step that takes one from elsewhere
+    # fails the tests below.
+    COLLECTOR_VARIABLES = {
+        "vars.SPEND_COLLECTOR_URL": "https://collector.stand-in.invalid",
+        "vars.SPEND_COLLECTOR_AUDIENCE": "stand-in-client.apps.googleusercontent.com",
+        "vars.SPEND_SENDER_SERVICE_ACCOUNT": "stand-in-sender@stand-in.iam.gserviceaccount.com",
+        "vars.SPEND_SENDER_WORKLOAD_IDENTITY_PROVIDER":
+            "projects/1/locations/global/workloadIdentityPools/stand-in/providers/stand-in"}
+    COLLECTOR_URL = COLLECTOR_VARIABLES["vars.SPEND_COLLECTOR_URL"]
+
+    def job_env(self):
+        """The review job's env as Actions gives it to a step with COLLECTOR_VARIABLES, as env.<name>."""
+        return {f"env.{k}": interpolated(str(v), self.COLLECTOR_VARIABLES)
+                for k, v in self.jobs["review"]["env"].items()}
 
     JOIN = "Join Theorem's tailnet, to reach the model gateway and export this review's usage"
 
@@ -3365,21 +3390,27 @@ class ReviewJob(unittest.TestCase):
             with self.subTest(token=token):
                 self.assertEqual(interpolated(switch, {"steps.spend-again.outputs.id_token": token}), telemetry)
 
-    def test_the_collector_sign_ins_are_the_gateways_but_for_the_audience(self):
-        """Each sign-in to the cost collector asks the gateway's provider for an identity token of the gateway's
-        account, oss-verify-ci, with the email claim, for the audience SPEND_COLLECTOR_AUDIENCE, the OAuth client id the
-        collector's front takes: the account that access-spend-collector@theorem.dev must hold, and the email claim by
-        which the front finds the account in the group (dispatch://INFRA-10531). Neither fails the review when it
+    def test_the_collector_sign_ins_are_the_senders_from_the_environments_variables(self):
+        """Each sign-in to the cost collector asks for an identity token of the account SPEND_SENDER_SERVICE_ACCOUNT,
+        through its own provider SPEND_SENDER_WORKLOAD_IDENTITY_PROVIDER, for the audience SPEND_COLLECTOR_AUDIENCE, the
+        OAuth client id the collector's front takes, each as the environment enroll-review gives it: the account that
+        access-spend-collector@theorem.dev must hold, which only this job can act as, not the gateway's oss-verify-ci,
+        which other workflows can act as too (dispatch://INFRA-10531). Its other inputs are the gateway's sign-in's,
+        with the email claim by which the front finds the account in the group. Neither fails the review when it
         fails, and each stops within 2 minutes."""
-        env = {f"env.{k}": v for k, v in self.jobs["review"]["env"].items()}
+        env = self.job_env()
+        given = {"workload_identity_provider": "vars.SPEND_SENDER_WORKLOAD_IDENTITY_PROVIDER",
+                 "service_account": "vars.SPEND_SENDER_SERVICE_ACCOUNT",
+                 "id_token_audience": "vars.SPEND_COLLECTOR_AUDIENCE"}
         gateway = self.steps["Sign in to the model gateway"]
         for name in ("Sign in to the cost collector", "Sign in to the cost collector again"):
             with self.subTest(step=name):
                 step = self.steps[name]
                 self.assertEqual(step["uses"], gateway["uses"])
-                self.assertEqual({k: v for k, v in step["with"].items() if k != "id_token_audience"},
-                                 {k: v for k, v in gateway["with"].items() if k != "id_token_audience"})
-                self.assertEqual(interpolated(step["with"]["id_token_audience"], env), self.COLLECTOR_AUDIENCE)
+                self.assertEqual({k: v for k, v in step["with"].items() if k not in given},
+                                 {k: v for k, v in gateway["with"].items() if k not in given})
+                self.assertEqual({k: interpolated(str(step["with"].get(k, "")), env) for k in given},
+                                 {k: self.COLLECTOR_VARIABLES[v] for k, v in given.items()})
                 self.assertIs(step.get("continue-on-error"), True)
                 self.assertEqual(step["timeout-minutes"], 2)
         self.assertEqual((gateway["with"]["token_format"], gateway["with"]["id_token_include_email"]),
@@ -3445,13 +3476,14 @@ class ReviewJob(unittest.TestCase):
     def export(self, outcome, name="libreac", kind="enrollment", answers=True, sign_in="success", token=TOKEN,
                code="404"):
         """The export step, with the job's own SPEND_COLLECTOR_URL as Actions gives it, the collector sign-in's outcome
-        and token, and a stand-in curl that records its arguments and its standard input, and prints `code` as -w
-        '%{http_code}' does, or fails as a refused connection does (exit status 7)."""
+        and token, and a stand-in curl that records its arguments, its standard input and its environment, and prints
+        `code` as -w '%{http_code}' does, or fails as a refused connection does (exit status 7)."""
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             (root / "bin").mkdir()
             (root / "bin" / "curl").write_text(f"#!/bin/bash\nprintf '%s\\n' \"$@\" >> {shlex.quote(str(root / 'curl'))}\n"
                                                f"cat >> {shlex.quote(str(root / 'stdin'))}\n"
+                                               f"env >> {shlex.quote(str(root / 'curl-env'))}\n"
                                                + (f"printf %s {shlex.quote(code)}\n" if answers else "exit 7\n"))
             (root / "bin" / "curl").chmod(0o755)
             step = self.steps["Export the review's usage to the cost collector"]
@@ -3459,10 +3491,16 @@ class ReviewJob(unittest.TestCase):
                                  env={**os.environ, "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
                                       "GITHUB_ENV": str(root / "env"), "TAILNET": outcome, "NAME": name, "KIND": kind,
                                       "SIGN_IN": sign_in, "TOKEN": token,
-                                      "SPEND_COLLECTOR_URL": self.jobs["review"]["env"]["SPEND_COLLECTOR_URL"]})
-            env, curl, stdin = ((root / f).read_text() if (root / f).exists() else "" for f in ("env", "curl", "stdin"))
+                                      "SPEND_COLLECTOR_URL": self.job_env()["env.SPEND_COLLECTOR_URL"]})
+            env, curl, stdin, curl_env = ((root / f).read_text() if (root / f).exists() else ""
+                                          for f in ("env", "curl", "stdin", "curl-env"))
             # The token is in no argument of curl, which any process of the runner can read, and in no line of the log.
             self.assertNotIn(token or "\0", curl + run.stdout + run.stderr)
+            # Nor in curl's environment, which the step's env would give it (the step runs `export -n TOKEN` first):
+            # the token reaches curl on its standard input alone.
+            self.assertEqual(bool(curl), "\nPATH=" in f"\n{curl_env}", curl_env)
+            self.assertNotIn(token or "\0", curl_env)
+            self.assertNotIn("\nTOKEN=", f"\n{curl_env}")
             return run, env, curl, stdin
 
     def test_the_export_names_the_collector_and_writes_no_header(self):
@@ -3476,7 +3514,7 @@ class ReviewJob(unittest.TestCase):
         self.assertEqual(stdin, f"Authorization: Bearer {self.TOKEN}\n")
         self.assertEqual(env, "CLAUDE_CODE_ENABLE_TELEMETRY=1\nOTEL_LOGS_EXPORTER=otlp\nOTEL_METRICS_EXPORTER=none\n"
                          "OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf\n"
-                         "OTEL_EXPORTER_OTLP_ENDPOINT=https://spend.internal.theorem.dev\n"
+                         f"OTEL_EXPORTER_OTLP_ENDPOINT={self.COLLECTOR_URL}\n"
                          "OTEL_RESOURCE_ATTRIBUTES=theorem.project=oss-verify,theorem.subproject=libreac,"
                          "theorem.lane=enroll-review-ci,theorem.credential=oss-verify-ci\n")
         self.assertNotIn("Authorization", env)
