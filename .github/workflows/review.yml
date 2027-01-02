@@ -282,10 +282,11 @@ name: "Review"
 #
 # The review job runs no code of the pull request or the project. It, the screen job, the hold job, the comment job and
 # the triage job hold identity tokens (id-token: write), which they trade for short-lived tokens: the review's for an
-# ephemeral tailnet node, which reaches Theorem's model gateway and exports the review's usage (below), and for the
-# gateway's sign-in, a Google identity token, so no API key is stored; the screen's for the screen's own Google, Azure
-# and Anthropic tokens (the screen job); and the review's, hold job's, comment job's and triage job's for a Google
-# access token by Google workload identity federation (Theorem's infrastructure code). Claude gets three tools only,
+# ephemeral tailnet node, which reaches Theorem's model gateway and exports the review's usage (below), and for two
+# Google identity tokens, the gateway's sign-in and the cost collector's, so no API key is stored; the screen's for
+# the screen's own Google, Azure and Anthropic tokens (the screen job); and the review's, hold job's, comment job's
+# and triage job's for a Google access token by Google workload identity federation (Theorem's infrastructure code).
+# Claude gets three tools only,
 # Read, Glob and Grep (`--tools`), in the default permission mode (`--permission-mode default`, which refuses a read
 # outside the checkout): no shell, no network and no tool that writes, so the text of the pull request, which it reads
 # as data (review.md, rule 1), cannot make it run anything or reach the job's tokens. The action keeps the GitHub
@@ -335,22 +336,38 @@ name: "Review"
 # for the reply to an issue, which posts nothing and stores the draft in the private bucket.
 # Before a change to this file merges, tests runs the review's own steps with stand-ins.
 #
-# The review's Claude Code exports its usage by OpenTelemetry to Theorem's cost collector, over Theorem's tailnet, at
-# the collector's tailnet address on port 80 (SPEND_COLLECTOR_URL below; an address, not a secret). The collector
-# keeps a public endpoint with a bearer token until INFRA-832 deletes it; this job uses neither. The review job joins
-# the tailnet as an ephemeral node with the tag tag:ossv-review, and holds no token for the collector: Tailscale
-# makes the node from this job's GitHub identity token, and WireGuard authenticates and encrypts each connection.
-# The tag, the grant that gives the tag the collector's Tailscale Service svc:spend on tcp:80 and nothing else beyond
-# the two read-only pages every node of the tailnet may read (Dispatch and the results dashboard, on tcp:443), and the
-# policy test that fails if the tag reaches anything else, are declared by INFRA-832 S1a in agent-infra, merged on
-# 2026-10-30 as 99d1b5d. Its bootstrap apply ran on 2026-10-31 at agent-infra c96f3d672, and the address below is an
-# output of root/ now. The federated identity that trades this file's token for the node is ossv-review-yml-github
+# The review's Claude Code exports its usage by OpenTelemetry to Theorem's cost collector, at SPEND_COLLECTOR_URL below
+# (a name, not a secret): agent-infra's Cloud Run service agent-otel-tailnet, behind Dispatch's internal front F3, which
+# the job reaches over Theorem's tailnet on tcp:443. The collector's own front (dispatch://INFRA-10531), an Envoy proxy
+# whose Open Policy Agent decides each request, admits an export only with a Google identity token for one of the OAuth
+# client ids it lists, SPEND_COLLECTOR_AUDIENCE below being the one for a service account's token, and whose account,
+# by its email claim, the group access-spend-collector@theorem.dev holds. It answers 401 to a token it cannot verify
+# or for an audience it does not list, and 403 to an account outside the group, and the records are lost. (On 2
+# January 2027 that front was not yet in place: the collector read no token and took every export.) So the step "Sign
+# in to the cost collector" asks Google for such a token of the account SPEND_SENDER_SERVICE_ACCOUNT below, through
+# that account's own workload identity provider, SPEND_SENDER_WORKLOAD_IDENTITY_PROVIDER below. agent-infra's root/
+# gives that account no role, and its provider admits only the review job of this file, on refs/heads/main, in the
+# environment enroll-review, on a GitHub-hosted runner. The job does not send as oss-verify-ci, the account it signs in
+# to the model gateway as: each workflow of this repository and of oss-verify-proofs-internal that the provider
+# github-ossv admits can act as oss-verify-ci, and only this job sends usage. agent-infra's github program sets these
+# four values as variables of the environment enroll-review, from the values that agent-infra's code owns (the
+# collector's name and client id in shared/internalnames, the account in shared/ossvspendsender), so this file copies
+# none of them. Only the two Review steps give the token to Claude Code, in OTEL_EXPORTER_OTLP_HEADERS. A token lives
+# one hour, so "Review again" signs in again, as the gateway's sign-in does.
+# No job stores a token for the collector. The review job joins the tailnet as an ephemeral node with the tag
+# tag:ossv-review: Tailscale makes the node from this job's GitHub identity token, and WireGuard authenticates and
+# encrypts each connection, inside which TLS encrypts the export again. INFRA-832 S1a in agent-infra declared the tag
+# (merged on 2026-10-30 as 99d1b5d). agent-infra's root/ gives it the front F3 on tcp:443, and its policy test
+# TestOssvReviewReachesTheCollectorTheGatewayAndTheWebPagesAlone fails if the tag reaches anything else than what that
+# test lists. The federated identity that trades this file's token for the node is ossv-review-yml-github
 # (dispatch://INFRA-3746), and its client id below comes from the apply of root/ for that issue on 2026-11-17. The
 # export is tagged theorem.project=oss-verify, theorem.subproject=<name> (or _change, or _issue: a project name never
 # starts with `_`), theorem.lane=enroll-review-ci and theorem.credential=oss-verify-ci. The export is a measurement and
-# never decides whether a review runs: if the job cannot join the tailnet, or the collector does not answer at its
-# address, the run's page carries a warning saying that this review's usage is not exported, and the review runs
-# without it.
+# never decides whether a review runs: if the job cannot get the collector's token before the first attempt, or the
+# collector does not answer or refuses the token, the run's page carries a warning saying that this review's usage is
+# not exported, and the review runs without it; if the collector answers otherwise than as it should, the warning says
+# that it may not take the records; if the sign-in before the second attempt fails, its error is on the run's page and
+# that attempt exports nothing.
 #
 # The review's session goes from one push to the next in the Actions cache, under the key
 # enroll-review/<pull request>/<project>/<run id>-<attempt>: ~/.claude/projects, where Claude Code keeps its sessions,
@@ -1491,13 +1508,22 @@ jobs:
       # tailnetClientId-ossv-review-yml-github, which dispatch://INFRA-3369 records. The id is public, not a secret, and
       # this is the one place this file names it.
       TAILNET_CLIENT_ID: "TWbBfz7fqc11CNTRL-k41v23iH8F11CNTRL"
-      # The cost collector's address on the tailnet, http://<IPv4 address> on port 80. Every sender of spend
-      # records takes this one URL, and it holds the address, not the Service's MagicDNS name, because
-      # linux28-agents-1 joins the tailnet with --accept-dns=false and resolves no MagicDNS name; tailscaled
-      # routes a Tailscale Service by the destination address. The address is the one Tailscale gave the Service
-      # svc:spend when it created the Service. agent-infra's root/ holds svc:spend and reports that address as its
-      # stack output spendCollectorTailnetUrl (`pulumi stack output spendCollectorTailnetUrl --stack prod` in root/).
-      SPEND_COLLECTOR_URL: "http://100.116.58.240"
+      # The cost collector's URL, https://<name> (the top of this file). Dispatch's internal front F3 serves the
+      # collector at this name on tcp:443. Public DNS has no answer for the name: it resolves over the tailnet, as the
+      # model gateway's name in MODEL_GATEWAY_URL does. The join gives tailscale no --accept-dns=false, so the node takes
+      # the tailnet's DNS settings, which send names under internal.theorem.dev to Theorem's Cloud DNS.
+      # The audience of the cost collector's sign-in: the OAuth client id whose tokens the collector's front takes from
+      # a service account. The front answers 401 to a token for an audience it does not list, SPEND_COLLECTOR_URL among
+      # them.
+      # The account the collector's sign-in is of, and the workload identity provider that admits this job alone to
+      # act as it (the top of this file).
+      # agent-infra's github program sets the four as variables of the environment enroll-review, which this job
+      # declares (dispatch://INFRA-10531). When one is missing, the sign-in or the export step fails and warns, and the
+      # review runs without the export.
+      SPEND_COLLECTOR_URL: ${{ vars.SPEND_COLLECTOR_URL }}
+      SPEND_COLLECTOR_AUDIENCE: ${{ vars.SPEND_COLLECTOR_AUDIENCE }}
+      SPEND_SENDER_SERVICE_ACCOUNT: ${{ vars.SPEND_SENDER_SERVICE_ACCOUNT }}
+      SPEND_SENDER_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.SPEND_SENDER_WORKLOAD_IDENTITY_PROVIDER }}
     outputs:
       # The result step writes it for an enrollment or a change, never for an issue: an issue's draft, which no one has
       # approved, is in no output (a re-run with debug logging prints outputs to the public log).
@@ -1541,8 +1567,8 @@ jobs:
       - name: Take what the gather job kept
         env: {DIGEST: "${{ needs.gather.outputs.digest }}"}
         run: .github/scripts/take-review-data "$RUNNER_TEMP/review-data/review.tar" "$HOME"
-      # The sign-in an issue's draft needs, and nothing else: the review's usage goes over the tailnet with no
-      # Google token (below), so this step runs for the issue path alone.
+      # The sign-in an issue's draft needs, and nothing else: the model gateway and the cost collector have sign-ins of
+      # their own (below), so this step runs for the issue path alone.
       - name: Sign in to Google Cloud, to check that an issue's draft can be stored
         if: env.KIND == 'issue'
         id: gcp
@@ -1576,10 +1602,12 @@ jobs:
           echo "$message" >> "$GITHUB_STEP_SUMMARY"
           exit 1
       # The node is ephemeral and preauthorized, and it carries tag:ossv-review. Without it the review cannot reach the
-      # model gateway, so a join that fails fails the review. INFRA-832 S1a in agent-infra,
-      # merged as 99d1b5d, declares that tag, the grant that gives it the cost collector's Tailscale Service
-      # svc:spend on tcp:80 and the model gateway's tcp:443 and tcp:4000 (INFRA-481), beyond those
-      # nothing else but the two read-only pages every node of the tailnet may read. The federated identity
+      # model gateway, so a join that fails fails the review. INFRA-832 S1a in agent-infra, merged as 99d1b5d, declares
+      # that tag and its grant of the model gateway's tcp:443 and tcp:4000 (INFRA-481); agent-infra's root/ also gives
+      # it Dispatch's internal front F3 on tcp:443, where the cost collector is, the tailnet's DNS on port 53, and the
+      # read-only pages every node of the tailnet may read (the top of this file). The front F3 and the DNS entry point
+      # are addresses that Theorem's subnet routers advertise, which a Linux node uses only with --accept-routes
+      # (below). The federated identity
       # ossv-review-yml-github (dispatch://INFRA-3746) has claims that admit only this workflow of this repository, on
       # refs/heads/main, in the environment enroll-review, on a GitHub-hosted runner. The apply of root/ for
       # dispatch://INFRA-3746 on 2026-11-17 made the client id above. The job joins with its GitHub identity token, so
@@ -1596,7 +1624,8 @@ jobs:
       # would print to this public log the `tailscale up` command with this job's GitHub identity token, which the
       # action does not mask (src/main.ts), and the output of `tailscale status --json`, the tailnet's nodes. quiet
       # keeps them silent whatever the debug setting, and a command that fails still writes its error output. The
-      # job's 105 minutes hold every step's cap: join 3, the Review step's two attempts of 45 each, and logout 2.
+      # job's 105 minutes hold every step's cap: join 3, the cost collector's two sign-ins 2 each, the Review step's two
+      # attempts of 45 each, and logout 2.
       - name: Join Theorem's tailnet, to reach the model gateway and export this review's usage
         id: tailnet
         timeout-minutes: 3
@@ -1608,22 +1637,55 @@ jobs:
           hostname: ossv-review-${{ github.run_id }}-${{ github.run_attempt }}
           use-cache: false
           log-mode: quiet
-      # After a join that passed, the step asks the collector's address for a page, for at most 10 seconds. curl takes
-      # any HTTP answer, a 404 too, so only a refused or timed-out connection, or an empty address, fails it. The
-      # address stays only while the Service svc:spend does (INFRA-832's spec, D9): a Service made again gets new
-      # addresses, and a job that joined would then send every record to an address that answers nothing. So when the
-      # collector does not answer, the step writes no exporter variables either, and the warning names the address.
-      # The step takes continue-on-error, as the logout does: the export never decides whether a review runs.
+      # The cost collector's sign-in: a Google identity token of SPEND_SENDER_SERVICE_ACCOUNT, through its own provider
+      # SPEND_SENDER_WORKLOAD_IDENTITY_PROVIDER, audience SPEND_COLLECTOR_AUDIENCE, with the email claim, as the model
+      # gateway's sign-in below makes its own (the top of this file).
+      # The action masks the token in this public log, and gives it as its output alone: the export step below and the
+      # Review step read it. It lives one hour, longer than the Review step's 45 minutes, and "Review again" gets one of
+      # its own. The step takes continue-on-error, and a cap of 2 minutes: the export never decides whether a review
+      # runs.
+      - name: Sign in to the cost collector
+        id: spend
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0 (sha-pinned)
+        with: {workload_identity_provider: "${{ env.SPEND_SENDER_WORKLOAD_IDENTITY_PROVIDER }}", service_account: "${{ env.SPEND_SENDER_SERVICE_ACCOUNT }}", token_format: id_token, id_token_audience: "${{ env.SPEND_COLLECTOR_AUDIENCE }}", id_token_include_email: true, create_credentials_file: false, export_environment_variables: false}
+      # After a join and a sign-in that passed, the step asks the collector's URL for a page, with the sign-in's token,
+      # for at most 10 seconds. curl takes any HTTP answer, a 404 too, so only a connection that is refused or times
+      # out, a name that does not resolve or a certificate that curl does not trust fails it. An answer of 401 or 403
+      # is the collector's front refusing the token (the top of this file): 401 for a token for an audience it does not
+      # list, 403 for an account outside the group access-spend-collector@theorem.dev. In each of these cases every
+      # record would be lost, so the step writes no exporter variables, and its warning names the cause. An answer of
+      # 2xx, 404 or 405 is the collector's: an OTLP receiver answers 404 or 405 to a GET of a path it does not serve.
+      # Any other answer, such as the front's 503 while its list of the group's members is stale, may be an error that
+      # ends before the review does: the step writes the exporter variables and warns that the collector may not take
+      # the records. The token reaches curl on its standard input, never as an argument, and never in curl's
+      # environment: the step's env exports TOKEN to the shell, and `export -n` takes it out of the environment of every
+      # command the shell runs after it. It never goes into $GITHUB_ENV: each Review step gets its own token in its
+      # own env (below). The step takes continue-on-error, as the logout does: the export never decides whether a review
+      # runs.
       - name: Export the review's usage to the cost collector
         continue-on-error: true
-        env: {TAILNET: "${{ steps.tailnet.outcome }}"}
+        env: {TAILNET: "${{ steps.tailnet.outcome }}", SIGN_IN: "${{ steps.spend.outcome }}", TOKEN: "${{ steps.spend.outputs.id_token }}"}
         run: |
           if [ "$TAILNET" != success ]; then
             echo "::warning::This job did not join the tailnet: this review's usage is not exported."; exit 0; fi
-          if ! curl -q -sS --max-time 10 -o /dev/null "$SPEND_COLLECTOR_URL"; then
+          if [ "$SIGN_IN" != success ] || [ -z "$TOKEN" ]; then
+            echo "::warning::This job got no token for the cost collector: this review's usage is not exported."; exit 0; fi
+          export -n TOKEN
+          if ! code=$(builtin printf 'Authorization: Bearer %s\n' "$TOKEN" \
+              | curl -q -sS --max-time 10 -o /dev/null -w '%{http_code}' -H @- "$SPEND_COLLECTOR_URL"); then
             echo "::warning::The cost collector did not answer at '$SPEND_COLLECTOR_URL' on the tailnet: this review's usage is not exported."
             exit 0
           fi
+          if [ "$code" = 401 ] || [ "$code" = 403 ]; then
+            echo "::warning::The cost collector at '$SPEND_COLLECTOR_URL' refused this job's token (HTTP $code): this review's usage is not exported."
+            exit 0
+          fi
+          case $code in
+            2??|404|405) ;;
+            *) echo "::warning::The cost collector at '$SPEND_COLLECTOR_URL' answered HTTP $code: this review's usage is exported, but the collector may not take it." ;;
+          esac
           subproject=${NAME:-_$KIND}
           builtin printf '%s\n' CLAUDE_CODE_ENABLE_TELEMETRY=1 OTEL_LOGS_EXPORTER=otlp OTEL_METRICS_EXPORTER=none \
             OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf "OTEL_EXPORTER_OTLP_ENDPOINT=$SPEND_COLLECTOR_URL" \
@@ -1656,6 +1718,10 @@ jobs:
         id: review
         continue-on-error: true
         timeout-minutes: 45
+        # The cost collector's token, for Claude Code's OpenTelemetry exporter, in this step's env alone: the action
+        # passes the variable on to Claude Code (its action.yml, OTEL_EXPORTER_OTLP_HEADERS), which sends it only when
+        # the export step above wrote the exporter variables.
+        env: {OTEL_EXPORTER_OTLP_HEADERS: "Authorization=Bearer ${{ steps.spend.outputs.id_token }}"}
         uses: anthropics/claude-code-action@d70510b174a1244958df0b03166a54912811f3e6 # v1 (v1.0.264, sha-pinned)
         with:
           # The gateway's identity token, which Claude Code sends to ANTHROPIC_BASE_URL as its key (x-api-key).
@@ -1672,6 +1738,17 @@ jobs:
           claude_args: >-
             --tools Read,Glob,Grep --permission-mode default --model claude-opus-5-5 --effort xhigh --max-turns 300
             ${{ steps.prompt.outputs.arguments }}
+      # The cost collector's token for the second attempt, only when the export step wrote the exporter variables: the
+      # first token lives one hour, and may not outlast another 45 minutes. It takes continue-on-error and a cap of 2
+      # minutes, as the first sign-in does: when it fails, its error is on the run's page, and the second attempt
+      # exports nothing (Review again's env), since the collector's front would refuse records with no token.
+      - name: Sign in to the cost collector again
+        id: spend-again
+        if: steps.review.outcome == 'failure' && env.CLAUDE_CODE_ENABLE_TELEMETRY == '1'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0 (sha-pinned)
+        with: {workload_identity_provider: "${{ env.SPEND_SENDER_WORKLOAD_IDENTITY_PROVIDER }}", service_account: "${{ env.SPEND_SENDER_SERVICE_ACCOUNT }}", token_format: id_token, id_token_audience: "${{ env.SPEND_COLLECTOR_AUDIENCE }}", id_token_include_email: true, create_credentials_file: false, export_environment_variables: false}
       # The second and last attempt, only after the first failed. It signs in again: the first token lives one hour,
       # and may not outlast another 45 minutes. A failure here fails the job.
       - name: Sign in to the model gateway again
@@ -1683,6 +1760,10 @@ jobs:
         id: review-again
         if: steps.review.outcome == 'failure'
         timeout-minutes: 45
+        # The collector's token of the sign-in again, as the Review step has the first one. When that sign-in gave no
+        # token, CLAUDE_CODE_ENABLE_TELEMETRY is empty here, over the 1 that the export step wrote, and Claude Code
+        # exports nothing: the action passes the variable on (its action.yml, CLAUDE_CODE_ENABLE_TELEMETRY).
+        env: {OTEL_EXPORTER_OTLP_HEADERS: "Authorization=Bearer ${{ steps.spend-again.outputs.id_token }}", CLAUDE_CODE_ENABLE_TELEMETRY: "${{ steps.spend-again.outputs.id_token && '1' || '' }}"}
         uses: anthropics/claude-code-action@d70510b174a1244958df0b03166a54912811f3e6 # v1 (v1.0.264, sha-pinned)
         with:
           # The same inputs as the Review step's, but the token of the sign-in just before.
